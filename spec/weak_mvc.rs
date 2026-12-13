@@ -379,6 +379,7 @@ proof fn locked_decisions(p:Phase,n:int,v:int)
         if count(r,1-v)>0 {
             count_witness(r,1-v);
             let j=choose|j:int|0 <= j < r.len() && #[trigger] r[j]==Some(1-v);
+            assert(r[j].is_some());
             assert(r[j]==Some(v)); assert(false);
         }
         count_bounds(r,1-v);
