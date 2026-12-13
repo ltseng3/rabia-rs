@@ -1,5 +1,11 @@
 # Rabia-RS V0/V1 — first verification checkpoint
 
+## Current research branches (2026-12-13)
+
+The main branch retains the initial checkpoint for reproducibility; the current work is on review branches. [V1 verified abstract proof](https://github.com/ltseng3/rabia-rs/tree/proof/v1-operational) and [V2 value-carrying Rust implementation](https://github.com/ltseng3/rabia-rs/tree/dev/v2-value-carrying) are available with successful CI and detailed reports. V2 carries actual inline 8-byte commands through STATE and VOTE and removes FINDRETURNVALUE. This simplifies small-payload consensus; large payloads increase communication and memory costs. A compact-ID variant would require a separate identity/data-availability proof. V2 local executable kernels and the conditional projected-history proof are verified, but full concrete Replica refinement remains open. See the [V2 README](https://github.com/ltseng3/rabia-rs/blob/dev/v2-value-carrying/README.md) and [verification report](https://github.com/ltseng3/rabia-rs/blob/dev/v2-value-carrying/docs/v2-verification-report.md).
+
+## Historical checkpoint description
+
 This package contains a reference-proof audit, an uncompiled Verus candidate specification and proof, two executable SMT verification suites, exact SMT-LIB queries and SAT counterexample witnesses. See `docs/status.md` first. Neither V0 nor V1 is fully accepted yet.
 
 ## Run the checks that were actually run here
