@@ -37,6 +37,7 @@ jobs:
           cargo build --locked --bins
           python3 checks/tcp_smoke.py
           python3 checks/persistent_smoke.py
+          RABIA_PIPELINE_LANES=4 RABIA_CONSENSUS_WORKERS=2 python3 checks/persistent_smoke.py
       - name: Formatting
         if: always()
         run: |

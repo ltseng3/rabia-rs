@@ -3,7 +3,8 @@
 //! cryptographic authentication. Use only a private trusted experiment LAN.
 use crate::batch_apply::OrderedMachine;
 use crate::request::{Request, RequestId, Response};
-use crate::smr::{Event, Limits, OrderEffect, Orderer, PeerMessage};
+use crate::smr::{Event, Limits, OrderEffect, Orderer, PeerMessage, Stats};
+use crate::pipeline::{self, Offer, Window};
 use crate::wire::{self, MAX_FRAME};
 use crate::{Config, PeerId, Slot, Value};
 use std::{
@@ -28,7 +29,7 @@ const MAX_WAITERS: usize = 4096;
 const MAX_CLIENT_BATCH: usize = 64;
 const CLIENT_BATCH_TAG: u8 = 6;
 const IO_TIMEOUT: Duration = Duration::from_secs(10);
-const MAGIC: [u8; 4] = *b"RB04";
+const MAGIC: [u8; 4] = *b"RB05";
 #[derive(Clone, Debug)]
 pub struct Node {
     pub peer: SocketAddr,
@@ -39,6 +40,7 @@ pub struct Cluster {
     pub id: u64,
     pub seed: u64,
     pub nodes: Vec<Node>,
+    lanes: u16,
 }
 fn invalid(s: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, s)
@@ -76,7 +78,7 @@ impl Cluster {
         }
         Config::new(u16::try_from(nodes.len()).map_err(|_| invalid("too many nodes"))?)
             .map_err(io::Error::other)?;
-        Ok(Self { id, seed, nodes })
+        Ok(Self { id, seed, nodes, lanes: 1 })
     }
 }
 #[allow(clippy::large_enum_variant)] // Deliberate bounded inline payload; preserve Copy.
@@ -108,6 +110,7 @@ async fn outbound_connect(c: &Cluster, own: PeerId, peer: PeerId) -> io::Result<
     s.write_u64(c.id).await?;
     s.write_u64(c.seed).await?;
     s.write_u16(c.nodes.len() as u16).await?;
+    s.write_u16(c.lanes).await?;
     s.write_u16(own.0).await?;
     s.write_u16(peer.0).await?;
     Ok(s)
@@ -118,12 +121,14 @@ async fn inbound_hello(c: &Cluster, own: PeerId, s: &mut TcpStream) -> io::Resul
     let cluster = s.read_u64().await?;
     let seed = s.read_u64().await?;
     let n = s.read_u16().await?;
+    let lanes = s.read_u16().await?;
     let sender = PeerId(s.read_u16().await?);
     let recipient = s.read_u16().await?;
     if magic != MAGIC
         || cluster != c.id
         || seed != c.seed
         || n as usize != c.nodes.len()
+        || lanes != c.lanes
         || recipient != own.0
         || sender == own
     {
@@ -350,82 +355,209 @@ fn application_loop(mut rx: mpsc::Receiver<AppWork>, metrics: Arc<Metrics>) -> i
     }
     Err(invalid("application channel closed"))
 }
-fn ordering_loop(
-    mut orderer: Orderer,
-    mut rx: mpsc::Receiver<Input>,
-    app: mpsc::Sender<AppWork>,
-    net: mpsc::Sender<NetWork>,
-    metrics: Arc<Metrics>,
-    own: PeerId,
-    report_stats: bool,
-) -> io::Result<()> {
-    let mut last_stats = std::time::Instant::now();
-    let mut reported_dropped = 0;
-    while let Some(input) = rx.blocking_recv() {
-        let event = match input {
-            Input::Peer(sender, message) => Event::Peer(sender, message),
-            Input::ClientBatch(group) => {
-                let requests = group.iter().map(|(r, _)| *r).collect();
-                // FIFO: registration precedes all decisions caused by this event.
-                app.blocking_send(AppWork::Register(group))
-                    .map_err(io::Error::other)?;
-                Event::ClientBatch(requests)
+// Lane numbers are implicit in global wire slots. Requests route by immutable proxy identity.
+#[allow(clippy::large_enum_variant)]
+enum LaneWork { Event(u16, Event), Tick, Wake }
+#[allow(clippy::large_enum_variant)]
+enum MergeWork { Decision(u64, Value), Snapshot(u16, Stats) }
+#[derive(Default)]
+struct Progress { merged: AtomicU64, demand: AtomicU64 }
+const GLOBAL_LOG_LIMIT:u64=1_000_000;
+fn lane_count_before(end:u64,lane:u16,lanes:u16)->u64 {
+    if end<=lane as u64 {0} else {(end-1-lane as u64)/lanes as u64+1}
+}
+fn local_message(m:PeerMessage,lanes:u16)->(u16,PeerMessage) {
+    match m {
+        PeerMessage::Request(c)=>(pipeline::partition(c.proxy_sequence,c.proxy,lanes),m),
+        PeerMessage::Consensus{slot,message}=>{
+            let (lane,round)=pipeline::split(slot.0,lanes);
+            (lane,PeerMessage::Consensus{slot:Slot(round),message})
+        }
+        PeerMessage::Decision{slot,value}=>{
+            let (lane,round)=pipeline::split(slot.0,lanes);
+            (lane,PeerMessage::Decision{slot:Slot(round),value})
+        }
+        PeerMessage::CatchUp{from}=>{
+            let (lane,round)=pipeline::split(from.0,lanes);
+            (lane,PeerMessage::CatchUp{from:Slot(round)})
+        }
+    }
+}
+fn global_message(m:PeerMessage,lane:u16,lanes:u16)->io::Result<PeerMessage>{
+    let slot=|s:Slot|pipeline::join(lane,s.0,lanes).map(Slot).ok_or(invalid("global slot overflow"));
+    Ok(match m {
+        PeerMessage::Request(_)=>m,
+        PeerMessage::Consensus{slot:s,message}=>PeerMessage::Consensus{slot:slot(s)?,message},
+        PeerMessage::Decision{slot:s,value}=>PeerMessage::Decision{slot:slot(s)?,value},
+        PeerMessage::CatchUp{from}=>PeerMessage::CatchUp{from:slot(from)?},
+    })
+}
+type LaneSenders=Vec<mpsc::Sender<LaneWork>>;
+fn router_loop(
+    mut rx:mpsc::Receiver<Input>, workers:LaneSenders,
+    app:mpsc::Sender<AppWork>, own:PeerId, lanes:u16, batch_size:usize,
+    metrics:Arc<Metrics>,
+)->io::Result<()> {
+    let mut seq=0u64;
+    while let Some(input)=rx.blocking_recv() {
+        match input {
+            Input::ClientBatch(group)=>{
+                let requests:Vec<_>=group.iter().map(|(r,_)|*r).collect();
+                app.blocking_send(AppWork::Register(group)).map_err(io::Error::other)?;
+                for chunk in requests.chunks(batch_size) {
+                    let c=crate::batch::build(chunk,own,seq).ok_or(invalid("batch"))?;
+                    let lane=pipeline::partition(seq,own.0,lanes);
+                    seq=seq.checked_add(1).ok_or(invalid("proxy sequence exhausted"))?;
+                    workers[lane as usize%workers.len()].blocking_send(LaneWork::Event(lane,Event::Admit(c))).map_err(io::Error::other)?;
+                }
             }
-            Input::Tick => {
+            Input::Peer(sender,m)=>{
+                let (lane,message)=local_message(m,lanes);
+                // Inbound overload must not stall all lanes. Transport permits loss/replay.
+                match workers[lane as usize%workers.len()].try_send(LaneWork::Event(lane,Event::Peer(sender,message))) {
+                    Ok(())=>{},
+                    Err(mpsc::error::TrySendError::Full(_))=>{metrics.dropped.fetch_add(1,Ordering::Relaxed);},
+                    Err(mpsc::error::TrySendError::Closed(_))=>return Err(invalid("lane worker stopped")),
+                }
+            }
+            Input::Tick=>{
                 app.blocking_send(AppWork::Tick).map_err(io::Error::other)?;
-                let dropped = metrics.dropped.load(Ordering::Relaxed);
-                if dropped != reported_dropped {
-                    eprintln!(
-                        "replica {}: outbound queue drops (cumulative): {}",
-                        own.0, dropped
-                    );
-                    reported_dropped = dropped;
+                for tx in &workers {
+                    match tx.try_send(LaneWork::Tick) {
+                        Ok(())|Err(mpsc::error::TrySendError::Full(_))=>{},
+                        Err(mpsc::error::TrySendError::Closed(_))=>return Err(invalid("lane worker stopped")),
+                    }
                 }
-                if report_stats && last_stats.elapsed() >= Duration::from_secs(1) {
-                    let s = orderer.stats();
-                    let applied = metrics.applied.load(Ordering::Relaxed);
-                    let executed = metrics.executed.load(Ordering::Relaxed);
-                    eprintln!(
-                        "rabia_stats replica={} installed={} nonempty={} empty={} batch_entries={} new_requests={} local_decisions={} local_fast={} local_slow={} local_phases={} coin_requests={} learned={} applied={} executed={}",
-                        own.0,
-                        s.installed,
-                        s.nonempty,
-                        s.empty,
-                        s.batch_entries,
-                        s.new_requests,
-                        s.local_decisions,
-                        s.local_fast,
-                        s.local_slow,
-                        s.local_phases,
-                        s.coin_requests,
-                        s.learned,
-                        applied,
-                        executed
-                    );
-                    last_stats = std::time::Instant::now();
-                }
-                Event::Tick
-            }
-        };
-        for effect in orderer.step(event).map_err(io::Error::other)? {
-            match effect {
-                OrderEffect::Apply(slot, value) => app
-                    .blocking_send(AppWork::Apply(slot, value))
-                    .map_err(io::Error::other)?,
-                OrderEffect::Send(peer, message) => net
-                    .blocking_send(NetWork::Send(peer, message))
-                    .map_err(io::Error::other)?,
-                OrderEffect::Broadcast(message) => net
-                    .blocking_send(NetWork::Broadcast(message))
-                    .map_err(io::Error::other)?,
-                // Registration already consults the application cache. Because
-                // all Apply/Register messages use the same FIFO producer,
-                // an ordered retry's prior Apply precedes its registration.
-                OrderEffect::Lookup(_) => {}
             }
         }
     }
-    Err(invalid("ordering channel closed"))
+    Err(invalid("router channel closed"))
+}
+struct LaneWorker {
+    lanes:u16, window:u64, owned:BTreeMap<u16,Orderer>,
+    progress:Arc<Progress>, net:mpsc::Sender<NetWork>,
+    merge:mpsc::Sender<MergeWork>, seen:(u64,u64),
+}
+impl LaneWorker {
+    fn run_event(&mut self,lane:u16,event:Event)->io::Result<()> {
+        let owner=self.owned.get_mut(&lane).ok_or(invalid("wrong lane worker"))?;
+        for effect in owner.step(event).map_err(io::Error::other)? {
+            match effect {
+                OrderEffect::Apply(slot,value)=>{
+                    let global=pipeline::join(lane,slot.0,self.lanes).ok_or(invalid("global slot overflow"))?;
+                    self.merge.blocking_send(MergeWork::Decision(global,value)).map_err(io::Error::other)?;
+                }
+                OrderEffect::Send(peer,m)=>self.net.blocking_send(NetWork::Send(peer,global_message(m,lane,self.lanes)?)).map_err(io::Error::other)?,
+                OrderEffect::Broadcast(m)=>self.net.blocking_send(NetWork::Broadcast(global_message(m,lane,self.lanes)?)).map_err(io::Error::other)?,
+                OrderEffect::Lookup(_)=>{},
+            }
+        }
+        Ok(())
+    }
+    fn refresh(&mut self)->io::Result<()> {
+        let merged=self.progress.merged.load(Ordering::Acquire);
+        let demand=self.progress.demand.load(Ordering::Acquire);
+        if (merged,demand)==self.seen{return Ok(());}
+        self.seen=(merged,demand);
+        let end=merged.saturating_add(self.window).min(GLOBAL_LOG_LIMIT);
+        let keys:Vec<_>=self.owned.keys().copied().collect();
+        for lane in keys {
+            self.owned.get_mut(&lane).unwrap().set_window(
+                lane_count_before(end,lane,self.lanes),lane_count_before(demand,lane,self.lanes));
+            self.run_event(lane,Event::Wake)?;
+        }
+        Ok(())
+    }
+    fn run(mut self,mut rx:mpsc::Receiver<LaneWork>)->io::Result<()> {
+        self.refresh()?;
+        while let Some(work)=rx.blocking_recv() {
+            self.refresh()?;
+            match work {
+                LaneWork::Event(lane,event)=>self.run_event(lane,event)?,
+                LaneWork::Wake=>{},
+                LaneWork::Tick=>{
+                    let keys:Vec<_>=self.owned.keys().copied().collect();
+                    for lane in keys {
+                        self.run_event(lane,Event::Tick)?;
+                        self.merge.blocking_send(MergeWork::Snapshot(lane,self.owned[&lane].stats())).map_err(io::Error::other)?;
+                    }
+                }
+            }
+        }
+        Err(invalid("lane channel closed"))
+    }
+}
+struct Merger {
+    lanes:u16, window:Window, workers:LaneSenders, progress:Arc<Progress>,
+    metrics:Arc<Metrics>, app:mpsc::Sender<AppWork>, own:PeerId, report:bool,
+}
+impl Merger {
+    fn run(mut self,mut rx:mpsc::Receiver<MergeWork>)->io::Result<()> {
+        let mut samples=vec![Stats::default();self.lanes as usize];
+        let mut buffered=0u64;
+        let mut peak=0u64;
+        let mut out_of_order=0u64;
+        let mut idle=0u64;
+        let mut last=std::time::Instant::now();
+        let mut reported_dropped=0;
+        while let Some(work)=rx.blocking_recv() {
+            match work {
+                MergeWork::Decision(slot,value)=>{
+                    if self.window.offer(slot,value)!=Offer::Inserted {
+                        return Err(invalid("duplicate/conflicting/outside decision from lane"));
+                    }
+                    buffered+=1;
+                    peak=peak.max(buffered);
+                    if slot!=self.window.next(){out_of_order+=1;}
+                    let (lane,_)=pipeline::split(slot,self.lanes);
+                    let mut changed=false;
+                    if matches!(value,Value::Command(c) if c!=pipeline::idle_command(lane)) {
+                        let end=slot.checked_add(1).ok_or(invalid("demand overflow"))?;
+                        if end>self.progress.demand.load(Ordering::Relaxed){
+                            self.progress.demand.store(end,Ordering::Release);
+                            changed=true;
+                        }
+                    }
+                    while let Some((s,v))=self.window.pop() {
+                        let (lane,_)=pipeline::split(s,self.lanes);
+                        let v=if matches!(v,Value::Command(c) if c==pipeline::idle_command(lane)){
+                            idle+=1;
+                            Value::Empty
+                        }else{v};
+                        self.app.blocking_send(AppWork::Apply(Slot(s),v)).map_err(io::Error::other)?;
+                        buffered-=1;
+                        self.progress.merged.store(s+1,Ordering::Release);
+                        changed=true;
+                    }
+                    if changed {
+                        // Nonblocking wake; busy workers read watermarks before every event.
+                        for tx in &self.workers {
+                            match tx.try_send(LaneWork::Wake) {
+                                Ok(())|Err(mpsc::error::TrySendError::Full(_))=>{},
+                                Err(mpsc::error::TrySendError::Closed(_))=>return Err(invalid("lane stopped")),
+                            }
+                        }
+                    }
+                }
+                MergeWork::Snapshot(lane,s)=>{
+                    samples[lane as usize]=s;
+                    let dropped=self.metrics.dropped.load(Ordering::Relaxed);
+                    if dropped!=reported_dropped {
+                        eprintln!("replica {}: outbound queue drops (cumulative): {}",self.own.0,dropped);
+                        reported_dropped=dropped;
+                    }
+                    if self.report && last.elapsed()>=Duration::from_secs(1){
+                        let sum=|f:fn(&Stats)->u64|samples.iter().map(f).sum::<u64>();
+                        let merged=self.progress.merged.load(Ordering::Relaxed);
+                        let applied=self.metrics.applied.load(Ordering::Relaxed);
+                        eprintln!("rabia_stats replica={} installed={} nonempty={} empty={} batch_entries={} new_requests={} local_decisions={} local_fast={} local_slow={} local_phases={} coin_requests={} learned={} applied={} executed={} merged={} buffered={} peak_buffered={} out_of_order={} idle={} lanes={}",self.own.0,sum(|s|s.installed),sum(|s|s.nonempty),sum(|s|s.empty),sum(|s|s.batch_entries),sum(|s|s.new_requests),sum(|s|s.local_decisions),sum(|s|s.local_fast),sum(|s|s.local_slow),sum(|s|s.local_phases),sum(|s|s.coin_requests),sum(|s|s.learned),applied,self.metrics.executed.load(Ordering::Relaxed),merged,buffered,peak,out_of_order,idle,self.lanes);
+                        last=std::time::Instant::now();
+                    }
+                }
+            }
+        }
+        Err(invalid("merger channel closed"))
+    }
 }
 fn enqueue(
     writers: &[Option<mpsc::Sender<Arc<[u8]>>>],
@@ -561,51 +693,53 @@ fn io_runtime(name: &str, threads: usize) -> io::Result<tokio::runtime::Runtime>
 }
 /// Independent scheduling domains. The binary treats any owner failure as
 /// process-terminal; no worker is restarted with lost volatile state.
-pub async fn serve(c: Cluster, own: PeerId) -> io::Result<()> {
-    let node = c
-        .nodes
-        .get(own.0 as usize)
-        .ok_or(invalid("local ID"))?
-        .clone();
-    let config = Config::new(c.nodes.len() as u16).map_err(io::Error::other)?;
-    let mut orderer =
-        Orderer::new(config, own, c.seed, Limits::default()).map_err(io::Error::other)?;
-    orderer
-        .set_batch_size(setting("RABIA_CONSENSUS_BATCH", 1, crate::MAX_BATCH)?)
-        .map_err(io::Error::other)?;
-    let peer_batch = setting("RABIA_PEER_BATCH", 1, 64)?;
-    let client_workers = setting("RABIA_CLIENT_WORKERS", 1, 64)?;
-    let peer_workers = setting("RABIA_PEER_WORKERS", 1, 64)?;
-    let app_window = setting("RABIA_APP_WINDOW", 64, 4096)?;
-    let report_stats = std::env::var_os("RABIA_STATS").is_some_and(|v| v == "1");
-    let c = Arc::new(c);
-    let metrics = Arc::new(Metrics::default());
-    let (input_tx, input_rx) = mpsc::channel(QUEUE);
-    let (app_tx, app_rx) = mpsc::channel(app_window);
-    let (net_tx, net_rx) = mpsc::channel(QUEUE);
-    let (fault_tx, mut fault_rx) = mpsc::channel(4);
-    let m = metrics.clone();
-    worker("rabia-apply", fault_tx.clone(), move || {
-        application_loop(app_rx, m)
-    })?;
-    let m = metrics.clone();
-    worker("rabia-order", fault_tx.clone(), move || {
-        ordering_loop(orderer, input_rx, app_tx, net_tx, m, own, report_stats)
-    })?;
-    let tx = input_tx.clone();
-    worker("rabia-client", fault_tx.clone(), move || {
-        io_runtime("rabia-client-io", client_workers)?.block_on(client_service(node.client, tx))
-    })?;
-    worker("rabia-peer", fault_tx, move || {
-        io_runtime("rabia-peer-io", peer_workers)?
-            .block_on(peer_service(c, own, input_tx, net_rx, peer_batch, metrics))
-    })?;
-    Err(io::Error::other(
-        fault_rx
-            .recv()
-            .await
-            .unwrap_or_else(|| "all workers stopped".to_owned()),
-    ))
+pub async fn serve(mut c:Cluster,own:PeerId)->io::Result<()> {
+    let node=c.nodes.get(own.0 as usize).ok_or(invalid("local ID"))?.clone();
+    let config=Config::new(c.nodes.len() as u16).map_err(io::Error::other)?;
+    let lanes=setting("RABIA_PIPELINE_LANES",1,64)? as u16;
+    let worker_count=setting("RABIA_CONSENSUS_WORKERS",1,lanes as usize)?;
+    let rounds=setting("RABIA_PIPELINE_ROUNDS",2,64)?;
+    let window=rounds*lanes as usize;
+    let batch_size=setting("RABIA_CONSENSUS_BATCH",1,crate::MAX_BATCH)?;
+    let peer_batch=setting("RABIA_PEER_BATCH",1,64)?;
+    let client_workers=setting("RABIA_CLIENT_WORKERS",1,64)?;
+    let peer_workers=setting("RABIA_PEER_WORKERS",1,64)?;
+    let app_window=setting("RABIA_APP_WINDOW",64,4096)?;
+    let report=std::env::var_os("RABIA_STATS").is_some_and(|v|v=="1");
+    c.lanes=lanes;
+    let c=Arc::new(c);
+    let metrics=Arc::new(Metrics::default());
+    let progress=Arc::new(Progress::default());
+    let (input_tx,input_rx)=mpsc::channel(QUEUE);
+    let (app_tx,app_rx)=mpsc::channel(app_window);
+    let (net_tx,net_rx)=mpsc::channel(QUEUE);
+    let (merge_tx,merge_rx)=mpsc::channel(window+lanes as usize);
+    let (fault_tx,mut fault_rx)=mpsc::channel(worker_count+5);
+    let mut workers=Vec::new();
+    for w in 0..worker_count {
+        let mut owned=BTreeMap::new();
+        for lane in (w..lanes as usize).step_by(worker_count) {
+            let mut o=Orderer::new(config,own,c.seed,Limits::default()).map_err(io::Error::other)?;
+            o.configure_lane(lane as u16,lanes);
+            owned.insert(lane as u16,o);
+        }
+        let (tx,rx)=mpsc::channel(QUEUE);
+        workers.push(tx);
+        let owner=LaneWorker{lanes,window:window as u64,owned,progress:progress.clone(),net:net_tx.clone(),merge:merge_tx.clone(),seen:(u64::MAX,u64::MAX)};
+        worker(&format!("rabia-lane-{w}"),fault_tx.clone(),move||owner.run(rx))?;
+    }
+    drop(net_tx);
+    drop(merge_tx);
+    let m=metrics.clone();
+    worker("rabia-apply",fault_tx.clone(),move||application_loop(app_rx,m))?;
+    let merger=Merger{lanes,window:Window::new(window),workers:workers.clone(),progress,metrics:metrics.clone(),app:app_tx.clone(),own,report};
+    worker("rabia-merge",fault_tx.clone(),move||merger.run(merge_rx))?;
+    let m=metrics.clone();
+    worker("rabia-router",fault_tx.clone(),move||router_loop(input_rx,workers,app_tx,own,lanes,batch_size,m))?;
+    let tx=input_tx.clone();
+    worker("rabia-client",fault_tx.clone(),move||io_runtime("rabia-client-io",client_workers)?.block_on(client_service(node.client,tx)))?;
+    worker("rabia-peer",fault_tx,move||io_runtime("rabia-peer-io",peer_workers)?.block_on(peer_service(c,own,input_tx,net_rx,peer_batch,metrics)))?;
+    Err(io::Error::other(fault_rx.recv().await.unwrap_or_else(||"all workers stopped".to_owned())))
 }
 pub async fn call(addr: SocketAddr, request: Request) -> io::Result<Response> {
     let mut s = timeout(IO_TIMEOUT, TcpStream::connect(addr))
