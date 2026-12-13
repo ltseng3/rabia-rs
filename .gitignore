@@ -8,3 +8,5 @@ __pycache__/
 /weak_mvc
 /evidence/verus-*/
 /evidence/v0-reproduction-*/
+
+/target/

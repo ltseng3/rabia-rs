@@ -355,3 +355,26 @@ impl Replica {
         Ok(Some(action))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn phase_counter_exhaustion_fails_closed() {
+        // Directly construct the boundary state; reaching it by execution
+        // would require u64::MAX phases.
+        let (mut replica, _) =
+            Replica::new(Config::new(3).unwrap(), PeerId(0), Slot(0), Command(1)).unwrap();
+        replica.phase = Phase(u64::MAX);
+        replica.stage = Stage::Coin {
+            candidate: Command(1),
+        };
+        assert_eq!(
+            replica.coin(Phase(u64::MAX), true),
+            Err(Error::PhaseExhausted)
+        );
+        assert!(replica.is_terminal());
+        assert_eq!(replica.decision(), None);
+    }
+}

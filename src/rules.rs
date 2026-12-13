@@ -186,3 +186,55 @@ pub fn resolve_votes(votes:&[Option<Vote>],q:usize) -> (r:Resolution)
 }
 
 } // verus!
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Independent small-domain oracle: a row is an array indexed by sender.
+    // In addition to valid quorums, exercise incomplete and contradictory rows.
+    #[test]
+    fn exhaustive_round_two_rows() {
+        let alphabet = [
+            None,
+            Some(Vote::Unknown),
+            Some(Vote::Known(Value::Empty)),
+            Some(Vote::Known(Value::Command(Command(0)))),
+            Some(Vote::Known(Value::Command(Command(1)))),
+        ];
+        let mut cases = 0usize;
+        for n in 1..=5usize {
+            for mut code in 0..alphabet.len().pow(n as u32) {
+                let mut row = Vec::with_capacity(n);
+                for _ in 0..n {
+                    row.push(alphabet[code % alphabet.len()]);
+                    code /= alphabet.len();
+                }
+                let present = row.iter().flatten().count();
+                let known: Vec<_> = row
+                    .iter()
+                    .filter_map(|v| match v {
+                        Some(Vote::Known(value)) => Some(*value),
+                        _ => None,
+                    })
+                    .collect();
+                for q in 0..=n + 1 {
+                    let expected = if known.windows(2).any(|pair| pair[0] != pair[1]) {
+                        Resolution::Conflict
+                    } else if q == 0 || present != q {
+                        Resolution::InvalidQuorum
+                    } else if known.is_empty() {
+                        Resolution::AllUnknown
+                    } else if known.len() == q {
+                        Resolution::Decide(known[0])
+                    } else {
+                        Resolution::Advance(known[0])
+                    };
+                    assert_eq!(resolve_votes(&row, q), expected, "{row:?}, q={q}");
+                    cases += 1;
+                }
+            }
+        }
+        assert_eq!(cases, 26_365);
+    }
+}

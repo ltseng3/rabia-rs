@@ -31,6 +31,18 @@ CASES=[
     ("overwrite_sent_vote","operational.rs",
      "&& sub(a.states,b.states) && sub(a.votes,b.votes) && sub(a.decisions,b.decisions)",
      "&& sub(a.states,b.states) && sub(a.decisions,b.decisions)"),
+    ("drop_self_vote","value_carrying.rs",
+     "quorum(p.vote_seen[i],p.votes,n),p.vote_seen[i][i]==p.votes[i],",
+     "quorum(p.vote_seen[i],p.votes,n),"),
+    ("fabricated_initial_payload","value_carrying.rs",
+     "==> count(h.binary.proposal_seen[i],h.payload[0].states[i].unwrap())>=q(h.binary.n)",
+     "==> true"),
+    ("executable_premature_decision","rules.rs",
+     "if count==q { Resolution::Decide(v) } else { Resolution::Advance(v) }",
+     "Resolution::Decide(v)"),
+    ("executable_ignore_conflict","rules.rs",
+     "if !same_value(previous,value) {",
+     "if false {"),
 ]
 
 def main():
@@ -39,15 +51,18 @@ def main():
     for name,file,old,new in CASES:
         with tempfile.TemporaryDirectory(prefix="rabia-mut-") as td:
             p=pathlib.Path(td)
-            for src in ("weak_mvc.rs","operational.rs"):
+            for src in ("weak_mvc.rs","operational.rs","value_carrying.rs"):
                 shutil.copyfile(ROOT/"spec"/src,p/src)
+            shutil.copyfile(ROOT/"src"/"rules.rs",p/"rules.rs")
             target=p/file
             s=target.read_text()
             if s.count(old)!=1:
                 raise RuntimeError(f"{name}: mutation anchor not unique ({s.count(old)})")
             target.write_text(s.replace(old,new))
-            entry="weak_mvc.rs" if file=="weak_mvc.rs" else "operational.rs"
-            proc=subprocess.run([VERUS,"--no-cheating",str(p/entry)],cwd=p,
+            command=[VERUS,"--no-cheating"]
+            if file=="rules.rs":
+                command.append("--crate-type=lib")
+            proc=subprocess.run(command+[str(p/file)],cwd=p,
                                 capture_output=True,text=True,timeout=120)
             output=proc.stdout+"\n"+proc.stderr
             (OUT/(name+".log")).write_text(output)

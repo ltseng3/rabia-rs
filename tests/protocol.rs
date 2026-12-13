@@ -217,3 +217,50 @@ fn membership_and_conflicting_candidate_checks() {
     );
     assert!(r.is_terminal());
 }
+
+#[test]
+fn fast_forfeit_returns_empty_not_command_zero() {
+    let mut r = node(0, 0);
+    assert_eq!(
+        r.receive(msg(1, Message::Proposal(Command(1))))
+            .unwrap()
+            .effects,
+        vec![Effect::Broadcast(state(0, Value::Empty))]
+    );
+    assert_eq!(
+        r.receive(msg(1, state(0, Value::Empty))).unwrap().effects,
+        vec![Effect::Broadcast(vote(0, Vote::Known(Value::Empty)))]
+    );
+    assert_eq!(
+        r.receive(msg(1, vote(0, Vote::Known(Value::Empty))))
+            .unwrap()
+            .effects,
+        vec![Effect::Decide(Value::Empty)]
+    );
+    assert_eq!(r.decision(), Some(Value::Empty));
+}
+
+#[test]
+fn all_unknown_coin_zero_advances_with_empty() {
+    let mut r = node(1, 42);
+    let x = Value::Command(Command(42));
+    assert_eq!(
+        r.receive(msg(2, Message::Proposal(Command(43))))
+            .unwrap()
+            .effects,
+        vec![Effect::Broadcast(state(0, Value::Empty))]
+    );
+    assert_eq!(
+        r.receive(msg(0, state(0, x))).unwrap().effects,
+        vec![Effect::Broadcast(vote(0, Vote::Unknown))]
+    );
+    assert_eq!(
+        r.receive(msg(2, vote(0, Vote::Unknown))).unwrap().effects,
+        vec![Effect::RequestCoin(Phase(0))]
+    );
+    assert_eq!(
+        r.coin(Phase(0), false).unwrap().effects,
+        vec![Effect::Broadcast(state(1, Value::Empty))]
+    );
+    assert_eq!(r.coin(Phase(0), true).unwrap().status, Status::Stale);
+}

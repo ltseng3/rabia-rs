@@ -10,7 +10,7 @@ The crate models one slot with static dense membership, positive odd n=2f+1, q=f
 
 ## Build and test
 
-Pinned CI Rust: 1.99.1. No external Cargo dependencies.
+Pinned CI Rust: 1.99.1. The executable rule module uses the pinned Verus standard library/macros (via Cargo, with a committed lockfile); no networking, application or async dependencies. Ghost specifications are erased in the Cargo build.
 
 ```sh
 cargo test --locked
@@ -28,11 +28,13 @@ Use Verus 0.2026.10.18.7d82994 with Rust 1.99.1.
 ```sh
 VERUS_BIN=/absolute/path/to/verus bash checks/run_verus.sh
 "$VERUS_BIN" --no-cheating spec/operational.rs
+"$VERUS_BIN" --no-cheating spec/value_carrying.rs
+"$VERUS_BIN" --no-cheating --crate-type=lib src/rules.rs
 VERUS_BIN="$VERUS_BIN" python3 checks/check_verus_mutations.py
 bash checks/run_smt.sh
 ```
 
-The V1 proofs establish abstract safety for the original binary-state history and trace model; that is **not** yet an executable proof of the value-carrying implementation. V2 must establish projection, payload provenance, local coin availability and executable refinement. Original Coq reproduction passed; Ivy and Veil reruns remain open. See [V0 audit](docs/v0-audit.md) and [original proof argument](docs/proof.md).
+The V1 proofs establish abstract safety for the original binary-state history and trace model; that is **not** yet an executable proof of the value-carrying implementation. The relational value-carrying proof establishes payload provenance, candidate uniqueness and local coin availability. The actual round-two resolver is also verified from the same source Cargo compiles. Full concrete-state-to-model refinement remains open. Original Coq reproduction passed; Ivy and Veil reruns remain open. See [V0 audit](docs/v0-audit.md) and [original proof argument](docs/proof.md).
 
 ## Public-release discipline
 

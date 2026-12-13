@@ -5,6 +5,7 @@ on:
       - 'src/**'
       - 'tests/**'
       - 'Cargo.*'
+      - 'rust-toolchain.toml'
       - '.github/workflows/rust.yml'
   pull_request:
   workflow_dispatch:
@@ -24,21 +25,14 @@ jobs:
           rustup default 1.99.1
           rustc --version
           cargo --version
-      - name: Bootstrap Cargo lockfile for proof-library integration
-        run: |
-          cargo generate-lockfile
-          cat Cargo.lock
       - name: Test debug
         run: cargo test --locked
       - name: Test release
         if: always()
         run: cargo test --locked --release
-      - name: Format diagnostics
+      - name: Formatting
         if: always()
-        run: |
-          cargo fmt --all
-          git diff -- src tests
-          git diff --exit-code -- src tests
+        run: cargo fmt --all -- --check
       - name: Clippy
         if: always()
         run: cargo clippy --locked --all-targets -- -D warnings
