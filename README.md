@@ -1,6 +1,6 @@
 # Rabia-RS — experimental partitioned pipeline (V5)
 
-Research implementation of Rabia's value-carrying Weak-MVC and in-memory state-machine replication. The original SOSP 2021 Rabia paper and [2024 errata](https://cs.nyu.edu/~apanda/classes/sp26/papers/rabia-errata.pdf) are the protocol references. V1 and V2 remain on their respective review branches; V3 and V4 are **not yet fully formally verified** or production-ready. This branch is the V5 partitioned-pipeline experiment; the earlier branches are retained as baselines.
+Research implementation of Rabia's value-carrying Weak-MVC and in-memory state-machine replication. The original SOSP 2021 Rabia paper and [2024 errata](https://cs.nyu.edu/~apanda/classes/sp26/papers/rabia-errata.pdf) are the protocol references. V1 and V2 remain on their respective review branches; V3–V5 are **not yet fully formally verified** or production-ready. This branch is the V5 partitioned-pipeline experiment; the earlier branches are retained as baselines.
 
 ## Scope
 
@@ -133,7 +133,7 @@ Counts overlap; do not add them as independent theorems. All use --no-cheating. 
 
 ## Single-machine CloudLab benchmark
 
-The executable [bench-rabia-parallel.sh](bench-rabia-parallel.sh) builds the release server, starts real localhost replica processes, drives the binary client protocol, records raw samples and terminates processes after each trial. Linux, Bash, Python >=3.11, taskset and lscpu are required. Cargo uses the committed lockfile.
+The executable [bench-rabia-parallel.sh](bench-rabia-parallel.sh) (V5 defaults to one lane; the V5 sweep wrapper is described below) builds the release server, starts real localhost replica processes, drives the binary client protocol, records raw samples and terminates processes after each trial. Linux, Bash, Python >=3.11, taskset and lscpu are required. Cargo uses the committed lockfile.
 
 ```bash
 git fetch origin
@@ -176,7 +176,7 @@ Results: environment.txt (revision, dirty state, CPU topology and settings), res
 
 ## Historical benchmark results (user-reported CloudLab measurements)
 
-These results precede the parallel-runtime change. They are user-provided terminal output, not CI measurements. Exact hardware details/raw CSV and exact run revisions were not supplied in the conversation; branch labels identify the experiment families, not certified commit pins. Do not treat the microbenchmark as distributed throughput or infer a bottleneck from throughput alone. No measured V4 parallel-runtime result yet.
+These results precede the parallel-runtime change. They are user-provided terminal output, not CI measurements. Exact hardware details/raw CSV and exact run revisions were not supplied in the conversation; branch labels identify the experiment families, not certified commit pins. Do not treat the microbenchmark as distributed throughput or infer a bottleneck from throughput alone. The V4 parallel-runtime measurements appear below; no V5 performance measurements yet.
 
 ### Synthetic Weak-MVC core (five trials, 10 million slots/trial)
 
@@ -287,3 +287,22 @@ To isolate physical worker parallelism, use PIPELINE_LANES=8 CONSENSUS_WORKERS="
 Counters include merged prefix, buffered decisions and peak, out-of-order arrivals, idle no-op slots, and application lag = merged - applied. Lane counters are cumulative snapshots taken asynchronously; installed is their sum within R0, not a precise simultaneous count, and new_requests sums lane-local IDs (not globally unique). The global executed count is authoritative. The historical "outbound queue drops" label includes inbound routing queue drops on V5. No performance result for V5 yet.
 
 Verification scope: routing arithmetic and the actual bounded merge-buffer implementation are new proof targets; per-slot exact payload equality, application cursor and ordered execution proofs are retained. The global lane/refinement, authentic no-op demand and decision provenance, routing adapter, channel composition, full codec, response routing and end-to-end linearizability remain open; tests do not substitute for these proofs. No shared reservation mechanism or cross-lane queue transfer. No liveness claim.
+
+### V5 verification checkpoint (2026-12-13)
+
+Both [Rust CI](https://github.com/ltseng3/rabia-rs/actions/runs/49175278305) and [Verus + Coq CI](https://github.com/ltseng3/rabia-rs/actions/runs/49175278315) passed at exact code revision [7b3535e9](https://github.com/ltseng3/rabia-rs/tree/7b3535e9e3022b0c7d46448dcebc45d44bdb10e2). 28 Rust tests passed in debug and release; rustfmt, Clippy with warnings denied, and Bash/embedded Python syntax checks passed. Existing three-process TCP tests pass with one lane; four lanes/one worker and four lanes/two workers also pass real process regressions. The targeted pipeline smoke verifies a first request in lane 2 with earlier idle lanes, two genuine idle no-op decisions, quiescence across consecutive samples, and cross-lane retries after a replica crash. It is a test, not a liveness proof.
+
+| Verus target | Verified items | Errors |
+|---|---:|---:|
+| Abstract original/operational/value-carrying roots | 31 / 51 / 63 | 0 |
+| Executable rules | 28 | 0 |
+| Sender row | 7 | 0 |
+| Sequential KV | 23 | 0 |
+| Combined ledger + pipeline | 83 | 0 |
+| Combined batch application | 30 | 0 |
+
+The combined ledger root adds 14 verified items relative to V4. Counts overlap. The actual pipeline implementation proves partition formula and bounds, split quotient/remainder and reconstruction, checked join with overflow rejection, exact recognition and normalization of reserved idle commands, preservation of the tagged ring invariant (occupied cells inside the current global window with matching modulo index), no overwrites of occupied cells, and extraction only of the exact next global slot, advancing by one. Unsuccessful extraction preserves cursor and contents. These contracts are local; the actual runtime must establish their preconditions and authentic decision inputs. There are no new custom assumptions or trusted project proof bodies in the checked code. The three abstract consensus files and src/rules.rs, src/replica.rs and src/batch_apply.rs are byte-identical to the V4 baseline.
+
+All 27/27 proof mutation controls were rejected with substantive Verus errors. The four new V5 controls omit the proxy offset from partitioning, skip a gap, advance the merger cursor twice, and remove the window bound. See checks/check_verus_mutations.py. The original Coq reproduction passes; Ivy/Veil reruns remain outstanding.
+
+Open: global trace refinement of each actual Replica and lane Orderer; request origin and pending conservation; correct lane and slot routing, watermarks and bounded admission under asynchronous workers; authenticity and progress of demand-driven no-ops; agreement of the globally merged prefix; channel and response composition; full codec proof and client-visible linearizability. Current FIFO/atomic/channel and network contracts are trusted, and deterministic coin, loss/replay, slow head and resource limits mean no probabilistic progress claim. No independent autonomous review or CloudLab performance validation was performed here.
