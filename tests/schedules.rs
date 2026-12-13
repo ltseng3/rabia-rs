@@ -1,6 +1,7 @@
 //! Deterministic delivery-order stress tests. No claim of liveness.
 use rabia_rs::*;
 #[derive(Clone, Copy)]
+#[allow(clippy::large_enum_variant)] // Test events mirror the bounded Copy wire payload.
 enum Event {
     Wire(Envelope),
     Coin(Phase, bool),
