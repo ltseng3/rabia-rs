@@ -4,7 +4,19 @@ use vstd::prelude::*;
 
 verus! {
 
-/// Complete inline request and proxy ordering identity, not a payload hash.
+pub const MAX_BATCH:usize=32;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub struct BatchItem {
+    pub client:u64,
+    pub sequence:u64,
+    pub operation:u8,
+    pub key:u32,
+    pub value:u64,
+}
+
+/// Complete inline ordered batch, never a payload hash. First request and
+/// proxy order are inline; unused tail entries are None.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub struct Command {
     pub client:u64,
@@ -14,11 +26,12 @@ pub struct Command {
     pub operation:u8,
     pub key:u32,
     pub value:u64,
+    pub tail:[Option<BatchItem>;31],
 }
 impl Command {
     /// Test fixture, never used by the production request admission path.
     pub fn sample(v:u64) -> Self {
-        Self {client:0,sequence:v,proxy_sequence:v,proxy:0,operation:1,key:0,value:v}
+        Self {client:0,sequence:v,proxy_sequence:v,proxy:0,operation:1,key:0,value:v,tail:[None;31]}
     }
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -206,11 +219,40 @@ pub trait ExactEq: Copy {
     fn exact_eq(self, other:Self) -> (r:bool)
         ensures r==(self==other);
 }
+fn item_eq(a:Option<BatchItem>,b:Option<BatchItem>)->(r:bool)
+    ensures r==(a==b)
+{
+    match (a,b) {
+        (None,None)=>true,
+        (Some(x),Some(y))=>x.client==y.client && x.sequence==y.sequence
+            && x.operation==y.operation && x.key==y.key && x.value==y.value,
+        _=>false,
+    }
+}
+fn tail_eq(a:&[Option<BatchItem>;31],b:&[Option<BatchItem>;31])->(r:bool)
+    ensures r==(*a==*b)
+{
+    let mut i=0usize;
+    while i<31
+        invariant i<=31,forall|j:int|0<=j<i ==> #[trigger] a@[j]==b@[j]
+        decreases 31-i
+    {
+        if !item_eq(a[i],b[i]) {
+            assert(a@[i as int]!=b@[i as int]);
+            return false;
+        }
+        i+=1;
+    }
+    assert(a@ =~= b@);
+    assert(*a==*b);
+    true
+}
 impl ExactEq for Command {
     fn exact_eq(self,other:Self) -> (r:bool) {
         self.client==other.client && self.sequence==other.sequence
         && self.proxy_sequence==other.proxy_sequence && self.proxy==other.proxy
         && self.operation==other.operation && self.key==other.key && self.value==other.value
+        && tail_eq(&self.tail,&other.tail)
     }
 }
 impl ExactEq for Value {

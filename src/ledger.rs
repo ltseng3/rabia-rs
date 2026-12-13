@@ -38,7 +38,7 @@ pub fn command_from(r:Request,proxy:u16,proxy_sequence:u64)->(c:Command)
         Operation::Put{key,value}=>(1u8,key,value),
         Operation::Delete{key}=>(2u8,key,0u64),
     };
-    Command{client:r.id.client,sequence:r.id.sequence,proxy_sequence,proxy,operation,key,value}
+    Command{client:r.id.client,sequence:r.id.sequence,proxy_sequence,proxy,operation,key,value,tail:[None;31]}
 }
 
 pub struct Snapshot {

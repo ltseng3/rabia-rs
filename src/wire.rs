@@ -2,10 +2,10 @@
 //! Transport binds sender and cluster; decoded bytes alone are not authentic.
 use crate::request::request_of;
 use crate::smr::PeerMessage;
-use crate::{Command, Message, Phase, Slot, Value, Vote};
+use crate::{BatchItem, Command, MAX_BATCH, Message, Phase, Slot, Value, Vote};
 
 pub const COMMAND_LEN: usize = 39;
-pub const MAX_FRAME: usize = 64;
+pub const MAX_FRAME: usize = 64 + 31 * 29;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DecodeError {
     Truncated,
@@ -22,12 +22,23 @@ fn put_command(out: &mut Vec<u8>, c: Command) {
     out.extend(c.key.to_be_bytes());
     out.extend(c.value.to_be_bytes());
 }
+fn put_batch(out: &mut Vec<u8>, c: Command) {
+    put_command(out, c);
+    out.push(crate::batch::len(&c) as u8);
+    for e in c.tail.into_iter().flatten() {
+        out.extend(e.client.to_be_bytes());
+        out.extend(e.sequence.to_be_bytes());
+        out.push(e.operation);
+        out.extend(e.key.to_be_bytes());
+        out.extend(e.value.to_be_bytes());
+    }
+}
 fn put_value(out: &mut Vec<u8>, v: Value) {
     match v {
         Value::Empty => out.push(0),
         Value::Command(c) => {
             out.push(1);
-            put_command(out, c);
+            put_batch(out, c);
         }
     }
 }
@@ -36,13 +47,13 @@ pub fn encode(m: PeerMessage) -> Vec<u8> {
     match m {
         PeerMessage::Request(c) => {
             out.push(0);
-            put_command(&mut out, c);
+            put_batch(&mut out, c);
         }
         PeerMessage::Consensus { slot, message } => match message {
             Message::Proposal(c) => {
                 out.push(1);
                 out.extend(slot.0.to_be_bytes());
-                put_command(&mut out, c);
+                put_batch(&mut out, c);
             }
             Message::State { phase, value } => {
                 out.push(2);
@@ -102,14 +113,33 @@ impl Reader<'_> {
             operation: self.u8()?,
             key: u32::from_be_bytes(self.take()?),
             value: self.u64()?,
+            tail: [None; 31],
         };
         request_of(c).ok_or(DecodeError::Invalid)?;
+        Ok(c)
+    }
+    fn batch(&mut self) -> Result<Command, DecodeError> {
+        let mut c = self.command()?;
+        let count = self.u8()? as usize;
+        if count == 0 || count > MAX_BATCH {
+            return Err(DecodeError::Invalid);
+        }
+        for i in 0..count - 1 {
+            c.tail[i] = Some(BatchItem {
+                client: self.u64()?,
+                sequence: self.u64()?,
+                operation: self.u8()?,
+                key: u32::from_be_bytes(self.take()?),
+                value: self.u64()?,
+            });
+        }
+        crate::batch::requests(c).ok_or(DecodeError::Invalid)?;
         Ok(c)
     }
     fn value(&mut self) -> Result<Value, DecodeError> {
         match self.u8()? {
             0 => Ok(Value::Empty),
-            1 => Ok(Value::Command(self.command()?)),
+            1 => Ok(Value::Command(self.batch()?)),
             _ => Err(DecodeError::Invalid),
         }
     }
@@ -120,10 +150,10 @@ pub fn decode(bytes: &[u8]) -> Result<PeerMessage, DecodeError> {
     }
     let mut r = Reader { bytes };
     let m = match r.u8()? {
-        0 => PeerMessage::Request(r.command()?),
+        0 => PeerMessage::Request(r.batch()?),
         1 => PeerMessage::Consensus {
             slot: Slot(r.u64()?),
-            message: Message::Proposal(r.command()?),
+            message: Message::Proposal(r.batch()?),
         },
         2 => PeerMessage::Consensus {
             slot: Slot(r.u64()?),
@@ -160,16 +190,23 @@ pub fn decode(bytes: &[u8]) -> Result<PeerMessage, DecodeError> {
     Ok(m)
 }
 
+// Client wire compatibility: ordinary requests retain their old 40-byte
+// body; only peer messages use the new batch encoding.
 pub fn encode_client(r: crate::request::Request) -> Vec<u8> {
-    encode(PeerMessage::Request(r.command(crate::PeerId(0), 0)))
+    let mut out = vec![0];
+    put_command(&mut out, r.command(crate::PeerId(0), 0));
+    out
 }
 pub fn decode_client(bytes: &[u8]) -> Result<crate::request::Request, DecodeError> {
-    match decode(bytes)? {
-        PeerMessage::Request(c) if c.proxy == 0 && c.proxy_sequence == 0 => {
-            request_of(c).ok_or(DecodeError::Invalid)
-        }
-        _ => Err(DecodeError::Invalid),
+    let mut r = Reader { bytes };
+    if r.u8()? != 0 {
+        return Err(DecodeError::Invalid);
     }
+    let c = r.command()?;
+    if c.proxy != 0 || c.proxy_sequence != 0 || !r.bytes.is_empty() {
+        return Err(DecodeError::Invalid);
+    }
+    request_of(c).ok_or(DecodeError::Invalid)
 }
 pub fn encode_response(r: crate::request::Response) -> Vec<u8> {
     use crate::request::Response;
