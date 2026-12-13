@@ -10,4 +10,8 @@
 - V1 SMT results: checkpoint logs in evidence/; scripts imported and regenerate all queries and witnesses.
 - V1 raw init/next reachability proof: open.
 
+- Second CI run: 27 verified, 1 error (vote_support). [Run 49148354596](https://github.com/ltseng3/rabia-rs/actions/runs/49148354596).
+- Third CI run: same result. [Run 49150673551](https://github.com/ltseng3/rabia-rs/actions/runs/49150673551).
+- Fourth attempt: isolate state_vote_evidence and adjust only the quantifier trigger. [Run 49150986726](https://github.com/ltseng3/rabia-rs/actions/runs/49150986726). Result pending at time of this entry.
+
 Neither V0 nor V1 is accepted. A successful history proof alone does not establish reachability or executable refinement. Full historical generated SMT queries/models remain in the original checkpoint archive and can be regenerated with checks/run_smt.sh. CI logs are evidence only after inspecting their results.
