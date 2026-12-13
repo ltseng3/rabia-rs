@@ -1,0 +1,13 @@
+Z3 4.13.3.0
+n3_p4_agreement: unsat (expected unsat)
+n3_p4_validity: unsat (expected unsat)
+n5_p3_agreement: unsat (expected unsat)
+n5_p3_validity: unsat (expected unsat)
+started_pred: unsat (expected unsat)
+fast_accept: sat (expected sat)
+fast_forfeit: sat (expected sat)
+cross_phase_decisions: sat (expected sat)
+slow_path: sat (expected sat)
+mutation_decision_threshold: sat (expected sat)
+mutation_duplicate_votes: sat (expected sat)
+11/11 expected results

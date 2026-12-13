@@ -1,0 +1,17 @@
+Z3 4.13.3.0
+fold_overlap_induction: unsat (expected unsat)
+fold_monotonicity_induction: unsat (expected unsat)
+fold_disjoint_count_induction: unsat (expected unsat)
+majority_intersection: unsat (expected unsat)
+distinct_payload_majorities: unsat (expected unsat)
+unanimous_round_cannot_vote_unknown: unsat (expected unsat)
+initial_lock_without_proposal_majority: unsat (expected unsat)
+same_phase_nonunknown_vote_conflict: unsat (expected unsat)
+decision_lock_base: unsat (expected unsat)
+decision_lock_base_symmetric: unsat (expected unsat)
+arbitrary_phase_induction: unsat (expected unsat)
+induction_nonvacuity: sat (expected sat)
+mutation_decision_threshold_f: sat (expected sat)
+mutation_state_majority_f: sat (expected sat)
+mutation_duplicate_sender_arithmetic: sat (expected sat)
+15/15 expected results

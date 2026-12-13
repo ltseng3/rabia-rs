@@ -1,0 +1,13 @@
+Rabia repository: https://github.com/haochenpan/rabia
+Rabia revision: bcc5545fde5e57bb39e0657cdfe92e6159beccd5
+Earlier proof revision: 88013ca8369a7ae3adfed44e3c226c8d97f11209
+proofs/ivy/weak_mvc.ivy git blob: f4faefd329246672f559f23d39e1992134410b40
+proofs/coq/weak_mvc.v git blob: 37394fd56c67b8280bac4e684f5de3807e57e970
+Rabia paper: https://doi.org/10.1145/3477132.3483582
+Veil artifact: https://doi.org/10.5281/zenodo.15208271
+Veil source revision: 4820f53
+Benchmarks/Veil/Rabia.lean git blob: 83c3ace8daa0ea1e77518f418fb8f805860b64f0
+Benchmarks/Veil/RabiaMore.lean git blob: 291454e07965dccd431c2ff7a6f276c932b51e6e
+Veil artifact Lean version: 4.16.0
+Veil artifact Ivy revision: dbe45e7fc5769170b92492b70827d1cf7efb7972
+Proposed Verus version: 0.2026.10.18.7d82994 (ReFlex pin); Rust 1.99.1
