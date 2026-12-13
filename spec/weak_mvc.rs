@@ -96,7 +96,7 @@ pub struct History {
 pub open spec fn initial_ok(h: History) -> bool {
     h.proposals.len() == h.n && h.proposal_seen.len() == h.n
     && h.phases.len() > 0 && h.phases[0].states.len() == h.n
-    && forall|i: int| 0 <= i < h.n && #[trigger] h.phases[0].states[i].is_some()
+    && forall|i: int| 0 <= i < h.n && (#[trigger] h.phases[0].states[i]).is_some()
         ==> h.proposals[i].is_some()
             && quorum(h.proposal_seen[i], h.proposals, h.n)
             && h.phases[0].states[i] == Some(if majority(h.proposal_seen[i], h.n) { 1 } else { 0 })
@@ -274,6 +274,14 @@ pub proof fn quorum_arithmetic(n:int)
 // Eliminate the quantified round-one invariant at a concrete sender index.
 // The trigger on the indexed vote, rather than is_some(), also works when
 // the caller knows the entire Option value.
+pub proof fn initial_evidence(h:History,i:int)
+    requires initial_ok(h), 0<=i<h.n, h.phases[0].states[i].is_some()
+    ensures h.proposals[i].is_some(), quorum(h.proposal_seen[i],h.proposals,h.n),
+        h.phases[0].states[i]==Some(if majority(h.proposal_seen[i],h.n) {1} else {0})
+{
+    reveal(initial_ok);
+}
+
 pub proof fn state_vote_evidence(p:Phase,n:int,i:int)
     requires phase_ok(p,n), 0 <= i < n, p.votes[i].is_some()
     ensures p.states[i].is_some(),

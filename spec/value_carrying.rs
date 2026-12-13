@@ -96,7 +96,7 @@ proof fn initial_payload_support(h:ValueHistory)
         implies count(b.proposals,x.states[i].unwrap())>=q(b.n) by {
         assert(initial_ok(b));
         assert(b.phases[0].states[i]==Some(1));
-        assert(quorum(b.proposal_seen[i],b.proposals,b.n));
+        initial_evidence(b,i);
         assert(count(b.proposal_seen[i],x.states[i].unwrap())>=q(b.n));
         mono(b.proposal_seen[i],b.proposals,x.states[i].unwrap());
     }
