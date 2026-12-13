@@ -1,0 +1,62 @@
+#!/usr/bin/env python3
+"""Proof-level negative controls. Mutate copies, never the checked-in model.
+A parser/type error is NOT a passing mutation test. Require a Verus proof error.
+"""
+import os
+import pathlib
+import re
+import shutil
+import subprocess
+import tempfile
+
+ROOT=pathlib.Path(__file__).resolve().parents[1]
+OUT=ROOT/"evidence"/"verus-mutations"
+VERUS=os.environ.get("VERUS_BIN","verus")
+CASES=[
+    ("lower_decision_threshold","weak_mvc.rs",
+     "if count(r, 0) >= q(n) { Some(0) }\n    else if count(r, 1) >= q(n) { Some(1) } else { None }",
+     "if count(r, 0) >= q(n)-1 { Some(0) }\n    else if count(r, 1) >= q(n)-1 { Some(1) } else { None }"),
+    ("forged_received_value","weak_mvc.rs",
+     "==> received[i] == sent[i]",
+     "==> sent[i].is_some()"),
+    ("ignore_nonunknown_vote","weak_mvc.rs",
+     "if count(r, 0) > 0 { 0 }\n    else if count(r, 1) > 0 { 1 }\n    else if coin { 1 } else { 0 }",
+     "if coin { 1 } else { 0 }"),
+    ("unjustified_vote","operational.rs",
+     "&& b.votes[i]==Some(vote_rule(b.state_seen[i],n))",
+     "&& true"),
+    ("unjustified_return","operational.rs",
+     "return_ok(a,r)\n        && (forall",
+     "true\n        && (forall"),
+    ("overwrite_sent_vote","operational.rs",
+     "&& sub(a.states,b.states) && sub(a.votes,b.votes) && sub(a.decisions,b.decisions)",
+     "&& sub(a.states,b.states) && sub(a.decisions,b.decisions)"),
+]
+
+def main():
+    OUT.mkdir(parents=True,exist_ok=True)
+    summary=[]
+    for name,file,old,new in CASES:
+        with tempfile.TemporaryDirectory(prefix="rabia-mut-") as td:
+            p=pathlib.Path(td)
+            for src in ("weak_mvc.rs","operational.rs"):
+                shutil.copyfile(ROOT/"spec"/src,p/src)
+            target=p/file
+            s=target.read_text()
+            if s.count(old)!=1:
+                raise RuntimeError(f"{name}: mutation anchor not unique ({s.count(old)})")
+            target.write_text(s.replace(old,new))
+            entry="weak_mvc.rs" if file=="weak_mvc.rs" else "operational.rs"
+            proc=subprocess.run([VERUS,"--no-cheating",str(p/entry)],cwd=p,
+                                capture_output=True,text=True,timeout=120)
+            output=proc.stdout+"\n"+proc.stderr
+            (OUT/(name+".log")).write_text(output)
+            m=re.search(r"verification results::\s*(\d+) verified,\s*(\d+) errors?",output)
+            ok=proc.returncode!=0 and m is not None and int(m[2])>0
+            line=f"{name}: {'REJECTED (proof error)' if ok else 'FAIL (not a proof rejection)'}; exit={proc.returncode}; counts={m.groups() if m else None}"
+            print(line,flush=True)
+            summary.append((ok,line))
+    (OUT/"summary.txt").write_text("\n".join(x[1] for x in summary)+"\n")
+    return 0 if all(x[0] for x in summary) else 1
+if __name__=="__main__":
+    raise SystemExit(main())
