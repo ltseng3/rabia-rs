@@ -2,7 +2,7 @@
 //! The green history proof is imported without changing its contracts.
 //! This is a new verification candidate, not an executable protocol.
 #[path = "weak_mvc.rs"]
-mod weak_mvc;
+pub mod weak_mvc;
 use weak_mvc::*;
 use weak_mvc::sub;
 use vstd::prelude::*;

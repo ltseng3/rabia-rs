@@ -145,7 +145,7 @@ pub open spec fn valid_history(h: History) -> bool {
 
 // ---------- Cardinality lemmas over sender-indexed rows ----------
 
-proof fn count_bounds(r: Row, v: int)
+pub proof fn count_bounds(r: Row, v: int)
     ensures 0 <= count(r,v) <= present(r) <= r.len()
     decreases r.len()
 {
@@ -167,7 +167,7 @@ proof fn sub_prefix(a: Row, b: Row)
     }
 }
 
-proof fn mono(a: Row, b: Row, v: int)
+pub proof fn mono(a: Row, b: Row, v: int)
     requires sub(a,b)
     ensures count(a,v) <= count(b,v)
     decreases a.len()
@@ -186,7 +186,7 @@ proof fn mono(a: Row, b: Row, v: int)
     } else { reveal(count); }
 }
 
-proof fn distinct_counts(r: Row, a: int, b: int)
+pub proof fn distinct_counts(r: Row, a: int, b: int)
     requires a != b
     ensures count(r,a) + count(r,b) <= r.len()
     decreases r.len()
@@ -210,7 +210,7 @@ proof fn overlap_bound(sent: Row, observed: Row, v: int)
     } else { reveal(count); reveal(present); }
 }
 
-proof fn count_at(r: Row, i: int, v: int)
+pub proof fn count_at(r: Row, i: int, v: int)
     requires 0 <= i < r.len(), r[i] == Some(v)
     ensures count(r,v) > 0
     decreases r.len()
@@ -220,7 +220,7 @@ proof fn count_at(r: Row, i: int, v: int)
     reveal_with_fuel(count,2);
 }
 
-proof fn count_witness(r: Row, v: int)
+pub proof fn count_witness(r: Row, v: int)
     requires count(r,v) > 0
     ensures exists|i:int| 0 <= i < r.len() && #[trigger] r[i] == Some(v)
     decreases r.len()
@@ -235,7 +235,7 @@ proof fn count_witness(r: Row, v: int)
     }
 }
 
-proof fn locked_count(r: Row, v: int)
+pub proof fn locked_count(r: Row, v: int)
     requires locked(r,v)
     ensures count(r,v) == present(r)
     decreases r.len()
@@ -264,7 +264,7 @@ proof fn locked_sub(a: Row,b: Row,v: int)
         implies a[i] == Some(v) by { assert(a[i] == b[i]); }
 }
 
-proof fn quorum_arithmetic(n:int)
+pub proof fn quorum_arithmetic(n:int)
     requires config(n)
     ensures q(n) > 0, 2*q(n) > n
 { assert(n == 2*(n/2)+1); }
@@ -274,7 +274,7 @@ proof fn quorum_arithmetic(n:int)
 // Eliminate the quantified round-one invariant at a concrete sender index.
 // The trigger on the indexed vote, rather than is_some(), also works when
 // the caller knows the entire Option value.
-proof fn state_vote_evidence(p:Phase,n:int,i:int)
+pub proof fn state_vote_evidence(p:Phase,n:int,i:int)
     requires phase_ok(p,n), 0 <= i < n, p.votes[i].is_some()
     ensures p.states[i].is_some(),
         quorum(p.state_seen[i],p.states,n),

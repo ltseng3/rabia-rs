@@ -43,6 +43,13 @@ jobs:
           "$VERUS_BIN" --version | tee evidence/operational/version.txt
           sha256sum spec/weak_mvc.rs spec/operational.rs | tee evidence/operational/source.sha256
           "$VERUS_BIN" --no-cheating spec/operational.rs 2>&1 | tee evidence/operational/verification.log
+      - name: Verify value-carrying projection and coin availability
+        shell: bash
+        run: |
+          set -o pipefail
+          mkdir -p evidence/value-carrying
+          sha256sum spec/value_carrying.rs | tee evidence/value-carrying/source.sha256
+          "$VERUS_BIN" --no-cheating spec/value_carrying.rs 2>&1 | tee evidence/value-carrying/verification.log
       - name: Reject intentionally broken proof models
         shell: bash
         run: python3 checks/check_verus_mutations.py
@@ -55,6 +62,7 @@ jobs:
             evidence/verus-*/
             evidence/operational/
             evidence/verus-mutations/
+            evidence/value-carrying/
           if-no-files-found: warn
   coq:
     runs-on: ubuntu-24.04
