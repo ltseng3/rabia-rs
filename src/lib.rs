@@ -22,3 +22,4 @@ pub mod runtime;
 pub mod smr;
 pub mod wire;
 pub mod batch;
+mod batch_apply;

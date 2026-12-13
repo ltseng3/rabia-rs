@@ -69,6 +69,7 @@ impl Cluster {
         Ok(Self { id, seed, nodes })
     }
 }
+#[allow(clippy::large_enum_variant)] // Deliberate bounded inline payload; preserve Copy.
 enum Input {
     Peer(PeerId, PeerMessage),
     ClientBatch(Vec<(Request, oneshot::Sender<Response>)>),

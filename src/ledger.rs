@@ -7,7 +7,7 @@ use vstd::prelude::*;
 verus! {
 
 
-pub open spec fn request_spec(c:Command)->Option<Request> {
+pub open spec fn first_request_spec(c:Command)->Option<Request> {
     let op=match c.operation {
         0 if c.value==0=>Some(Operation::Get{key:c.key}),
         1=>Some(Operation::Put{key:c.key,value:c.value}),
@@ -19,8 +19,8 @@ pub open spec fn request_spec(c:Command)->Option<Request> {
         None=>None,
     }
 }
-pub fn request_of(c:Command)->(r:Option<Request>)
-    ensures r==request_spec(c)
+pub fn first_request_of(c:Command)->(r:Option<Request>)
+    ensures r==first_request_spec(c)
 {
     let op=match c.operation {
         0 if c.value==0=>Operation::Get{key:c.key},
@@ -29,6 +29,26 @@ pub fn request_of(c:Command)->(r:Option<Request>)
         _=>return None,
     };
     Some(Request{id:RequestId{client:c.client,sequence:c.sequence},operation:op})
+}
+pub open spec fn singleton(c:Command)->bool {
+    forall|i:int|0<=i<31 ==> (#[trigger] c.tail@[i]).is_none()
+}
+pub open spec fn request_spec(c:Command)->Option<Request> {
+    if singleton(c) {first_request_spec(c)} else {None}
+}
+/// The single-request ledger must not silently discard batch tails.
+pub fn request_of(c:Command)->(r:Option<Request>)
+    ensures r==request_spec(c)
+{
+    let mut i=0usize;
+    while i<31
+        invariant i<=31,forall|j:int|0<=j<i ==> (#[trigger] c.tail@[j]).is_none()
+        decreases 31-i
+    {
+        if c.tail[i].is_some() {return None;}
+        i+=1;
+    }
+    first_request_of(c)
 }
 pub fn command_from(r:Request,proxy:u16,proxy_sequence:u64)->(c:Command)
     ensures request_spec(c)==Some(r),c.proxy==proxy,c.proxy_sequence==proxy_sequence

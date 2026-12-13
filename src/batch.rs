@@ -1,7 +1,7 @@
 //! Bounded immutable inline batches. The proxy assigns one ordering key
 //! to the entire batch. Every replica proposes the exact same batch bytes.
 use crate::kv::{Machine, Request, RequestId, Response};
-use crate::ledger::{command_from, request_of};
+use crate::ledger::{command_from, first_request_of, request_of};
 use crate::{BatchItem, Command, MAX_BATCH, PeerId, Value};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -30,7 +30,7 @@ pub fn build(requests: &[Request], proxy: PeerId, sequence: u64) -> Option<Comma
 /// canonical. Repeated request IDs are allowed and resolved by Machine.
 pub fn requests(c: Command) -> Option<Vec<Request>> {
     let mut out = Vec::with_capacity(MAX_BATCH);
-    out.push(request_of(c)?);
+    out.push(first_request_of(c)?);
     let mut ended = false;
     for entry in c.tail {
         match entry {
@@ -79,6 +79,9 @@ impl BatchLedger {
     pub fn completed(&self, r: Request) -> Option<Response> {
         self.machine.completed(r)
     }
+    pub fn completed_count(&self) -> usize {
+        self.machine.completed_count()
+    }
     pub fn has_completed(&self, id: RequestId) -> bool {
         self.machine.has_completed(id)
     }
@@ -89,9 +92,7 @@ impl BatchLedger {
         let mut replies = Vec::new();
         if let Value::Command(c) = value {
             let requests = requests(c).ok_or(BatchError::Invalid)?;
-            for r in requests {
-                replies.push((r.id, self.machine.execute(r)));
-            }
+            replies = crate::batch_apply::execute_requests(&mut self.machine, &requests);
         }
         self.log.push(value);
         Ok(replies)

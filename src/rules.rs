@@ -35,11 +35,13 @@ impl Command {
     }
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[allow(clippy::large_enum_variant)] // Deliberate bounded inline payload; preserve Copy.
 pub enum Value {
     Empty,
     Command(Command),
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[allow(clippy::large_enum_variant)] // Deliberate bounded inline payload; preserve Copy.
 pub enum Vote {
     Known(Value),
     Unknown,
@@ -402,6 +404,7 @@ pub fn uniform<T: ExactEq>(entries:&[Option<T>],q:usize) -> (r:Uniform<T>)
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[allow(clippy::large_enum_variant)] // Deliberate bounded inline payload; preserve Copy.
 pub enum Candidate {
     Unique(Option<Command>),
     Conflict,
@@ -479,6 +482,7 @@ pub fn find_candidate(states:&[Option<Value>]) -> (r:Candidate)
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[allow(clippy::large_enum_variant)] // Deliberate bounded inline payload; preserve Copy.
 pub enum StateResolution {
     Vote { vote:Vote, candidate:Option<Command> },
     Conflict,

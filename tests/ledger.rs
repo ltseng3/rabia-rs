@@ -28,3 +28,16 @@ fn ordered_commit_and_empty_or_duplicate_slots() {
     assert_eq!(l.get(3), Some(10));
     assert_eq!(l.entries(), &[v, Value::Empty, v]);
 }
+
+#[test]
+fn singleton_ledger_refuses_batch_instead_of_dropping_tail() {
+    let mut ledger = Ledger::new();
+    let request = Request {
+        id: RequestId { client: 1, sequence: 1 },
+        operation: Operation::Put { key: 1, value: 5 },
+    };
+    let batch = rabia_rs::batch::build(&[request, request], PeerId(0), 0).unwrap();
+    assert_eq!(ledger.commit(0, Value::Command(batch)), Commit::InvalidCommand);
+    assert!(ledger.is_empty());
+    assert_eq!(ledger.get(1), None);
+}

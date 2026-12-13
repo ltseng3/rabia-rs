@@ -17,6 +17,7 @@ pub enum PeerMessage {
     CatchUp { from: Slot },
 }
 #[derive(Clone, Debug, Eq, PartialEq)]
+#[allow(clippy::large_enum_variant)] // Deliberate bounded inline payload; preserve Copy.
 pub enum Event {
     Client(Request),
     ClientBatch(Vec<Request>),
@@ -399,17 +400,14 @@ impl Engine {
             let reqs = self.validate(c)?;
             self.stats.nonempty = self.stats.nonempty.saturating_add(1);
             self.stats.batch_entries = self.stats.batch_entries.saturating_add(reqs.len() as u64);
-            // Count unique first applications, including duplicate IDs inside
-            // the same batch only once.
-            let mut fresh = std::collections::BTreeSet::new();
-            for r in reqs {
-                if !self.ledger.has_completed(r.id) { fresh.insert(r.id); }
-            }
-            self.stats.new_requests = self.stats.new_requests.saturating_add(fresh.len() as u64);
+
         } else {
             self.stats.empty = self.stats.empty.saturating_add(1);
         }
+        let before = self.ledger.completed_count();
         let replies = self.ledger.commit(slot.0, value).map_err(|_| Error::InvalidCommand)?;
+        let added = self.ledger.completed_count() - before;
+        self.stats.new_requests = self.stats.new_requests.saturating_add(added as u64);
         self.stats.installed = self.stats.installed.saturating_add(1);
         if announce { self.stats.learned = self.stats.learned.saturating_add(1); }
         if !replies.is_empty() {

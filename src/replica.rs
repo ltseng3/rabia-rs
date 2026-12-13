@@ -117,6 +117,7 @@ enum Stage {
     Decided(Value),
     Failed,
 }
+#[allow(clippy::large_enum_variant)] // Deliberate bounded inline payload; preserve Copy.
 enum Action {
     State(Value),
     Vote {

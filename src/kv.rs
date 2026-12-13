@@ -259,6 +259,9 @@ impl Machine {
             None=>None,
         }
     }
+    pub fn completed_count(&self)->(r:usize)
+        ensures r==self.history().len()
+    {self.applied.len()}
     pub fn has_completed(&self,id:RequestId)->(r:bool)
         ensures r==has_id(self.history(),id)
     {self.find(id).is_some()}
