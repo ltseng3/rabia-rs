@@ -1,11 +1,11 @@
 //! Single-owner, sans-I/O, one-active-slot SMR prototype.
 //! This module is tested but NOT yet mechanically refined to the V2 theorem.
 //! Peer messages must have authentic origin; process restart is forbidden.
-use crate::ledger::{Commit, Ledger};
-use crate::request::{Request, RequestId, Response, request_of};
+use crate::batch::{self, BatchLedger};
+use crate::request::{Request, RequestId, Response};
 use crate::{
     Command, Config, Effect as CoreEffect, Envelope, Message, PeerId, Phase, Replica, Slot, Status,
-    Value,
+    Value, MAX_BATCH,
 };
 use std::collections::BTreeMap;
 
@@ -16,9 +16,10 @@ pub enum PeerMessage {
     Decision { slot: Slot, value: Value },
     CatchUp { from: Slot },
 }
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Event {
     Client(Request),
+    ClientBatch(Vec<Request>),
     Peer(PeerId, PeerMessage),
     Tick,
 }
@@ -77,7 +78,9 @@ pub struct Engine {
     proxy_seq: u64,
     pending: BTreeMap<(u64, u16), Command>,
     known: BTreeMap<(u64, u16), Command>,
-    ledger: Ledger,
+    ledger: BatchLedger,
+    batch_size: usize,
+    stats: Stats,
     active: Option<Replica>,
     sent: Vec<Message>,
     deferred: Vec<(PeerId, Slot, Message)>,
@@ -85,7 +88,32 @@ pub struct Engine {
     failed: bool,
 }
 
+/// Cumulative per-replica counters. Local decisions exclude learned slots.
+/// Do not sum installed slots or batch occupancy across replicas.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Stats {
+    pub installed: u64,
+    pub nonempty: u64,
+    pub empty: u64,
+    pub batch_entries: u64,
+    pub new_requests: u64,
+    pub local_decisions: u64,
+    pub local_fast: u64,
+    pub local_slow: u64,
+    pub local_phases: u64,
+    pub coin_requests: u64,
+    pub learned: u64,
+}
 impl Engine {
+    pub fn set_batch_size(&mut self, size: usize) -> Result<(), Error> {
+        if !(1..=MAX_BATCH).contains(&size) || !self.ledger.is_empty() || self.active.is_some() {
+            return Err(Error::InvalidCommand);
+        }
+        self.batch_size = size;
+        Ok(())
+    }
+    pub fn stats(&self) -> Stats { self.stats }
+
     pub fn new(config: Config, id: PeerId, seed: u64, limits: Limits) -> Result<Self, Error> {
         if id.0 >= config.replicas() {
             return Err(Error::InvalidPeer);
@@ -101,7 +129,9 @@ impl Engine {
             proxy_seq: 0,
             pending: BTreeMap::new(),
             known: BTreeMap::new(),
-            ledger: Ledger::new(),
+            ledger: BatchLedger::default(),
+            batch_size: 1,
+            stats: Stats::default(),
             active: None,
             sent: Vec::new(),
             deferred: Vec::new(),
@@ -140,14 +170,14 @@ impl Engine {
         }
         Ok(out)
     }
-    fn validate(&self, c: Command) -> Result<Request, Error> {
+    fn validate(&self, c: Command) -> Result<Vec<Request>, Error> {
         if c.proxy >= self.config.replicas() {
             return Err(Error::InvalidCommand);
         }
-        request_of(c).ok_or(Error::InvalidCommand)
+        batch::requests(c).ok_or(Error::InvalidCommand)
     }
     fn remember(&mut self, c: Command) -> Result<(), Error> {
-        let r = self.validate(c)?;
+        let requests = self.validate(c)?;
         let key = (c.proxy_sequence, c.proxy);
         if let Some(old) = self.known.get(&key) {
             if *old != c {
@@ -161,7 +191,7 @@ impl Engine {
             }
             self.known.insert(key, c);
         }
-        if !self.ledger.has_completed(r.id) && !self.pending.contains_key(&key) {
+        if requests.iter().any(|r| !self.ledger.has_completed(r.id)) && !self.pending.contains_key(&key) {
             if self.pending.len() >= self.limits.max_pending {
                 return Err(Error::Capacity);
             }
@@ -171,28 +201,8 @@ impl Engine {
     }
     fn handle(&mut self, event: Event, out: &mut Vec<Effect>) -> Result<(), Error> {
         match event {
-            Event::Client(r) => {
-                if let Some(result) = self.ledger.completed(r) {
-                    out.push(Effect::Reply(r.id, result));
-                } else if let Some(c) = self
-                    .pending
-                    .values()
-                    .find(|c| c.client == r.id.client && c.sequence == r.id.sequence)
-                    .copied()
-                {
-                    // A conflicting outstanding ID is not acknowledged as
-                    // executed. Let the agreed operation determine the result.
-                    if request_of(c) == Some(r) {
-                        out.push(Effect::Broadcast(PeerMessage::Request(c)));
-                    } else {
-                        // No local conflict response before an agreed execution.
-                        // Admit both variants; whichever executes first owns ID.
-                        self.admit(r, out)?;
-                    }
-                } else {
-                    self.admit(r, out)?;
-                }
-            }
+            Event::Client(r) => self.admit_group(vec![r], out)?,
+            Event::ClientBatch(requests) => self.admit_group(requests, out)?,
             Event::Peer(sender, m) => {
                 if sender.0 >= self.config.replicas() || sender == self.id {
                     return Err(Error::InvalidPeer);
@@ -298,11 +308,24 @@ impl Engine {
         }
         Ok(())
     }
-    fn admit(&mut self, r: Request, out: &mut Vec<Effect>) -> Result<(), Error> {
-        let c = r.command(self.id, self.proxy_seq);
-        self.proxy_seq = self.proxy_seq.checked_add(1).ok_or(Error::Exhausted)?;
-        self.remember(c)?;
-        out.push(Effect::Broadcast(PeerMessage::Request(c)));
+    fn admit_group(&mut self, requests: Vec<Request>, out: &mut Vec<Effect>) -> Result<(), Error> {
+        if requests.is_empty() || requests.len() > 64 { return Err(Error::InvalidCommand); }
+        let mut fresh = Vec::new();
+        for r in requests {
+            if let Some(result) = self.ledger.completed(r) {
+                out.push(Effect::Reply(r.id, result));
+            } else {
+                // Do not mutate a previously disseminated batch. Retries
+                // may enter another batch; per-request dedup makes them safe.
+                fresh.push(r);
+            }
+        }
+        for group in fresh.chunks(self.batch_size) {
+            let c = batch::build(group, self.id, self.proxy_seq).ok_or(Error::InvalidCommand)?;
+            self.proxy_seq = self.proxy_seq.checked_add(1).ok_or(Error::Exhausted)?;
+            self.remember(c)?;
+            out.push(Effect::Broadcast(PeerMessage::Request(c)));
+        }
         Ok(())
     }
     fn start(&mut self, fallback: Option<Command>, out: &mut Vec<Effect>) -> Result<(), Error> {
@@ -338,11 +361,19 @@ impl Engine {
                     out.push(Effect::Broadcast(PeerMessage::Consensus { slot, message }));
                 }
                 CoreEffect::RequestCoin(phase) => {
+                    self.stats.coin_requests = self.stats.coin_requests.saturating_add(1);
                     let bit = coin(self.seed, slot, phase);
                     let r = self.active.as_mut().ok_or(Error::Failed)?;
                     work.extend(r.coin(phase, bit)?.effects);
                 }
-                CoreEffect::Decide(value) => self.finish(value, true, out)?,
+                CoreEffect::Decide(value) => {
+                    let phase = self.active.as_ref().ok_or(Error::Failed)?.phase().0;
+                    self.stats.local_decisions = self.stats.local_decisions.saturating_add(1);
+                    self.stats.local_phases = self.stats.local_phases.saturating_add(phase.saturating_add(1));
+                    if phase == 0 { self.stats.local_fast = self.stats.local_fast.saturating_add(1); }
+                    else { self.stats.local_slow = self.stats.local_slow.saturating_add(1); }
+                    self.finish(value, false, out)?;
+                },
             }
         }
         Ok(())
@@ -365,23 +396,36 @@ impl Engine {
         }
         if let Value::Command(c) = value {
             self.remember(c)?;
-        }
-        match self.ledger.commit(slot.0, value) {
-            Commit::Applied(Some((id, result))) => {
-                self.pending
-                    .retain(|_, p| p.client != id.client || p.sequence != id.sequence);
-                out.push(Effect::Reply(id, result));
+            let reqs = self.validate(c)?;
+            self.stats.nonempty = self.stats.nonempty.saturating_add(1);
+            self.stats.batch_entries = self.stats.batch_entries.saturating_add(reqs.len() as u64);
+            // Count unique first applications, including duplicate IDs inside
+            // the same batch only once.
+            let mut fresh = std::collections::BTreeSet::new();
+            for r in reqs {
+                if !self.ledger.has_completed(r.id) { fresh.insert(r.id); }
             }
-            Commit::Applied(None) => {}
-            Commit::InvalidCommand => return Err(Error::InvalidCommand),
-            Commit::WrongSlot => return Err(Error::ConflictingDecision),
+            self.stats.new_requests = self.stats.new_requests.saturating_add(fresh.len() as u64);
+        } else {
+            self.stats.empty = self.stats.empty.saturating_add(1);
         }
+        let replies = self.ledger.commit(slot.0, value).map_err(|_| Error::InvalidCommand)?;
+        self.stats.installed = self.stats.installed.saturating_add(1);
+        if announce { self.stats.learned = self.stats.learned.saturating_add(1); }
+        if !replies.is_empty() {
+            // Drop a batch only when ALL its request IDs are completed.
+            // Partial overlap must not discard outstanding operations.
+            let ids: std::collections::BTreeSet<_> = replies.iter().map(|(id, _)| *id).collect();
+            self.pending.retain(|_, c| {
+                let rs = batch::requests(*c).expect("validated pending batch");
+                !rs.iter().any(|r| ids.contains(&r.id)) || !rs.iter().all(|r| self.ledger.has_completed(r.id))
+            });
+        }
+        for (id, result) in replies { out.push(Effect::Reply(id, result)); }
         self.active = None;
         self.sent.clear();
         self.deferred.retain(|(_, s, _)| s.0 > slot.0);
-        if announce {
-            out.push(Effect::Broadcast(PeerMessage::Decision { slot, value }));
-        }
+        out.push(Effect::Broadcast(PeerMessage::Decision { slot, value }));
         Ok(())
     }
     fn pump(&mut self, out: &mut Vec<Effect>) -> Result<(), Error> {

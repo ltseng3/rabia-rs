@@ -18,7 +18,7 @@ const MAX_WAITERS: usize = 4096;
 const MAX_CLIENT_BATCH: usize = 64;
 const CLIENT_BATCH_TAG: u8 = 6;
 const IO_TIMEOUT: Duration = Duration::from_secs(10);
-const MAGIC: [u8; 4] = *b"RB03";
+const MAGIC: [u8; 4] = *b"RB04";
 #[derive(Clone, Debug)]
 pub struct Node {
     pub peer: SocketAddr,
@@ -71,7 +71,7 @@ impl Cluster {
 }
 enum Input {
     Peer(PeerId, PeerMessage),
-    Client(Request, oneshot::Sender<Response>),
+    ClientBatch(Vec<(Request, oneshot::Sender<Response>)>),
 }
 async fn read_frame(s: &mut TcpStream) -> io::Result<Vec<u8>> {
     let n = s.read_u16().await? as usize;
@@ -223,18 +223,16 @@ async fn client_connection(mut s: TcpStream, tx: mpsc::Sender<Input>) -> io::Res
         // through Engine::step and its own consensus slot. Ordered responses
         // preserve correspondence without changing the response wire format.
         let mut responses = Vec::with_capacity(requests.len());
-        timeout(IO_TIMEOUT, async {
-            for req in requests {
-                let (send, recv) = oneshot::channel();
-                tx.send(Input::Client(req, send))
-                    .await
-                    .map_err(io::Error::other)?;
-                responses.push(recv);
-            }
-            Ok::<(), io::Error>(())
-        })
-        .await
-        .map_err(io::Error::other)??;
+        let mut group = Vec::with_capacity(requests.len());
+        for req in requests {
+            let (send, recv) = oneshot::channel();
+            group.push((req, send));
+            responses.push(recv);
+        }
+        timeout(IO_TIMEOUT, tx.send(Input::ClientBatch(group)))
+            .await
+            .map_err(io::Error::other)?
+            .map_err(io::Error::other)?;
         let output = timeout(Duration::from_secs(30), async {
             let mut output = Vec::with_capacity(responses.len() * 11);
             for recv in responses {
@@ -323,6 +321,14 @@ pub async fn serve(c: Cluster, own: PeerId) -> io::Result<()> {
     let config = Config::new(c.nodes.len() as u16).map_err(io::Error::other)?;
     let mut engine =
         Engine::new(config, own, c.seed, Limits::default()).map_err(io::Error::other)?;
+    let batch_size = match std::env::var("RABIA_CONSENSUS_BATCH") {
+        Ok(v) => v.parse::<usize>().map_err(|_| invalid("RABIA_CONSENSUS_BATCH"))?,
+        Err(std::env::VarError::NotPresent) => 1,
+        Err(_) => return Err(invalid("RABIA_CONSENSUS_BATCH")),
+    };
+    engine.set_batch_size(batch_size).map_err(io::Error::other)?;
+    let report_stats = std::env::var_os("RABIA_STATS").is_some_and(|v| v == "1");
+    let mut last_stats = std::time::Instant::now();
     let c = Arc::new(c);
     let peer_listener = TcpListener::bind(node.peer).await?;
     let client_listener = TcpListener::bind(node.client).await?;
@@ -375,10 +381,14 @@ pub async fn serve(c: Cluster, own: PeerId) -> io::Result<()> {
             msg=rx.recv()=>{
                 match msg.ok_or(invalid("event queue closed"))? {
                     Input::Peer(sender,m)=>Event::Peer(sender,m),
-                    Input::Client(r,reply)=>{
-                        if waiting.values().map(Vec::len).sum::<usize>()>=MAX_WAITERS {continue;}
-                        waiting.entry(r.id).or_default().push((r,reply));
-                        Event::Client(r)
+                    Input::ClientBatch(group)=>{
+                        if waiting.values().map(Vec::len).sum::<usize>() + group.len() > MAX_WAITERS {continue;}
+                        let mut requests = Vec::with_capacity(group.len());
+                        for (r,reply) in group {
+                            waiting.entry(r.id).or_default().push((r,reply));
+                            requests.push(r);
+                        }
+                        Event::ClientBatch(requests)
                     }
                 }
             }
@@ -387,6 +397,11 @@ pub async fn serve(c: Cluster, own: PeerId) -> io::Result<()> {
                 if dropped != reported_dropped {
                     eprintln!("replica {}: outbound queue drops (cumulative): {}", own.0, dropped);
                     reported_dropped = dropped;
+                }
+                if report_stats && last_stats.elapsed() >= Duration::from_secs(1) {
+                    let s = engine.stats();
+                    eprintln!("rabia_stats replica={} installed={} nonempty={} empty={} batch_entries={} new_requests={} local_decisions={} local_fast={} local_slow={} local_phases={} coin_requests={} learned={}",own.0,s.installed,s.nonempty,s.empty,s.batch_entries,s.new_requests,s.local_decisions,s.local_fast,s.local_slow,s.local_phases,s.coin_requests,s.learned);
+                    last_stats = std::time::Instant::now();
                 }
                 Event::Tick
             }

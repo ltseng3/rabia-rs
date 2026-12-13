@@ -54,7 +54,7 @@ def main():
         config.write_text("987654\n42\n" + "".join(
             f"127.0.0.1:{ports[2*i]} 127.0.0.1:{ports[2*i+1]}\n" for i in range(3)))
         import os
-        env = dict(os.environ, RABIA_PEER_BATCH="8", TOKIO_WORKER_THREADS="1")
+        env = dict(os.environ, RABIA_PEER_BATCH="8", RABIA_CONSENSUS_BATCH="32", RABIA_STATS="1", TOKIO_WORKER_THREADS="1")
         procs = [subprocess.Popen([SERVER,config,str(i)],env=env) for i in range(3)]
         try:
             def connect(i):

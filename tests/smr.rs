@@ -201,3 +201,38 @@ fn delayed_replica_catches_up_without_restarting() {
     assert!(c.replies.contains(&(2, get.id, Response::Value(None))));
     c.assert_prefix();
 }
+
+#[test]
+fn batch_is_one_slot_and_replay_is_per_request() {
+    let mut c = Cluster::new();
+    for node in &mut c.nodes { node.set_batch_size(32).unwrap(); }
+    let put = request(1, Operation::Put { key: 7, value: 10 });
+    let get = request(2, Operation::Get { key: 7 });
+    let del = request(3, Operation::Delete { key: 7 });
+    c.event(0, Event::ClientBatch(vec![put, get, del, put]));
+    c.run();
+    c.assert_prefix();
+    for node in &c.nodes {
+        assert_eq!(node.log().len(), 1);
+        assert_eq!(node.local_value(7), None);
+        assert_eq!(node.stats().nonempty, 1);
+        assert_eq!(node.stats().batch_entries, 4);
+        assert_eq!(node.stats().new_requests, 3);
+    }
+    assert!(c.replies.contains(&(0, get.id, Response::Value(Some(10)))));
+    c.event(1, Event::ClientBatch(vec![put, get, del]));
+    c.run();
+    assert!(c.nodes.iter().all(|n| n.log().len() == 1));
+    assert!(c.replies.contains(&(1, get.id, Response::Value(Some(10)))));
+}
+
+#[test]
+fn full_batch_codec_rejects_truncation_and_preserves_tail() {
+    let reqs: Vec<_> = (0..32).map(|i| request(i, Operation::Put { key: i as u32, value: i })).collect();
+    let c = rabia_rs::batch::build(&reqs, PeerId(1), 0).unwrap();
+    let msg = PeerMessage::Decision { slot: Slot(1), value: Value::Command(c) };
+    let bytes = encode(msg);
+    assert_eq!(decode(&bytes), Ok(msg));
+    assert_eq!(rabia_rs::batch::requests(c), Some(reqs));
+    assert!(decode(&bytes[..bytes.len()-1]).is_err());
+}
