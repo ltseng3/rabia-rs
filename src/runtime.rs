@@ -163,10 +163,7 @@ async fn peer_writer(
             let Some(s) = stream.as_mut() else {
                 continue;
             };
-            if matches!(
-                timeout(IO_TIMEOUT, s.write_all(&bytes)).await,
-                Ok(Ok(()))
-            ) {
+            if matches!(timeout(IO_TIMEOUT, s.write_all(&bytes)).await, Ok(Ok(()))) {
                 break;
             }
             // May have delivered a partial/complete frame. Retry is duplicate-safe.
@@ -211,7 +208,8 @@ async fn client_connection(mut s: TcpStream, tx: mpsc::Sender<Input>) -> io::Res
             timeout(IO_TIMEOUT, async {
                 for _ in 0..count {
                     let bytes = read_frame(&mut s).await?;
-                    requests.push(wire::decode_client(&bytes).map_err(|_| invalid("client request"))?);
+                    requests
+                        .push(wire::decode_client(&bytes).map_err(|_| invalid("client request"))?);
                 }
                 Ok::<(), io::Error>(())
             })
@@ -330,7 +328,9 @@ pub async fn serve(c: Cluster, own: PeerId) -> io::Result<()> {
     let client_listener = TcpListener::bind(node.client).await?;
     let (tx, mut rx) = mpsc::channel(QUEUE);
     let peer_batch = match std::env::var("RABIA_PEER_BATCH") {
-        Ok(v) => v.parse::<usize>().map_err(|_| invalid("RABIA_PEER_BATCH"))?,
+        Ok(v) => v
+            .parse::<usize>()
+            .map_err(|_| invalid("RABIA_PEER_BATCH"))?,
         Err(std::env::VarError::NotPresent) => 1,
         Err(_) => return Err(invalid("RABIA_PEER_BATCH")),
     };
