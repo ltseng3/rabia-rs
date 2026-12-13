@@ -511,7 +511,7 @@ impl Merger {
                     if slot!=self.window.next(){out_of_order+=1;}
                     let (lane,_)=pipeline::split(slot,self.lanes);
                     let mut changed=false;
-                    if matches!(value,Value::Command(c) if c!=pipeline::idle_command(lane)) {
+                    if matches!(value,Value::Command(c) if !pipeline::is_idle(c,lane)) {
                         let end=slot.checked_add(1).ok_or(invalid("demand overflow"))?;
                         if end>self.progress.demand.load(Ordering::Relaxed){
                             self.progress.demand.store(end,Ordering::Release);
@@ -520,10 +520,8 @@ impl Merger {
                     }
                     while let Some((s,v))=self.window.pop() {
                         let (lane,_)=pipeline::split(s,self.lanes);
-                        let v=if matches!(v,Value::Command(c) if c==pipeline::idle_command(lane)){
-                            idle+=1;
-                            Value::Empty
-                        }else{v};
+                        if matches!(v,Value::Command(c) if pipeline::is_idle(c,lane)){idle+=1;}
+                        let v=pipeline::normalize(v,lane);
                         self.app.blocking_send(AppWork::Apply(Slot(s),v)).map_err(io::Error::other)?;
                         buffered-=1;
                         self.progress.merged.store(s+1,Ordering::Release);

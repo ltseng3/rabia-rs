@@ -15,8 +15,10 @@ pub fn partition(sequence:u64,proxy:u16,lanes:u16)->(r:u16)
 pub fn split(slot:u64,lanes:u16)->(r:(u16,u64))
     requires lanes>0
     ensures r.0<lanes, r.0 as int==slot as int % lanes as int,
-        r.1 as int==slot as int / lanes as int
+        r.1 as int==slot as int / lanes as int,
+        slot as int==r.1 as int * lanes as int+r.0 as int
 {
+    proof {vstd::arithmetic::div_mod::lemma_fundamental_div_mod(slot as int,lanes as int);}
     ((slot % lanes as u64) as u16,slot / lanes as u64)
 }
 pub fn join(lane:u16,round:u64,lanes:u16)->(r:Option<u64>)
@@ -26,29 +28,49 @@ pub fn join(lane:u16,round:u64,lanes:u16)->(r:Option<u64>)
         None=>round as int * lanes as int+lane as int>u64::MAX,
     }
 {
-    let n=lanes as u64;
-    let max=u64::MAX-lane as u64;
     proof {
-        vstd::arithmetic::div_mod::lemma_fundamental_div_mod(max as int,n as int);
-        vstd::arithmetic::div_mod::lemma_mod_bound(max as int,n as int);
+        assert(round as int * lanes as int+lane as int <= u128::MAX) by(nonlinear_arith)
+            requires 0<=round as int<=u64::MAX,0<=lanes as int<=u16::MAX,0<=lane as int<=u16::MAX;
     }
-    if round>max/n {
-        proof {assert(round as int*n as int+lane as int>u64::MAX) by(nonlinear_arith);}
-        return None;
-    }
-    proof {assert(round as int*n as int+lane as int<=u64::MAX) by(nonlinear_arith);}
-    Some(round*n+lane as u64)
+    let wide=round as u128 * lanes as u128+lane as u128;
+    if wide>u64::MAX as u128 {None} else {Some(wide as u64)}
 }
 
 /// Reserved system command. No real proxy has this ID. It is a proposal,
 /// not a unilateral gap skip. The merger translates a decided one to Empty.
+pub open spec fn idle_spec(c:Command,lane:u16)->bool {
+    c.proxy==u16::MAX && c.proxy_sequence==lane && c.client==0 && c.sequence==0
+    && c.operation==0 && c.key==0 && c.value==0
+    && forall|i:int|0<=i<31 ==> (#[trigger] c.tail@[i]).is_none()
+}
 pub fn idle_command(lane:u16)->(r:Command)
-    ensures r.proxy==u16::MAX,r.proxy_sequence==lane
+    ensures idle_spec(r,lane)
 {
     Command{client:0,sequence:0,proxy_sequence:lane as u64,proxy:u16::MAX,
         operation:0,key:0,value:0,tail:[None;31]}
 }
 
+pub fn is_idle(c:Command,lane:u16)->(r:bool)
+    ensures r==idle_spec(c,lane)
+{
+    let marker=idle_command(lane);
+    proof {
+        if idle_spec(c,lane) {
+            assert(c.tail@ =~= marker.tail@);
+            assert(c.tail==marker.tail);
+            assert(c==marker);
+        }
+    }
+    c.exact_eq(marker)
+}
+pub fn normalize(v:Value,lane:u16)->(r:Value)
+    ensures r==match v {Value::Command(c) if idle_spec(c,lane)=>Value::Empty,_=>v}
+{
+    match v {
+        Value::Command(c) if is_idle(c,lane)=>Value::Empty,
+        _=>v,
+    }
+}
 #[derive(Clone,Copy,Debug,Eq,PartialEq)]
 pub enum Offer {Inserted,Duplicate,Conflict,Old,Outside}
 pub struct Window {
@@ -131,8 +153,7 @@ impl Window {
     {
         if self.next==u64::MAX {return None;}
         let i=(self.next%self.cells.len() as u64) as usize;
-        if let Some((s,v))=self.cells[i] {
-            if s==self.next {
+        if let Some((s,v))=self.cells[i] && s==self.next {
                 let ghost before=self.contents();
                 let ghost cursor=self.cursor();
                 self.cells[i]=None;
@@ -154,7 +175,6 @@ impl Window {
                     }
                 }
                 return Some((s,v));
-            }
         }
         None
     }

@@ -141,7 +141,7 @@ impl Orderer {
         self.demand=demand;
     }
     fn idle(&self,c:Command)->bool {
-        self.lanes>1 && c==crate::pipeline::idle_command(self.lane)
+        self.lanes>1 && crate::pipeline::is_idle(c,self.lane)
     }
     pub fn stats(&self) -> Stats {
         self.stats
