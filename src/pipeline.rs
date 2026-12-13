@@ -27,7 +27,12 @@ pub fn join(lane:u16,round:u64,lanes:u16)->(r:Option<u64>)
     }
 {
     let n=lanes as u64;
-    if round>(u64::MAX-lane as u64)/n {
+    let max=u64::MAX-lane as u64;
+    proof {
+        vstd::arithmetic::div_mod::lemma_fundamental_div_mod(max as int,n as int);
+        vstd::arithmetic::div_mod::lemma_mod_bound(max as int,n as int);
+    }
+    if round>max/n {
         proof {assert(round as int*n as int+lane as int>u64::MAX) by(nonlinear_arith);}
         return None;
     }
@@ -53,13 +58,21 @@ pub struct Window {
 impl Window {
     pub closed spec fn cursor(&self)->int {self.next as int}
     pub closed spec fn contents(&self)->Seq<Option<(u64,Value)>> {self.cells@}
-    pub open spec fn wf(&self)->bool {self.contents().len()>0}
+    pub open spec fn wf(&self)->bool {
+        self.contents().len()>0 &&
+        forall|i:int|0<=i<self.contents().len() ==>
+            match (#[trigger] self.contents()[i]) {
+                Some((s,_))=>self.cursor()<=s && s as int-self.cursor()<self.contents().len()
+                    && s as int % (self.contents().len() as int)==i && s<u64::MAX,
+                None=>true,
+            }
+    }
     pub fn new(capacity:usize)->(r:Self)
         requires capacity>0
         ensures r.wf(),r.cursor()==0,r.contents().len()==capacity,
             forall|i:int|0<=i<capacity ==> (#[trigger] r.contents()[i]).is_none()
     {
-        let mut cells=Vec::with_capacity(capacity);
+        let mut cells:Vec<Option<(u64,Value)>>=Vec::with_capacity(capacity);
         let mut i=0usize;
         while i<capacity
             invariant i<=capacity,cells@.len()==i,
@@ -79,8 +92,8 @@ impl Window {
                 Offer::Inserted=>slot>=old(self).cursor()
                     && slot as int-old(self).cursor()<old(self).contents().len()
                     && slot<u64::MAX
-                    && old(self).contents()[slot as int%old(self).contents().len()].is_none()
-                    && final(self).contents()==old(self).contents().update(slot as int%old(self).contents().len(),Some((slot,value))),
+                    && old(self).contents()[slot as int % (old(self).contents().len() as int)].is_none()
+                    && final(self).contents()==old(self).contents().update(slot as int % (old(self).contents().len() as int),Some((slot,value))),
                 _=>final(self).contents()==old(self).contents(),
             }
     {
@@ -91,7 +104,18 @@ impl Window {
             if s==slot && v.exact_eq(value) {return Offer::Duplicate;}
             return Offer::Conflict;
         }
+        let ghost before=self.contents();
         self.cells[i]=Some((slot,value));
+        proof {
+            assert forall|j:int|0<=j<self.contents().len() implies
+                match (#[trigger] self.contents()[j]) {
+                    Some((s,_))=>self.cursor()<=s && s as int-self.cursor()<self.contents().len()
+                        && s as int % (self.contents().len() as int)==j && s<u64::MAX,
+                    None=>true,
+                } by {
+                if j!=i {assert(self.contents()[j]==before[j]);}
+            }
+        }
         Offer::Inserted
     }
     /// Remove only the exact next global slot; never skip an absent slot.
@@ -101,16 +125,34 @@ impl Window {
             match r {
                 None=>final(self).cursor()==old(self).cursor() && final(self).contents()==old(self).contents(),
                 Some((slot,v))=>slot==old(self).cursor() && final(self).cursor()==old(self).cursor()+1
-                    && old(self).contents()[slot as int%old(self).contents().len()]==Some((slot,v))
-                    && final(self).contents()==old(self).contents().update(slot as int%old(self).contents().len(),None),
+                    && old(self).contents()[slot as int % (old(self).contents().len() as int)]==Some((slot,v))
+                    && final(self).contents()==old(self).contents().update(slot as int % (old(self).contents().len() as int),None),
             }
     {
         if self.next==u64::MAX {return None;}
         let i=(self.next%self.cells.len() as u64) as usize;
         if let Some((s,v))=self.cells[i] {
             if s==self.next {
+                let ghost before=self.contents();
+                let ghost cursor=self.cursor();
                 self.cells[i]=None;
                 self.next+=1;
+                proof {
+                    assert forall|j:int|0<=j<self.contents().len() implies
+                        match (#[trigger] self.contents()[j]) {
+                            Some((t,_))=>self.cursor()<=t && t as int-self.cursor()<self.contents().len()
+                                && t as int % (self.contents().len() as int)==j && t<u64::MAX,
+                            None=>true,
+                        } by {
+                        if j!=i {
+                            assert(self.contents()[j]==before[j]);
+                            if let Some((t,_))=before[j] {
+                                assert(t as int % (before.len() as int)==j);
+                                assert(t as int!=cursor);
+                            }
+                        }
+                    }
+                }
                 return Some((s,v));
             }
         }
@@ -118,3 +160,47 @@ impl Window {
     }
 }
 } // verus!
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn merge_holds_gaps_and_wraps_without_overwriting() {
+        let mut w=Window::new(4);
+        let a=Value::Command(Command::sample(1));
+        let b=Value::Command(Command::sample(2));
+        assert_eq!(w.offer(3,a),Offer::Inserted);
+        assert_eq!(w.offer(1,b),Offer::Inserted);
+        assert_eq!(w.pop(),None);
+        assert_eq!(w.offer(4,b),Offer::Outside);
+        assert_eq!(w.offer(1,b),Offer::Duplicate);
+        assert_eq!(w.offer(1,a),Offer::Conflict);
+        assert_eq!(w.offer(0,Value::Empty),Offer::Inserted);
+        assert_eq!(w.pop(),Some((0,Value::Empty)));
+        assert_eq!(w.pop(),Some((1,b)));
+        assert_eq!(w.pop(),None);
+        assert_eq!(w.offer(4,b),Offer::Inserted);
+        assert_eq!(w.offer(2,a),Offer::Inserted);
+        assert_eq!(w.pop(),Some((2,a)));
+        assert_eq!(w.pop(),Some((3,a)));
+        assert_eq!(w.pop(),Some((4,b)));
+        assert_eq!(w.offer(1,a),Offer::Old);
+    }
+    #[test]
+    fn routing_round_trips_and_balances_each_proxy() {
+        for n in 1..=64u16 {
+            for slot in [0,1,63,64,1000,u64::MAX] {
+                let (lane,round)=split(slot,n);
+                assert_eq!(join(lane,round,n),Some(slot));
+            }
+            for proxy in [0,1,2,u16::MAX-1] {
+                let mut counts=vec![0usize;n as usize];
+                for s in 0..(n as u64*3) {
+                    counts[partition(s,proxy,n) as usize]+=1;
+                }
+                assert!(counts.iter().all(|&v|v==3));
+            }
+        }
+        assert_eq!(join(1,u64::MAX,2),None);
+    }
+}
