@@ -123,3 +123,26 @@ impl OrderedMachine {
 }
 
 } // verus!
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::kv::Operation;
+    #[test]
+    fn ordered_machine_rejects_gaps_and_duplicate_slots() {
+        let mut app = OrderedMachine::new();
+        let r = Request {
+            id: RequestId { client: 1, sequence: 1 },
+            operation: Operation::Put { key: 0, value: 7 },
+        };
+        assert!(app.apply(1, &[r]).is_none());
+        assert_eq!(app.next(), 0);
+        assert!(app.completed(r).is_none());
+        assert_eq!(app.apply(0, &[r,r]), Some(vec![(r.id,Response::Value(None));2]));
+        assert_eq!(app.completed_count(), 1);
+        assert!(app.apply(0, &[r]).is_none());
+        assert_eq!(app.apply(1, &[]), Some(vec![]));
+        assert_eq!(app.next(), 2);
+        assert_eq!(app.completed(r),Some(Response::Value(None)));
+    }
+}

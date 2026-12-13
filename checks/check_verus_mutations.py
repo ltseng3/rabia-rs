@@ -59,6 +59,8 @@ CASES=[
     ("ignore_batch_tail","rules.rs","&& tail_eq(&self.tail,&other.tail)","&& true"),
     ("reverse_batch_execution","batch_apply.rs","let request=requests[i];","let request=requests[requests.len()-1-i];"),
     ("discard_batch_tail_at_singleton_ledger","ledger.rs","if c.tail[i].is_some() {return None;}","if false {return None;}"),
+    ("application_skip_slot","batch_apply.rs","if slot!=self.next || slot==u64::MAX {return None;}","if slot==u64::MAX {return None;}"),
+    ("application_advance_twice","batch_apply.rs","self.next+=1;","self.next+=2;"),
 ]
 
 def main():

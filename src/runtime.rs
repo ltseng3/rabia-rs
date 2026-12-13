@@ -531,3 +531,38 @@ pub async fn call(addr: SocketAddr, request: Request) -> io::Result<Response> {
         .map_err(io::Error::other)??;
     wire::decode_response(&bytes).map_err(|_| invalid("response"))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::request::Operation;
+
+    #[test]
+    fn application_fifo_resolves_waiters_before_and_after_decision() {
+        let (tx, rx) = mpsc::channel(1);
+        let metrics = Arc::new(Metrics::default());
+        let m = metrics.clone();
+        let thread = std::thread::spawn(move || application_loop(rx, m));
+        let put = Request {
+            id: RequestId { client: 1, sequence: 1 },
+            operation: Operation::Put { key: 9, value: 42 },
+        };
+        let conflict = Request { operation: Operation::Delete { key: 9 }, ..put };
+        let (early, mut early_rx) = oneshot::channel();
+        let (other, other_rx) = oneshot::channel();
+        tx.blocking_send(AppWork::Register(vec![(put, early), (conflict, other)])).unwrap();
+        assert!(matches!(early_rx.try_recv(), Err(oneshot::error::TryRecvError::Empty)));
+        let c = crate::batch::build(&[put], PeerId(0), 0).unwrap();
+        tx.blocking_send(AppWork::Apply(Slot(0), Value::Command(c))).unwrap();
+        assert_eq!(early_rx.blocking_recv().unwrap(), Response::Value(None));
+        assert_eq!(other_rx.blocking_recv().unwrap(), Response::IdConflict);
+        let (late, late_rx) = oneshot::channel();
+        tx.blocking_send(AppWork::Register(vec![(put, late)])).unwrap();
+        assert_eq!(late_rx.blocking_recv().unwrap(), Response::Value(None));
+        assert_eq!(metrics.applied.load(Ordering::Relaxed), 1);
+        assert_eq!(metrics.executed.load(Ordering::Relaxed), 1);
+        tx.blocking_send(AppWork::Apply(Slot(0), Value::Command(c))).unwrap();
+        assert!(thread.join().unwrap().is_err());
+        assert_eq!(metrics.applied.load(Ordering::Relaxed), 1);
+    }
+}
