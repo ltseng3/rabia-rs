@@ -1,0 +1,80 @@
+name: V0 and V1 proof checks
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  verus:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      VERUS_VERSION: "0.2026.10.18.7d82994"
+      RUST_VERSION: "1.99.1"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install pinned toolchain
+        shell: bash
+        run: |
+          set -euxo pipefail
+          rustup toolchain install "$RUST_VERSION" --profile minimal
+          rustup default "$RUST_VERSION"
+          archive="verus-$VERUS_VERSION-x86-linux.zip"
+          curl --fail --location --retry 3 "https://github.com/verus-lang/verus/releases/download/release/$VERUS_VERSION/$archive" -o "$RUNNER_TEMP/$archive"
+          sha256sum "$RUNNER_TEMP/$archive"
+          unzip -q "$RUNNER_TEMP/$archive" -d "$RUNNER_TEMP/verus-release"
+          echo "VERUS_BIN=$RUNNER_TEMP/verus-release/verus-x86-linux/verus" >> "$GITHUB_ENV"
+      - name: Verify candidate without cheating
+        shell: bash
+        run: |
+          git rev-parse HEAD
+          rustc --version
+          bash checks/run_verus.sh
+      - name: Save evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: verus-evidence
+          path: evidence/verus-*/
+          if-no-files-found: warn
+  coq:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Reproduce original Coq proof and print assumptions
+        shell: bash
+        run: |
+          set -euxo pipefail
+          sudo apt-get update
+          sudo apt-get install -y coq
+          mkdir -p evidence/coq
+          git clone https://github.com/haochenpan/rabia.git "$RUNNER_TEMP/rabia"
+          git -C "$RUNNER_TEMP/rabia" checkout --detach bcc5545fde5e57bb39e0657cdfe92e6159beccd5
+          src="$RUNNER_TEMP/rabia/proofs/coq/weak_mvc.v"
+          test "$(git hash-object "$src")" = 37394fd56c67b8280bac4e684f5de3807e57e970
+          cp "$src" evidence/coq/
+          cd evidence/coq
+          coqc --version | tee version.txt
+          coqc weak_mvc.v 2>&1 | tee original.log
+          cat > assumptions.v <<'EOF'
+          Require Import weak_mvc.
+          Print Assumptions agreement_bc_invariant.
+          Print Assumptions validity_bc_invariant.
+          Print Assumptions agreement1_invariant.
+          Print Assumptions agreement2_invariant.
+          Print Assumptions validity_invariant.
+          EOF
+          coqc assumptions.v 2>&1 | tee assumptions.log
+      - name: Save Coq evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: coq-evidence
+          path: evidence/coq/
+          if-no-files-found: warn
