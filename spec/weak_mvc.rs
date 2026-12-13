@@ -1,6 +1,6 @@
 //! V1 candidate: a sender-indexed, finite-history specification of Weak-MVC.
 //! Phase index 0 here is paper phase 1. Specification/proof code only.
-//! NOT YET RUN THROUGH VERUS. See docs/status.md.
+//! Initial CI: 22 verified, 6 errors. This revision attempts proof-only repairs.
 use vstd::prelude::*;
 
 verus! {
@@ -175,7 +175,13 @@ proof fn mono(a: Row, b: Row, v: int)
     if a.len() > 0 {
         sub_prefix(a,b);
         mono(a.drop_last(), b.drop_last(), v);
-        if a.last() == Some(v) { assert(a[a.len() as int - 1] == b[b.len() as int - 1]); }
+        if a.last() == Some(v) {
+            let k = a.len() as int - 1;
+            assert(a[k] == a.last());
+            assert(a[k].is_some());
+            assert(a[k] == b[k]);
+            assert(b[k] == b.last());
+        }
         reveal_with_fuel(count, 2);
     } else { reveal(count); }
 }
@@ -335,6 +341,7 @@ proof fn locked_votes(p:Phase,n:int,v:int)
         if count(r,1-v)>0 {
             count_witness(r,1-v);
             let j=choose|j:int|0 <= j < r.len() && #[trigger] r[j]==Some(1-v);
+            assert(r[j].is_some());
             assert(r[j]==Some(v)); assert(false);
         }
         count_bounds(r,1-v);
@@ -388,6 +395,10 @@ proof fn propagate_lock(h:History,from:int,to:int,v:int)
     if to>from {
         propagate_lock(h,from,to-1,v);
         assert(phase_ok(h.phases[to-1],h.n));
+        let prev = to-1;
+        assert(0 <= prev && prev+1 < h.phases.len());
+        assert(advance_ok(h.phases[prev],h.phases[prev+1],h.n));
+        assert(prev+1 == to);
         assert(advance_ok(h.phases[to-1],h.phases[to],h.n));
         lock_preserved(h.phases[to-1],h.phases[to],h.n,v);
     }
@@ -424,6 +435,10 @@ pub proof fn started_pred(h:History,p:int,i:int)
         h.phases[p].states[i].is_some()
     ensures h.phases[p-1].states[i].is_some()
 {
+    let prev = p-1;
+    assert(0 <= prev && prev+1 < h.phases.len());
+    assert(advance_ok(h.phases[prev],h.phases[prev+1],h.n));
+    assert(prev+1 == p);
     assert(advance_ok(h.phases[p-1],h.phases[p],h.n));
     assert(h.phases[p-1].votes[i].is_some());
     assert(phase_ok(h.phases[p-1],h.n));
@@ -444,6 +459,8 @@ pub proof fn binary_validity(h:History,p:int,i:int,v:int)
         }
         propagate_lock(h,0,p,1-v);
         assert(phase_ok(h.phases[p],h.n)); locked_decisions(h.phases[p],h.n,1-v);
+        assert(h.phases[p].decisions[i].is_some());
+        assert(h.phases[p].decisions[i]==Some(1-v));
         assert(false);
     }
 }
@@ -464,6 +481,8 @@ pub proof fn accept_has_majority(h:History,p:int,i:int)
         }
         propagate_lock(h,0,p,0);
         assert(phase_ok(h.phases[p],h.n)); locked_decisions(h.phases[p],h.n,0);
+        assert(h.phases[p].decisions[i].is_some());
+        assert(h.phases[p].decisions[i]==Some(0));
         assert(false);
     }
 }
