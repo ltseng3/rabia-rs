@@ -1,0 +1,14 @@
+//! Value-carrying Weak-MVC: a synchronous, single-owner, sans-I/O core.
+//!
+//! This crate is an experimental implementation, NOT yet formally verified.
+//! Callers authenticate peer identities and retain/retry deferred messages.
+//! No crash recovery, epoch changes, or liveness guarantee is implemented.
+#![forbid(unsafe_code)]
+
+mod quorum;
+mod replica;
+
+pub use replica::{
+    Command, Config, Effect, Envelope, Error, Message, PeerId, Phase, Replica, Slot,
+    Status, Step, Value, Vote,
+};

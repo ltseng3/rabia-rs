@@ -1,0 +1,291 @@
+use crate::quorum::Collector;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub struct PeerId(pub u16);
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub struct Slot(pub u64);
+/// Zero-based phase, matching the V1 specification (paper starts at one).
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub struct Phase(pub u64);
+/// An actual opaque 8-byte command, not an unverified hash of a payload.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub struct Command(pub u64);
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Value {
+    Empty,
+    Command(Command),
+}
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Vote {
+    Known(Value),
+    Unknown,
+}
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Message {
+    Proposal(Command),
+    State { phase: Phase, value: Value },
+    Vote { phase: Phase, vote: Vote },
+}
+/// Sender is an authenticated transport identity, not a claim to trust from bytes.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Envelope {
+    pub slot: Slot,
+    pub sender: PeerId,
+    pub message: Message,
+}
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Effect {
+    /// Send to every other member, not to self (self has already been counted).
+    Broadcast(Message),
+    /// Host supplies the shared bit for this slot and phase.
+    RequestCoin(Phase),
+    /// Emitted exactly once, after which the core is terminal.
+    Decide(Value),
+}
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Status {
+    Accepted,
+    Duplicate,
+    Stale,
+    Deferred,
+    WrongSlot,
+    InvalidSender,
+    SelfMessage,
+    Terminal,
+}
+#[derive(Clone, Debug, Eq, PartialEq)]
+#[must_use = "dispatch effects and retain deferred events"]
+pub struct Step {
+    pub status: Status,
+    pub effects: Vec<Effect>,
+}
+impl Step {
+    fn new(status: Status) -> Self {
+        Self { status, effects: Vec::new() }
+    }
+}
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Error {
+    InvalidMembership,
+    InvalidLocalPeer,
+    ConflictingDuplicate { sender: PeerId },
+    ConflictingCandidates,
+    ConflictingKnownVotes,
+    MissingCoinCandidate,
+    PhaseExhausted,
+}
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{self:?}")
+    }
+}
+impl std::error::Error for Error {}
+
+/// Static dense IDs [0,n); n must be positive odd. n=1 is useful for tests.
+/// This first implementation uses exact q=n-f=(n+1)/2.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Config {
+    n: u16,
+}
+impl Config {
+    pub fn new(n: u16) -> Result<Self, Error> {
+        if n == 0 || n % 2 == 0 {
+            return Err(Error::InvalidMembership);
+        }
+        Ok(Self { n })
+    }
+    pub fn replicas(self) -> u16 { self.n }
+    pub fn quorum(self) -> usize { usize::from(self.n).div_ceil(2) }
+    fn contains(self, peer: PeerId) -> bool { peer.0 < self.n }
+    fn collector<T: Copy + Eq>(self, id: PeerId, own: T) -> Collector<T> {
+        Collector::new(usize::from(self.n), self.quorum(), id, own)
+    }
+}
+
+#[derive(Debug)]
+enum Stage {
+    Proposals(Collector<Command>),
+    States(Collector<Value>),
+    Votes { received: Collector<Vote>, candidate: Option<Command> },
+    Coin { candidate: Command },
+    Decided(Value),
+    Failed,
+}
+enum Action {
+    State(Value),
+    Vote { vote: Vote, candidate: Option<Command> },
+    Advance(Value),
+    Coin(Command),
+    Decide(Value),
+}
+
+/// Mutable protocol state is exclusively owned. No locks, threads, I/O,
+/// clock, random generator, application code, or hidden message buffering.
+#[derive(Debug)]
+pub struct Replica {
+    config: Config,
+    id: PeerId,
+    slot: Slot,
+    phase: Phase,
+    stage: Stage,
+}
+
+impl Replica {
+    /// Start a fresh slot. Dispatch all returned effects in order.
+    pub fn new(config: Config, id: PeerId, slot: Slot, proposal: Command)
+        -> Result<(Self, Step), Error>
+    {
+        if !config.contains(id) { return Err(Error::InvalidLocalPeer); }
+        let mut this = Self {
+            config, id, slot, phase: Phase(0),
+            stage: Stage::Proposals(config.collector(id, proposal)),
+        };
+        let mut step = Step::new(Status::Accepted);
+        step.effects.push(Effect::Broadcast(Message::Proposal(proposal)));
+        this.drive(&mut step)?;
+        Ok((this, step))
+    }
+
+    pub fn id(&self) -> PeerId { self.id }
+    pub fn slot(&self) -> Slot { self.slot }
+    pub fn phase(&self) -> Phase { self.phase }
+    pub fn decision(&self) -> Option<Value> {
+        match self.stage { Stage::Decided(value) => Some(value), _ => None }
+    }
+    pub fn is_terminal(&self) -> bool {
+        matches!(self.stage, Stage::Decided(_) | Stage::Failed)
+    }
+
+    /// A deferred event was not consumed: caller must retain/retry it when
+    /// the local stage changes. Stale/duplicate events need not be retried.
+    pub fn receive(&mut self, envelope: Envelope) -> Result<Step, Error> {
+        if envelope.slot != self.slot { return Ok(Step::new(Status::WrongSlot)); }
+        if !self.config.contains(envelope.sender) { return Ok(Step::new(Status::InvalidSender)); }
+        if self.is_terminal() { return Ok(Step::new(Status::Terminal)); }
+        if envelope.sender == self.id { return Ok(Step::new(Status::SelfMessage)); }
+
+        let sender = envelope.sender;
+        let result = match (&mut self.stage, envelope.message) {
+            (Stage::Proposals(r), Message::Proposal(v)) => r.insert(sender,v),
+            (Stage::Proposals(_), _) => return Ok(Step::new(Status::Deferred)),
+            (_, Message::Proposal(_)) => return Ok(Step::new(Status::Stale)),
+            (Stage::States(r), Message::State { phase, value }) if phase == self.phase =>
+                r.insert(sender,value),
+            (Stage::Votes { received, .. }, Message::Vote { phase, vote }) if phase == self.phase =>
+                received.insert(sender,vote),
+            (Stage::States(_), Message::Vote { phase, .. }) if phase == self.phase =>
+                return Ok(Step::new(Status::Deferred)),
+            (_, Message::State { phase, .. } | Message::Vote { phase, .. }) =>
+                return Ok(Step::new(if phase > self.phase { Status::Deferred } else { Status::Stale })),
+        };
+        let inserted = match result {
+            Ok(inserted) => inserted,
+            Err(err) => { self.stage = Stage::Failed; return Err(err); }
+        };
+        if !inserted { return Ok(Step::new(Status::Duplicate)); }
+        let mut step = Step::new(Status::Accepted);
+        self.drive(&mut step)?;
+        Ok(step)
+    }
+
+    /// Deliver the shared coin result only after RequestCoin for this phase.
+    /// Duplicate/stale results do not advance twice.
+    pub fn coin(&mut self, phase: Phase, bit: bool) -> Result<Step, Error> {
+        if self.is_terminal() { return Ok(Step::new(Status::Terminal)); }
+        if phase < self.phase { return Ok(Step::new(Status::Stale)); }
+        if phase > self.phase { return Ok(Step::new(Status::Deferred)); }
+        let Stage::Coin { candidate } = self.stage else { return Ok(Step::new(Status::Deferred)); };
+        let mut step = Step::new(Status::Accepted);
+        let value = if bit { Value::Command(candidate) } else { Value::Empty };
+        self.advance(value,&mut step)?;
+        self.drive(&mut step)?;
+        Ok(step)
+    }
+
+    fn start_state(&mut self, value: Value, step: &mut Step) {
+        self.stage = Stage::States(self.config.collector(self.id,value));
+        step.effects.push(Effect::Broadcast(Message::State { phase:self.phase,value }));
+    }
+
+    fn advance(&mut self, value: Value, step: &mut Step) -> Result<(), Error> {
+        let Some(next) = self.phase.0.checked_add(1) else {
+            self.stage = Stage::Failed;
+            return Err(Error::PhaseExhausted);
+        };
+        self.phase = Phase(next);
+        self.start_state(value,step);
+        Ok(())
+    }
+
+    /// Drain immediately enabled local actions. A one-node deployment can
+    /// complete without a network event; for n>=3 each new collector waits.
+    fn drive(&mut self, step: &mut Step) -> Result<(), Error> {
+        loop {
+            let action = match self.enabled_action() {
+                Ok(Some(action)) => action,
+                Ok(None) => return Ok(()),
+                Err(err) => { self.stage = Stage::Failed; return Err(err); }
+            };
+            match action {
+                Action::State(value) => self.start_state(value,step),
+                Action::Vote { vote,candidate } => {
+                    self.stage = Stage::Votes { received:self.config.collector(self.id,vote),candidate };
+                    step.effects.push(Effect::Broadcast(Message::Vote { phase:self.phase,vote }));
+                }
+                Action::Advance(value) => self.advance(value,step)?,
+                Action::Coin(candidate) => {
+                    self.stage = Stage::Coin { candidate };
+                    step.effects.push(Effect::RequestCoin(self.phase));
+                }
+                Action::Decide(value) => {
+                    self.stage = Stage::Decided(value);
+                    step.effects.push(Effect::Decide(value));
+                    return Ok(());
+                }
+            }
+        }
+    }
+
+    fn enabled_action(&self) -> Result<Option<Action>, Error> {
+        let action = match &self.stage {
+            Stage::Proposals(r) if r.ready() => {
+                Action::State(r.majority().map_or(Value::Empty,Value::Command))
+            }
+            Stage::States(r) if r.ready() => {
+                let mut candidate = None;
+                for value in r.values() {
+                    if let Value::Command(command) = value {
+                        if candidate.is_some_and(|old| old != command) {
+                            return Err(Error::ConflictingCandidates);
+                        }
+                        candidate = Some(command);
+                    }
+                }
+                let vote = r.majority().map_or(Vote::Unknown,Vote::Known);
+                // Keep the actual candidate from the frozen STATE quorum.
+                Action::Vote { vote,candidate }
+            }
+            Stage::Votes { received,candidate } if received.ready() => {
+                let mut known = None;
+                let mut count = 0;
+                for vote in received.values() {
+                    if let Vote::Known(value) = vote {
+                        if known.is_some_and(|old| old != value) {
+                            return Err(Error::ConflictingKnownVotes);
+                        }
+                        known = Some(value);
+                        count += 1;
+                    }
+                }
+                match known {
+                    Some(value) if count == self.config.quorum() => Action::Decide(value),
+                    Some(value) => Action::Advance(value),
+                    None => Action::Coin(candidate.ok_or(Error::MissingCoinCandidate)?),
+                }
+            }
+            _ => return Ok(None),
+        };
+        Ok(Some(action))
+    }
+}

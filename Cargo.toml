@@ -1,0 +1,16 @@
+[package]
+name = "rabia-rs"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99"
+description = "Experimental value-carrying Weak-MVC protocol core"
+publish = false
+
+[lib]
+path = "src/lib.rs"
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[profile.release]
+debug = 1
