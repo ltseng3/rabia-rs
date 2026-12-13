@@ -16,6 +16,7 @@ pub use replica::{
 pub use rules::{Command, Value, Vote};
 
 pub mod kv;
+pub mod ledger;
 pub mod request;
 pub mod runtime;
 pub mod smr;

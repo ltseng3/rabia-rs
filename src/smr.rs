@@ -1,7 +1,7 @@
 //! Single-owner, sans-I/O, one-active-slot SMR prototype.
 //! This module is tested but NOT yet mechanically refined to the V2 theorem.
 //! Peer messages must have authentic origin; process restart is forbidden.
-use crate::kv::Machine;
+use crate::ledger::{Commit, Ledger};
 use crate::request::{Request, RequestId, Response, request_of};
 use crate::{
     Command, Config, Effect as CoreEffect, Envelope, Message, PeerId, Phase, Replica, Slot, Status,
@@ -77,8 +77,7 @@ pub struct Engine {
     proxy_seq: u64,
     pending: BTreeMap<(u64, u16), Command>,
     known: BTreeMap<(u64, u16), Command>,
-    machine: Machine,
-    log: Vec<Value>,
+    ledger: Ledger,
     active: Option<Replica>,
     sent: Vec<Message>,
     deferred: Vec<(PeerId, Slot, Message)>,
@@ -102,8 +101,7 @@ impl Engine {
             proxy_seq: 0,
             pending: BTreeMap::new(),
             known: BTreeMap::new(),
-            machine: Machine::new(),
-            log: Vec::new(),
+            ledger: Ledger::new(),
             active: None,
             sent: Vec::new(),
             deferred: Vec::new(),
@@ -112,19 +110,19 @@ impl Engine {
         })
     }
     pub fn log(&self) -> &[Value] {
-        &self.log
+        self.ledger.entries()
     }
     pub fn next_slot(&self) -> Slot {
-        Slot(self.log.len() as u64)
+        Slot(self.ledger.len() as u64)
     }
     pub fn local_value(&self, key: u32) -> Option<u64> {
-        self.machine.get(key)
+        self.ledger.get(key)
     }
     pub fn failed(&self) -> bool {
         self.failed
     }
     pub fn completed(&self, r: Request) -> Option<Response> {
-        self.machine.completed(r)
+        self.ledger.completed(r)
     }
 
     /// Errors fail closed: do not dispatch partial output or restart this ID.
@@ -163,7 +161,7 @@ impl Engine {
             }
             self.known.insert(key, c);
         }
-        if !self.machine.has_completed(r.id) && !self.pending.contains_key(&key) {
+        if !self.ledger.has_completed(r.id) && !self.pending.contains_key(&key) {
             if self.pending.len() >= self.limits.max_pending {
                 return Err(Error::Capacity);
             }
@@ -174,7 +172,7 @@ impl Engine {
     fn handle(&mut self, event: Event, out: &mut Vec<Effect>) -> Result<(), Error> {
         match event {
             Event::Client(r) => {
-                if let Some(result) = self.machine.completed(r) {
+                if let Some(result) = self.ledger.completed(r) {
                     out.push(Effect::Reply(r.id, result));
                 } else if let Some(c) = self
                     .pending
@@ -207,7 +205,7 @@ impl Engine {
                                 sender,
                                 PeerMessage::Decision {
                                     slot,
-                                    value: self.log[slot.0 as usize],
+                                    value: self.ledger.entries()[slot.0 as usize],
                                 },
                             ));
                         } else {
@@ -235,7 +233,7 @@ impl Engine {
                             self.validate(c)?;
                         }
                         if slot.0 < self.next_slot().0 {
-                            if self.log[slot.0 as usize] != value {
+                            if self.ledger.entries()[slot.0 as usize] != value {
                                 return Err(Error::ConflictingDecision);
                             }
                         } else if slot == self.next_slot() {
@@ -264,7 +262,7 @@ impl Engine {
                     PeerMessage::CatchUp { from } => {
                         // Bounded page; requester continues on ticks.
                         if let Ok(start) = usize::try_from(from.0) {
-                            for (i, &value) in self.log.iter().enumerate().skip(start).take(256) {
+                            for (i, &value) in self.ledger.entries().iter().enumerate().skip(start).take(256) {
                                 out.push(Effect::Send(
                                     sender,
                                     PeerMessage::Decision {
@@ -305,7 +303,7 @@ impl Engine {
             return Ok(());
         }
         if let Some(c) = self.pending.first_key_value().map(|(_, v)| *v).or(fallback) {
-            if self.log.len() >= self.limits.max_log {
+            if self.ledger.len() >= self.limits.max_log {
                 return Err(Error::Capacity);
             }
             let slot = self.next_slot();
@@ -343,7 +341,7 @@ impl Engine {
         Ok(())
     }
     fn finish(&mut self, value: Value, announce: bool, out: &mut Vec<Effect>) -> Result<(), Error> {
-        if self.log.len() >= self.limits.max_log {
+        if self.ledger.len() >= self.limits.max_log {
             return Err(Error::Capacity);
         }
         let slot = self.next_slot();
@@ -359,14 +357,18 @@ impl Engine {
             return Err(Error::ConflictingDecision);
         }
         if let Value::Command(c) = value {
-            let r = self.validate(c)?;
             self.remember(c)?;
-            let result = self.machine.execute(r);
-            self.pending
-                .retain(|_, p| p.client != r.id.client || p.sequence != r.id.sequence);
-            out.push(Effect::Reply(r.id, result));
         }
-        self.log.push(value);
+        match self.ledger.commit(slot.0, value) {
+            Commit::Applied(Some((id, result))) => {
+                self.pending
+                    .retain(|_, p| p.client != id.client || p.sequence != id.sequence);
+                out.push(Effect::Reply(id, result));
+            }
+            Commit::Applied(None) => {}
+            Commit::InvalidCommand => return Err(Error::InvalidCommand),
+            Commit::WrongSlot => return Err(Error::ConflictingDecision),
+        }
         self.active = None;
         self.sent.clear();
         self.deferred.retain(|(_, s, _)| s.0 > slot.0);

@@ -70,6 +70,12 @@ jobs:
           set -o pipefail
           mkdir -p evidence/kv
           "$VERUS_BIN" --no-cheating --crate-type=lib src/kv.rs 2>&1 | tee evidence/kv/verification.log
+      - name: Verify executable ordered ledger application
+        shell: bash
+        run: |
+          set -o pipefail
+          mkdir -p evidence/ledger
+          "$VERUS_BIN" --no-cheating spec/ledger_entry.rs 2>&1 | tee evidence/ledger/verification.log
       - name: Reject intentionally broken proof models
         shell: bash
         run: python3 checks/check_verus_mutations.py
@@ -86,6 +92,7 @@ jobs:
             evidence/executable-rules/
             evidence/sender-row/
             evidence/kv/
+            evidence/ledger/
           if-no-files-found: warn
   coq:
     runs-on: ubuntu-24.04
