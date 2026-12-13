@@ -6,4 +6,6 @@ pub mod rules;
 pub mod ledger;
 #[path="../src/decided_log.rs"]
 pub mod decided_log;
+#[path="../src/pipeline.rs"]
+pub mod pipeline;
 fn main() {}

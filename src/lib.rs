@@ -24,3 +24,4 @@ pub mod request;
 pub mod runtime;
 pub mod smr;
 pub mod wire;
+pub mod pipeline;
