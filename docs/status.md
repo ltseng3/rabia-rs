@@ -1,9 +1,13 @@
 # Acceptance status
 
-V0 source provenance and proof-interface audit: complete (static only).
-V0 rerun Ivy, Coq and Veil: open; first Coq CI run submitted.
-V1 history specification: uncompiled draft at checkpoint.
-V1 SMT results: recorded in evidence/; scripts imported and regenerate all queries and witnesses.
-V1 actual Verus verification: first CI run submitted. Raw init/next reachability proof: open.
+## First real CI run (2026-12-13)
+
+[Run 49148121681](https://github.com/ltseng3/rabia-rs/actions/runs/49148121681), commit a584c357a25433b2524efd186aeb3ea4f745f72d.
+
+- V0 original Coq proof: reproduced with Coq 8.18.0; five Print Assumptions commands succeeded. Assumptions remain, including the known started_pred mismatch. Ivy and Veil reproduction remain open.
+- V1 Verus toolchain: installed successfully (0.2026.10.18.7d82994, Rust 1.99.1). Candidate typechecked; 22 verified, 6 proof errors. Exit 1. Original failing source retained on main.
+- V1 first proof-only repair: branch proof/v1-initial-repairs, commit a4bb2a7738bb9ba424f6e27eeb9dbd9e9ea00784, [run 49148354596](https://github.com/ltseng3/rabia-rs/actions/runs/49148354596). No acceptance until results reviewed.
+- V1 SMT results: checkpoint logs in evidence/; scripts imported and regenerate all queries and witnesses.
+- V1 raw init/next reachability proof: open.
 
 Neither V0 nor V1 is accepted. A successful history proof alone does not establish reachability or executable refinement. Full historical generated SMT queries/models remain in the original checkpoint archive and can be regenerated with checks/run_smt.sh. CI logs are evidence only after inspecting their results.
