@@ -12,3 +12,6 @@
 - Prove caller preconditions and actual transitions separately from local function correctness. Do not claim end-to-end safety from verified local kernels or conditional projected-history theorems.
 - Use `cargo test --locked` in debug and release, rustfmt, and Clippy with warnings denied. Commit the Cargo-generated lockfile; no silent lock regeneration in normal CI. Avoid unsafe, premature optimizations, and unbounded queues.
 - Before public release, verify the exact checked source revision, document the TCB and limitations, obtain independent review and confirm licensing/attribution. Do not label experimental code production-ready.
+
+- V3 approved scope: inline full KV requests (39 wire bytes), static membership, one active slot, crash-stop, all reads ordered, TCP/Tokio private LAN. Do not change thresholds, payload identity, learning semantics, pipeline depth or failure model without owner review.
+- V3 verification acceptance requires global concrete Engine/Replica trace refinement, decision provenance, verified codec and client-observable linearizability. Verified local Ledger/KV is necessary but insufficient. Treat finite process-history checks as tests only. Maintain exact CI revision and TCB inventory. Never assume a successful local commit proves a genuine consensus decision.

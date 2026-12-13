@@ -1,8 +1,8 @@
-# Verification status — V2 checkpoint (2026-12-13)
+# Verification status — V3 checkpoint (2026-12-13)
 
-See [V2 verification report](v2-verification-report.md) for exact source revision, CI, proof contracts, tests, negative controls, limitations and concrete refinement obligations.
+V0: original Coq reproduced; Ivy/Veil reruns open.
+V1: abstract original binary-state safety and operational reachability verified; original branch preserved.
+V2: value-carrying conditional history proof and actual local rule/storage kernels verified; full Replica refinement open.
+V3: functional distributed in-memory KV over TCP, verified executable sequential KV/dedup and ordered local ledger; global Engine/Replica refinement, decision provenance, full wire proof, end-to-end linearizability open. Not accepted as fully verified. No liveness or production claim.
 
-- V0: original Coq reproduced, Ivy/Veil reruns open.
-- V1: original abstract history/trace safety verified; pinned reference baseline on proof/v1-operational, owner review ongoing.
-- V2: value-carrying Rust core implemented and tested; conditional projected-history safety and local coin availability verified; actual shared sender-row and round-rule code verified. End-to-end Replica-to-model refinement and independent review remain open. No SMR or liveness claim. See README for small-payload performance tradeoff.
-- V3 and later: not started.
+Read [V3 report](v3-verification-report.md) and [design](v3-design.md) for exact CI/source evidence and remaining obligations. No benchmark added.
