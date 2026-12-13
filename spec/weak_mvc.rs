@@ -269,6 +269,9 @@ proof fn vote_support(p:Phase,n:int,i:int,v:int)
         0 <= v <= 1, p.votes[i] == Some(v)
     ensures count(p.states,v) >= q(n)
 {
+    assert(p.votes[i].is_some());
+    assert(p.state_seen.len() == n);
+    assert(p.votes.len() == n);
     assert(quorum(p.state_seen[i],p.states,n));
     assert(p.votes[i] == Some(vote_rule(p.state_seen[i],n)));
     mono(p.state_seen[i],p.states,v);
