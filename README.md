@@ -1,38 +1,39 @@
-# Rabia-RS V0/V1 — first verification checkpoint
+# Rabia-RS
 
-This package contains a reference-proof audit, an uncompiled Verus candidate specification and proof, two executable SMT verification suites, exact SMT-LIB queries and SAT counterexample witnesses. See `docs/status.md` first. Neither V0 nor V1 is fully accepted yet.
+Experimental Rust implementation and formal verification of Rabia's Weak-MVC. Based on the SOSP 2021 paper and the [value-carrying correction](https://cs.nyu.edu/~apanda/classes/sp26/papers/rabia-errata.pdf) by Wen Zhang, Aurojit Panda and Joseph Tassarotti. This branch is a research prototype, not production software or a complete SMR system.
 
-## Run the checks that were actually run here
+## Scope and status
 
-```sh
-bash checks/run_smt.sh
-```
+V1's original binary-state abstract proof is preserved on `proof/v1-operational` (verified revision 51a0b61565b5b515cad8d8e9726651cb44493a4b). V2 uses the value-carrying variant approved by the protocol owner. It carries the actual candidate through STATE and VOTE, eliminating FINDRETURNVALUE. It is intended initially for **small, inline 8-byte commands**, not arbitrary large requests. The extra payload bytes are replicated in consensus messages, so large commands can substantially increase network and memory costs. Future compact identifiers or external payload dissemination require a separately verified identity and data-availability contract; a bare hash is not sufficient.
 
-Requires Python 3 and a system libz3 (`libz3.so.4` on Linux); no pip packages needed. Alternatively run the generated `.smt2` files using a Z3 binary. Each query's expected status is in the corresponding Python runner. Successful reproduction should obtain 15/15 and 11/11 expected results. SAT negative controls intentionally exhibit counterexamples; an UNSAT on a mutation is a failure. UNKNOWN is a failure. Logs and witnesses are saved in `evidence/`.
+The crate models one slot with static dense membership, positive odd n=2f+1, q=f+1, crash-stop assumptions, and an externally supplied consistent coin. No sockets, persistence, asynchronous runtime, SMR log, client deduplication, decision forwarding, reconfiguration, or liveness claim. The candidate implementation is **not yet fully formally verified**. See [V2 design and acceptance gates](docs/v2-design.md) and [V1 report](docs/v1-verification-report.md).
 
-## Reproduce V0 on an internet-connected build host
+## Build and test
 
-Fetch the exact reference sources in `reference/sources.lock`, install Ivy and Coq/Rocq, and use the pinned CAV25 Veil artifact with its toolchain. Then run:
+Pinned CI Rust: 1.99.1. No external Cargo dependencies.
 
 ```sh
-bash checks/reproduce_v0.sh /path/to/rabia /path/to/veil
+cargo test --locked
+cargo test --locked --release
+cargo clippy --locked --all-targets -- -D warnings
+cargo fmt --all -- --check
 ```
 
-Inspect original and corrected Ivy logs separately, Coq assumptions, and the Veil theorem reports (including the documented fallback for one unused WP query). See `docs/v0-audit.md`. The V0 script is prepared, not tested with these installed tools.
+The API is a synchronous, single-owner state machine. Dispatch returned effects in order, deliver messages with authenticated sender identity, and retain/retry Deferred events. The host supplies the same coin bit for each slot/phase at all replicas. The core counts its own messages immediately and never waits for network loopback. No hidden future-message queue.
 
-## Verus candidate
+## Formal checks
+
+Use Verus 0.2026.10.18.7d82994 with Rust 1.99.1.
 
 ```sh
 VERUS_BIN=/absolute/path/to/verus bash checks/run_verus.sh
+"$VERUS_BIN" --no-cheating spec/operational.rs
+VERUS_BIN="$VERUS_BIN" python3 checks/check_verus_mutations.py
+bash checks/run_smt.sh
 ```
 
-Start with ReFlex's documented Verus pin or an approved compatible version. Record exact version and source hash. Never use `--no-verify` for acceptance. The candidate has not been compiled, so syntax and proof obligations must be repaired against the real checker. Keep the specification/claims fixed unless the protocol owner approves a change. Add and prove reachability over raw events before closing V1.
+The V1 proofs establish abstract safety for the original binary-state history and trace model; that is **not** yet an executable proof of the value-carrying implementation. V2 must establish projection, payload provenance, local coin availability and executable refinement. Original Coq reproduction passed; Ivy and Veil reruns remain open. See [V0 audit](docs/v0-audit.md) and [original proof argument](docs/proof.md).
 
-## Review order for the protocol owner
+## Public-release discipline
 
-1. `docs/proof.md` — scope, protocol choices, mathematical proof and gaps.
-2. `spec/weak_mvc.rs` — `initial_ok`, `phase_ok`, `advance_ok`, `return_ok`, `valid_history`, the agreement and validity statements.
-3. `docs/v0-audit.md` — precise original proof discrepancy.
-4. `evidence/histories/mutation_decision_threshold.witness.txt` and `mutation_duplicate_votes.witness.txt` — example safety failures under deliberately incorrect changes.
-
-For V2 the executable core should refine the same approved raw event specification, using explicit sender-indexed quorum collectors and immutable proposal identities. Do not proceed to implementation performance work until the V1 proof gate is closed.
+No claims beyond machine-checked evidence. Preserve the reviewed specification, pin toolchains, keep exact commands and logs, test negative controls, and review all assumptions. Licensing and contributor attribution must be confirmed before a public package release; no license is implicitly chosen by this branch.

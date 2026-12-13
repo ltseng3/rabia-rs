@@ -1,0 +1,26 @@
+# V2 — value-carrying Weak-MVC engineering design
+
+## Protocol contract
+
+Owner approved the value-carrying variant, small payloads first. Reference: Rabia Errata, Zhang/Panda/Tassarotti. Positive odd n=2f+1, exact first q=f+1 distinct eligible senders. The errata prints a strict greater-than at the initial proposal threshold; we use **at least q**, as the intended majority and the original proof do. A literal >q cannot succeed with exactly q receipts. Every collector includes its own emitted message by construction, including VOTE (the crucial condition in the errata). Phase numbers are zero-based internally. Full commands are u64 identities with equality, not hashes. Empty is a distinct enum variant, never command 0.
+
+When initial proposal quorum is unanimous, emit STATE(Command); otherwise STATE(Empty). When state quorum unanimous, send Known(value); otherwise Unknown. Retain the actual candidate seen in the frozen STATE quorum. If q known votes agree, decide immediately; if at least one known vote exists, carry it to next phase; if none, request common coin. All-unknown vote quorum contains own unknown vote, so the prior state quorum was mixed. With a unique majority-supported candidate, the candidate must have been in that quorum. A coin 1 selects it, 0 selects Empty. No FINDRETURNVALUE, no protocol optimizations. A decision is terminal for this instance.
+
+## Architecture and ownership
+
+`src/replica.rs` owns one instance. Typed stages Proposals/States/Votes/Coin/Decided/Failed make illegal simultaneous collectors unrepresentable. `src/quorum.rs` is a dense sender-indexed collector (O(n) memory, constant-time insertion). Frozen first-q collectors deduplicate; Boyer-Moore candidate selection plus exact count uses O(n) time and constant scratch. A stage transition discards obsolete collectors. The known vote scan also checks for conflicting values. No locks, unsafe, dependencies, clocks or RNG. Broadcast effects exclude self; caller must dispatch every effect in order. No unbounded future-phase storage in the core.
+
+Inputs from wrong slot or invalid peer are ignored with explicit status; early messages are returned Deferred and not consumed; the host must retain/retry or implement equivalent buffering. Same-stage conflicting duplicate or conflicting candidates/votes cause terminal failure rather than a guessed decision. These checks do not implement Byzantine fault tolerance and cannot detect all historical equivocation. Sender authentication, immutable payloads, no ID reuse within an instance, and a consistent coin are environment obligations. A failed instance cannot be restarted with the same identity and slot. The core does not guarantee a decision is delivered durably if host drops effects. Overflow fails closed rather than wrapping; eventual liveness under finite phase counters is not claimed. Allocation failure and host process failure are outside the abstract core. Stage advancement is immediate and deterministic given input trace.
+
+## Verification decomposition and acceptance gates
+
+1. Preserve original V1 proof baseline and replay CI.
+2. Prove the value-carrying variant's mathematical safety: initial candidate uniqueness by majority intersection; candidate provenance through state/vote copying; coin availability via self inclusion; binary erasure maps every allowed concrete transition to the V1 abstraction. Be precise that V1 ReturnRecord has recovery evidence whereas this variant returns from a binary decision directly. Use binary agreement and candidate uniqueness, not an invented certificate.
+3. Prove executable collectors, rule functions, and full Replica transitions refine the approved model. Ordinary Rust testing is not verification; avoid a disconnected verified duplicate implementation. Ideally use a single verified source for the runtime rule functions and link it to the core, or explicitly prove the actual source using Verus. No assume/external_body to bypass algorithm logic.
+4. Test early messages, duplicate senders, wrong context, known-vote forwarding, both coin outcomes, fast accept/forfeit, recovery-gap trace, varied asynchronous schedules, overflow and fail-closed cases. Negative controls must fail for substantive reasons.
+5. Run debug/release, fmt, Clippy, reproducibility and independent audit. Benchmarks are subsequent work; no claims of performance until measured.
+6. V2 acceptance requires executable refinement, not merely a green test suite or abstract proof. V0 original Ivy and Veil runs still open. SMR/liveness/transport are later phases.
+
+## Tradeoffs for owner review
+
+The payload currently occupies 8 bytes, not variable-length. Carrying actual large payloads through repeated STATE/VOTE incurs extra bandwidth; don't generalize before measuring. The boundary between core and host is intentional: host must deal with deferred deliveries, reliable dissemination and decisions for lagging nodes. No claim of global termination: even with a locally available candidate, decision dissemination and stopping rules deserve a separate liveness analysis. Future compact payload IDs, pipeline, recovery and dynamic membership require explicit approval and proof. No public license chosen yet.
