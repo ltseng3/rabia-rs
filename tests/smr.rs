@@ -176,3 +176,28 @@ fn codec_round_trips_and_rejects_noncanonical_frames() {
     assert!(decode(&[255]).is_err());
     assert!(decode(&[0; MAX_FRAME + 1]).is_err());
 }
+
+#[test]
+fn delayed_replica_catches_up_without_restarting() {
+    let mut c = Cluster::new();
+    // Drop traffic to R2, but keep the existing process/state.
+    c.dead = Some(2);
+    let put = request(1, Operation::Put { key: 5, value: 10 });
+    c.event(0, Event::Client(put));
+    c.run();
+    let del = request(2, Operation::Delete { key: 5 });
+    c.event(1, Event::Client(del));
+    c.run();
+    assert!(c.nodes[2].log().is_empty());
+    assert_eq!(c.nodes[0].log().len(), 2);
+    c.dead = None;
+    c.event(2, Event::Tick);
+    c.run();
+    c.assert_prefix();
+    assert_eq!(c.nodes[2].log(), c.nodes[0].log());
+    let get = request(3, Operation::Get { key: 5 });
+    c.event(2, Event::Client(get));
+    c.run();
+    assert!(c.replies.contains(&(2, get.id, Response::Value(None))));
+    c.assert_prefix();
+}

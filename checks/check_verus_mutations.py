@@ -52,6 +52,10 @@ CASES=[
     ("discard_candidate_on_unknown","rules.rs",
      "StateResolution::Vote { vote:Vote::Unknown,candidate }",
      "StateResolution::Vote { vote:Vote::Unknown,candidate:None }"),
+    ("kv_wrong_written_value","kv.rs","self.cells[i]=Cell{key:k,value:v};","self.cells[i]=Cell{key:k,value:None};"),
+    ("kv_repeat_execution","kv.rs","if let Some(r)=self.completed(req) {return r;}","let _=self.completed(req);"),
+    ("ledger_out_of_order","ledger.rs","if slot!=self.log.len() as u64 {return Commit::WrongSlot;}","if false {return Commit::WrongSlot;}"),
+    ("wrong_request_tag","ledger.rs","Operation::Get{key}=>(0u8,key,0u64),","Operation::Get{key}=>(1u8,key,0u64),"),
 ]
 
 def main():
@@ -62,7 +66,7 @@ def main():
             p=pathlib.Path(td)
             for src in ("weak_mvc.rs","operational.rs","value_carrying.rs"):
                 shutil.copyfile(ROOT/"spec"/src,p/src)
-            for src in ("rules.rs","sender_row.rs"):
+            for src in ("rules.rs","sender_row.rs","kv.rs","ledger.rs"):
                 shutil.copyfile(ROOT/"src"/src,p/src)
             target=p/file
             s=target.read_text()
@@ -70,9 +74,13 @@ def main():
                 raise RuntimeError(f"{name}: mutation anchor not unique ({s.count(old)})")
             target.write_text(s.replace(old,new))
             command=[VERUS,"--no-cheating"]
-            if file in ("rules.rs","sender_row.rs"):
+            entry=file
+            if file in ("rules.rs","sender_row.rs","kv.rs"):
                 command.append("--crate-type=lib")
-            proc=subprocess.run(command+[str(p/file)],cwd=p,
+            if file=="ledger.rs":
+                entry="ledger_entry.rs"
+                (p/entry).write_text('pub mod kv;\npub mod rules;\npub mod ledger;\nfn main() {}\n')
+            proc=subprocess.run(command+[str(p/entry)],cwd=p,
                                 capture_output=True,text=True,timeout=120)
             output=proc.stdout+"\n"+proc.stderr
             (OUT/(name+".log")).write_text(output)

@@ -51,6 +51,30 @@ def main():
                 jobs=[ex.submit(call,1+i%2,10+i,1,"put",100+i,i+5) for i in range(4)]
                 assert [j.result() for j in jobs]==["none"]*4
             for i in range(4):assert call(2,10+i,2,"get",100+i)==str(i+5)
+            # Same-key concurrent history; independent backtracking oracle
+            # checks real-time precedence and sequential KV return values.
+            ops=[(1,"put",77,11),(2,"get",77),(1,"put",77,22),
+                 (2,"delete",77),(1,"get",77),(2,"put",77,33)]
+            def timed(i,op):
+                target,kind,key,*values=op
+                start=time.monotonic_ns()
+                result=call(target,100+i,1,kind,key,*values)
+                end=time.monotonic_ns()
+                return (start,end,kind,values,result)
+            with concurrent.futures.ThreadPoolExecutor(max_workers=len(ops)) as ex:
+                history=list(ex.map(lambda pair:timed(*pair),enumerate(ops)))
+            def linearize(remaining,state):
+                if not remaining:return True
+                for i in remaining:
+                    start,end,kind,values,result=history[i]
+                    if any(history[j][1]<start for j in remaining if j!=i):
+                        continue
+                    if result!=("none" if state is None else str(state)):continue
+                    next_state=values[0] if kind=="put" else None if kind=="delete" else state
+                    if linearize(remaining-{i},next_state):return True
+                return False
+            assert linearize(set(range(len(history))),None),history
+            print("PASS: TCP same-key concurrent history admits real-time linearization")
             print("PASS: TCP cross-replica KV, one crash, retry, ID conflict, concurrent clients")
         finally:
             for proc in processes:
