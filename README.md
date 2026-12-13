@@ -1,42 +1,69 @@
-# Rabia-RS
+# Rabia-RS V3 — experimental distributed KV
 
-Experimental Rust implementation and formal verification of Rabia's Weak-MVC. Based on the SOSP 2021 paper and the [value-carrying correction](https://cs.nyu.edu/~apanda/classes/sp26/papers/rabia-errata.pdf) by Wen Zhang, Aurojit Panda and Joseph Tassarotti. This branch is a research prototype, not production software or a complete SMR system.
+Research implementation of Rabia's value-carrying Weak-MVC and in-memory state-machine replication. The original SOSP 2021 Rabia paper and [2024 errata](https://cs.nyu.edu/~apanda/classes/sp26/papers/rabia-errata.pdf) are the protocol references. V1 and V2 remain on their respective review branches; V3 is **not yet fully formally verified** or production-ready.
 
-## Scope and status
+## Scope
 
-V1's original binary-state abstract proof is preserved on `proof/v1-operational` (verified revision 51a0b61565b5b515cad8d8e9726651cb44493a4b). V2 uses the value-carrying variant approved by the protocol owner. It carries the actual candidate through STATE and VOTE, eliminating FINDRETURNVALUE. It is intended initially for **small, inline 8-byte commands**, not arbitrary large requests. The extra payload bytes are replicated in consensus messages, so large commands can substantially increase network and memory costs. Future compact identifiers or external payload dissemination require a separately verified identity and data-availability contract; a bare hash is not sufficient.
+- Static odd n=2f+1, q=f+1, crash-stop, one active slot, one request per proposal, all reads ordered.
+- Actual inline 39-byte command encoding (client ID, sequence, proxy sequence, proxy ID, operation, u32 key, u64 value). No payload hashes or FINDRETURNVALUE. Larger payloads amplify communication; compact IDs require separate identity and availability proof.
+- Persistent TCP/Tokio on a private, trusted experiment network; no cryptographic peer or client authentication. Never expose to untrusted networks. A cluster ID, common coin seed, membership size, sender, recipient and configured source IP are checked at handshake; these checks do not establish authentication against malicious peers.
+- No disk durability, restarting crashed replicas, snapshots, reconfiguration, batching or pipelining. One new cluster identity per fresh deployment. No probabilistic liveness claim.
+- Exact source/build/verification evidence and exclusions: [V3 report](docs/v3-verification-report.md), [V3 design and proof obligations](docs/v3-design.md).
 
-The crate models one slot with static dense membership, positive odd n=2f+1, q=f+1, crash-stop assumptions, and an externally supplied consistent coin. No sockets, persistence, asynchronous runtime, SMR log, client deduplication, decision forwarding, reconfiguration, or liveness claim. The candidate implementation is **not yet fully formally verified**. See [V2 design and acceptance gates](docs/v2-design.md) and [V1 report](docs/v1-verification-report.md).
+## Build
 
-## Build and test
-
-Pinned CI Rust: 1.99.1. The executable rule module uses the pinned Verus standard library/macros (via Cargo, with a committed lockfile); no networking, application or async dependencies. Ghost specifications are erased in the Cargo build.
+Rust 1.99.1, pinned Verus vstd/macros, Tokio 1.48.0, committed Cargo lockfile.
 
 ```sh
 cargo test --locked
-cargo test --locked --release
-cargo clippy --locked --all-targets -- -D warnings
+cargo build --locked --release --bins
 cargo fmt --all -- --check
+cargo clippy --locked --all-targets -- -D warnings
 ```
 
-The API is a synchronous, single-owner state machine. Dispatch returned effects in order, deliver messages with authenticated sender identity, and retain/retry Deferred events. The host supplies the same coin bit for each slot/phase at all replicas. The core counts its own messages immediately and never waits for network loopback. No hidden future-message queue.
+Verus is not required for normal server/client builds. Proof-only history and snapshots erase in Cargo. CI tests debug/release and real localhost processes.
+
+## Run three localhost replicas
+
+Use [deploy/localhost/cluster.conf](deploy/localhost/cluster.conf). Start these in separate terminals, from repository root:
+
+```sh
+target/release/rabia-server deploy/localhost/cluster.conf 0
+target/release/rabia-server deploy/localhost/cluster.conf 1
+target/release/rabia-server deploy/localhost/cluster.conf 2
+```
+
+Then in another terminal:
+
+```sh
+target/release/rabia-cli 127.0.0.1:8000 1 1 put 42 100
+target/release/rabia-cli 127.0.0.1:8001 1 2 get 42
+target/release/rabia-cli 127.0.0.1:8002 1 3 delete 42
+target/release/rabia-cli 127.0.0.1:8001 1 1 put 42 100
+target/release/rabia-cli 127.0.0.1:8002 1 4 get 42
+```
+
+Expected outputs: none, 100, 100, none, none. PUT/DELETE return previous value; GET returns current value. Reuse the *same* client ID and sequence only for the same logical request, even across replicas. Reusing an executed ID for a different operation returns conflict. Different clients must use different IDs. A timeout means unknown outcome; retry with the same ID. Kill one server and continue with the remaining quorum; do not restart it with lost volatile state.
+
+For CloudLab, replace addresses in the example with the three nodes' experiment-network IPs. Use the identical file and binaries on all machines and distinct replica IDs; bind to the private experiment LAN, not a public address. See [deployment instructions](deploy/README.md).
 
 ## Formal checks
 
-Use Verus 0.2026.10.18.7d82994 with Rust 1.99.1.
+Install Verus 0.2026.10.18.7d82994 / Rust 1.99.1; set VERUS_BIN to the absolute verifier binary.
 
 ```sh
-VERUS_BIN=/absolute/path/to/verus bash checks/run_verus.sh
+bash checks/run_verus.sh
 "$VERUS_BIN" --no-cheating spec/operational.rs
 "$VERUS_BIN" --no-cheating spec/value_carrying.rs
 "$VERUS_BIN" --no-cheating --crate-type=lib src/rules.rs
 "$VERUS_BIN" --no-cheating --crate-type=lib src/sender_row.rs
-VERUS_BIN="$VERUS_BIN" python3 checks/check_verus_mutations.py
-bash checks/run_smt.sh
+"$VERUS_BIN" --no-cheating --crate-type=lib src/kv.rs
+"$VERUS_BIN" --no-cheating spec/ledger_entry.rs
+python3 checks/check_verus_mutations.py
 ```
 
-The V1 proofs establish abstract safety for the original binary-state history and trace model; that is **not** yet an executable proof of the value-carrying implementation. The relational value-carrying proof establishes payload provenance, candidate uniqueness and local coin availability. The actual sender-indexed quorum storage and round rules are verified from the same source Cargo compiles. Full concrete-state-to-model refinement remains open. See the [V2 verification report](docs/v2-verification-report.md) for the exact checked revision and evidence. Original Coq reproduction passed; Ivy and Veil reruns remain open. See [V0 audit](docs/v0-audit.md) and [original proof argument](docs/proof.md).
+The V1 proof establishes abstract history and trace safety; V2 value-carrying proof is conditional on concrete-to-history refinement. V3 verifies executable quorum/rule kernels, request conversion, sequential KV, deduplication and ordered local log application. The global SMR engine, decision authenticity, full Replica refinement, complete codec proof and client-visible linearizability proof remain outstanding. The localhost process test and finite linearizability check are empirical evidence only. No trusted project proof bodies or hidden axioms are allowed.
 
-## Public-release discipline
+## Release discipline
 
-No claims beyond machine-checked evidence. Preserve the reviewed specification, pin toolchains, keep exact commands and logs, test negative controls, and review all assumptions. Licensing and contributor attribution must be confirmed before a public package release; no license is implicitly chosen by this branch.
+See AGENTS.md. Public package release remains disabled. Independent review, licensing and contributor attribution are open.

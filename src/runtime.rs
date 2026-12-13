@@ -198,13 +198,28 @@ async fn client_connection(mut s: TcpStream, tx: mpsc::Sender<Input>) -> io::Res
     .map_err(io::Error::other)??;
     Ok(())
 }
-fn enqueue(writers: &[Option<mpsc::Sender<PeerMessage>>], peer: PeerId, m: PeerMessage) {
-    if let Some(Some(tx)) = writers.get(peer.0 as usize) {
+fn enqueue(
+    writers: &[Option<mpsc::Sender<PeerMessage>>],
+    peer: PeerId,
+    m: PeerMessage,
+    dropped: &mut u64,
+) -> io::Result<()> {
+    let tx = writers.get(peer.0 as usize).ok_or(invalid("effect destination"))?;
+    if let Some(tx) = tx {
         // Never block the owner on a crashed peer. Tick replays active
         // consensus and pending messages; catch-up replays decided history.
-        // Queue-full loss is allowed by the safety model; no liveness proof.
-        let _ = tx.try_send(m);
+        // Queue-full loss is counted, not hidden. No liveness proof.
+        match tx.try_send(m) {
+            Ok(()) => {}
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                *dropped = dropped.saturating_add(1);
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => {
+                return Err(invalid("peer writer stopped unexpectedly"));
+            }
+        }
     }
+    Ok(())
 }
 type Waiters = BTreeMap<RequestId, Vec<(Request, oneshot::Sender<Response>)>>;
 fn dispatch(
@@ -212,13 +227,14 @@ fn dispatch(
     writers: &[Option<mpsc::Sender<PeerMessage>>],
     waiting: &mut Waiters,
     effects: Vec<Effect>,
-) {
+    dropped: &mut u64,
+) -> io::Result<()> {
     for e in effects {
         match e {
-            Effect::Send(peer, m) => enqueue(writers, peer, m),
+            Effect::Send(peer, m) => enqueue(writers, peer, m, dropped)?,
             Effect::Broadcast(m) => {
                 for i in 0..writers.len() {
-                    enqueue(writers, PeerId(i as u16), m);
+                    enqueue(writers, PeerId(i as u16), m, dropped)?;
                 }
             }
             Effect::Reply(id, _) => {
@@ -234,6 +250,7 @@ fn dispatch(
             }
         }
     }
+    Ok(())
 }
 pub async fn serve(c: Cluster, own: PeerId) -> io::Result<()> {
     let node = c
@@ -261,6 +278,8 @@ pub async fn serve(c: Cluster, own: PeerId) -> io::Result<()> {
     let peer_slots = Arc::new(Semaphore::new(c.nodes.len() * 2 + 8));
     let client_slots = Arc::new(Semaphore::new(MAX_WAITERS));
     let mut waiting = Waiters::new();
+    let mut dropped = 0u64;
+    let mut reported_dropped = 0u64;
     let mut tick = interval(Duration::from_millis(200));
     tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
     loop {
@@ -285,7 +304,6 @@ pub async fn serve(c: Cluster, own: PeerId) -> io::Result<()> {
                 match msg.ok_or(invalid("event queue closed"))? {
                     Input::Peer(sender,m)=>Event::Peer(sender,m),
                     Input::Client(r,reply)=>{
-                        if let Some(result)=engine.completed(r){let _=reply.send(result);continue;}
                         if waiting.values().map(Vec::len).sum::<usize>()>=MAX_WAITERS {continue;}
                         waiting.entry(r.id).or_default().push((r,reply));
                         Event::Client(r)
@@ -294,11 +312,15 @@ pub async fn serve(c: Cluster, own: PeerId) -> io::Result<()> {
             }
             _=tick.tick()=>{
                 waiting.retain(|_,v|{v.retain(|(_,s)|!s.is_closed());!v.is_empty()});
+                if dropped != reported_dropped {
+                    eprintln!("replica {}: outbound queue drops (cumulative): {}", own.0, dropped);
+                    reported_dropped = dropped;
+                }
                 Event::Tick
             }
         };
         let effects = engine.step(event).map_err(io::Error::other)?;
-        dispatch(&engine, &writers, &mut waiting, effects);
+        dispatch(&engine, &writers, &mut waiting, effects, &mut dropped)?;
     }
 }
 pub async fn call(addr: SocketAddr, request: Request) -> io::Result<Response> {

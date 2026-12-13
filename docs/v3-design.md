@@ -1,0 +1,31 @@
+# V3 architecture and verification boundary
+
+## Architecture
+
+One owner of mutable SMR state: src/smr.rs. Client admission assigns monotonically increasing proxy sequence (per proxy); queue ordering is (proxy_sequence, proxy_id) as in original Go Rabia. A full command is carried through consensus; client request identity is separate from ordering identity. Unselected proposals remain pending. Empty decisions append a no-op. Idle replicas join from genuine received proposals, including a previously executed request if needed (dedup makes its application a no-op). No ring buffer or slot reuse. Decision forwarding/catch-up uses crash-stop provenance, not Byzantine certificates. Future decisions are buffered until contiguous; stale conflicting decisions fail closed.
+
+src/ledger.rs owns the actual append-only decided log and application. The verified commit method only accepts the next index; a ghost-only sequence records before/after application snapshots. src/kv.rs implements a simple unique-key vector with tombstones and a unique-ID result vector. The first request for each ID executes; identical retries return the original response, conflicting operation returns IdConflict with no state change. Both vectors use linear scans; intentionally not throughput optimized. All GETs are ordered. The local_value method is for tests, never a client read fast path.
+
+src/wire.rs uses canonical bounded big-endian frames (39-byte command encoding, max peer payload 64 bytes). It rejects invalid tags, noncanonical GET/DELETE value, truncation/trailing bytes. The codec has tests but no complete formal proof yet.
+
+src/runtime.rs: Tokio per-peer persistent writer tasks and bounded reader/client connections. The owner receives decoded events and dispatches effects. Client sockets wait for the response corresponding to their exact request, including conflicting ID reuse. Connection identity is statically checked, not cryptographically authenticated. Indexed deterministic coin (seed,slot,phase) guarantees common bit when config agrees; it does not prove random scheduler independence.
+
+## Bounds and failure handling
+
+Default max log 1M entries, max pending/deferred 65,536 each, registry cap max_log+max_pending. Full engine limits cause terminal error, no silent ledger discard or unsafe restart. Future decisions and active sent transcript are bounded separately. Outbound channels have 4096 entries per peer. Full queues drop an individual transmission and increment a cumulative diagnostic; tick repeats active consensus sends and a prefix of pending requests; catch-up polls in pages of 256. This is an explicitly lossy transport abstraction: under overload, long disconnection, repeated packet loss or adversarial scheduling, progress is not guaranteed. A closed writer channel fails closed. TCP writes alone are not application acknowledgments. There is no snapshot or durable log. Configuration assumes matching ordered membership and seed. Clients receive timeout/connection failure on overload rather than false success.
+
+## Machine-checked obligations and remaining composition
+
+The proofs are same-source Verus/Cargo. The verified Ledger invariant is local: its history starts at an empty machine state; each append is at the exact next index; each snapshot transition is a sequential KV operation, a deduplicated replay or an empty slot. It does not establish that a given value is globally decided.
+
+Next proof work:
+1. Finish concrete V2 Replica refinement (including generic/full command equality, sender provenance and authentic emitted effects). Bind actual commands to the abstract integer proposal domain by an injective representation; do not assume projection is valid.
+2. Verify Engine event transitions. Ghost records: admitted client invocations, proxy-order allocation, genuine sent messages, per-slot consensus histories, decided/learned witnesses, retained pending entries, installed log prefixes. Invariant: every command originates from a prior invocation; every order ID has immutable content; every proposal is eligible (idle join exception explicit); every learned decision has an original consensus witness; every log entry is a consistent global prefix. Prove new/step rather than take invariant as postcondition of next.
+3. Verify decision announcements/catch-up and deferred/replay handling under network provenance. An emitted Decision must reference a locally installed entry justified by consensus or earlier authentic learning. Induct on global event trace; no circular proof between learners. Show local ledger commits have genuine witnesses.
+4. Verify pending queue, map contracts and caller preconditions. No hidden trusted protocol body. Prove full codec round-trip and canonical acceptance using exact runtime source; frame length and socket identity remain adapter obligations.
+5. Compose client-visible linearizability: first application of each globally unique logical request ID defines one log-order linearization position. A response is issued only for the applied prefix and its exact request. If response A precedes invocation B, B's first proposal/decision cannot occur before its invocation, so first B entry is after A. Pending invocations may be completed or omitted in history extension. Explicit retry semantics: attempts with same ID and operation represent one logical operation; conflicting ID reuses return a conflict and no effect. Prove, do not merely assert, that all actual emitted responses satisfy this history theorem.
+6. Independent review, mutation tests (fabricated decisions, response before apply, reorder, duplicate re-execution), transport contract audit. No full-system safety claim before this gate.
+
+## Trusted base and excluded claims
+
+Currently trusted for the *desired* end-to-end theorem: compiler, allocator, OS, Tokio, TCP, vstd specs, Verus/Z3 and network provenance/identity binding. Runtime adapter itself unverified; so is global engine and full Replica composition. Current machine-checked local claims do not depend on unverified engine correctness, but their callers still need invariant proofs. No custom assume/admit/external_body in proof sources. No Byzantine faults, crash recovery, liveness, unlimited resources, benchmark claims or public-package readiness. Original Ivy/Veil reproductions remain open.
