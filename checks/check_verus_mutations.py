@@ -43,6 +43,12 @@ CASES=[
     ("executable_ignore_conflict","rules.rs",
      "if !same_value(previous,value) {",
      "if false {"),
+    ("duplicate_receipt_increments_count","sender_row.rs",
+     "return Record::Existing(v);",
+     "self.filled+=1; return Record::Existing(v);"),
+    ("overfill_quorum","sender_row.rs",
+     "if self.filled==self.q {",
+     "if false {"),
 ]
 
 def main():
@@ -53,14 +59,15 @@ def main():
             p=pathlib.Path(td)
             for src in ("weak_mvc.rs","operational.rs","value_carrying.rs"):
                 shutil.copyfile(ROOT/"spec"/src,p/src)
-            shutil.copyfile(ROOT/"src"/"rules.rs",p/"rules.rs")
+            for src in ("rules.rs","sender_row.rs"):
+                shutil.copyfile(ROOT/"src"/src,p/src)
             target=p/file
             s=target.read_text()
             if s.count(old)!=1:
                 raise RuntimeError(f"{name}: mutation anchor not unique ({s.count(old)})")
             target.write_text(s.replace(old,new))
             command=[VERUS,"--no-cheating"]
-            if file=="rules.rs":
+            if file in ("rules.rs","sender_row.rs"):
                 command.append("--crate-type=lib")
             proc=subprocess.run(command+[str(p/file)],cwd=p,
                                 capture_output=True,text=True,timeout=120)

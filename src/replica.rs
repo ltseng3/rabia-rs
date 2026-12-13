@@ -1,5 +1,8 @@
 use crate::quorum::Collector;
-use crate::rules::{Command, Resolution, Value, Vote, resolve_votes};
+use crate::rules::{
+    Command, ExactEq, Resolution, StateResolution, Uniform, Value, Vote, resolve_states,
+    resolve_votes, uniform,
+};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub struct PeerId(pub u16);
@@ -95,7 +98,7 @@ impl Config {
     fn contains(self, peer: PeerId) -> bool {
         peer.0 < self.n
     }
-    fn collector<T: Copy + Eq>(self, id: PeerId, own: T) -> Result<Collector<T>, Error> {
+    fn collector<T: ExactEq>(self, id: PeerId, own: T) -> Result<Collector<T>, Error> {
         Collector::new(usize::from(self.n), self.quorum(), id, own)
     }
 }
@@ -325,21 +328,18 @@ impl Replica {
     fn enabled_action(&self) -> Result<Option<Action>, Error> {
         let action = match &self.stage {
             Stage::Proposals(r) if r.ready() => {
-                Action::State(r.majority().map_or(Value::Empty, Value::Command))
+                match uniform(r.entries(), self.config.quorum()) {
+                    Uniform::Unanimous(command) => Action::State(Value::Command(command)),
+                    Uniform::Mixed => Action::State(Value::Empty),
+                    Uniform::InvalidQuorum => return Err(Error::InvalidQuorum),
+                }
             }
             Stage::States(r) if r.ready() => {
-                let mut candidate = None;
-                for value in r.values() {
-                    if let Value::Command(command) = value {
-                        if candidate.is_some_and(|old| old != command) {
-                            return Err(Error::ConflictingCandidates);
-                        }
-                        candidate = Some(command);
-                    }
+                match resolve_states(r.entries(), self.config.quorum()) {
+                    StateResolution::Vote { vote, candidate } => Action::Vote { vote, candidate },
+                    StateResolution::Conflict => return Err(Error::ConflictingCandidates),
+                    StateResolution::InvalidQuorum => return Err(Error::InvalidQuorum),
                 }
-                let vote = r.majority().map_or(Vote::Unknown, Vote::Known);
-                // Keep the actual candidate from the frozen STATE quorum.
-                Action::Vote { vote, candidate }
             }
             Stage::Votes {
                 received,

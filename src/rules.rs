@@ -32,7 +32,7 @@ pub open spec fn known_of(v:Option<Vote>) -> Option<Value> {
         _ => None,
     }
 }
-pub open spec fn received_count(s:Seq<Option<Vote>>) -> nat
+pub open spec fn received_count<T>(s:Seq<Option<T>>) -> nat
     decreases s.len()
 {
     if s.len()==0 { 0 } else {
@@ -181,6 +181,291 @@ pub fn resolve_votes(votes:&[Option<Vote>],q:usize) -> (r:Resolution)
             assert(known_present(votes@,v));
             assert(known_agree(votes@,Some(v)));
             if count==q { Resolution::Decide(v) } else { Resolution::Advance(v) }
+        }
+    }
+}
+
+
+// Equality on the actual small, inline payloads is verified, rather than
+// delegated to an arbitrary PartialEq implementation.
+pub trait ExactEq: Copy {
+    fn exact_eq(self, other:Self) -> (r:bool)
+        ensures r==(self==other);
+}
+impl ExactEq for Command {
+    fn exact_eq(self,other:Self) -> (r:bool) { self.0==other.0 }
+}
+impl ExactEq for Value {
+    fn exact_eq(self,other:Self) -> (r:bool) { same_value(self,other) }
+}
+impl ExactEq for Vote {
+    fn exact_eq(self,other:Self) -> (r:bool) {
+        match (self,other) {
+            (Vote::Unknown,Vote::Unknown) => true,
+            (Vote::Known(a),Vote::Known(b)) => same_value(a,b),
+            _ => false,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Uniform<T> {
+    Unanimous(T),
+    Mixed,
+    InvalidQuorum,
+}
+pub open spec fn present_value<T>(s:Seq<Option<T>>,v:T) -> bool {
+    exists|i:int|0<=i<s.len() && #[trigger] s[i]==Some(v)
+}
+pub open spec fn all_equal<T>(s:Seq<Option<T>>,v:Option<T>) -> bool {
+    forall|i:int|0<=i<s.len() && (#[trigger] s[i]).is_some() ==> s[i]==v
+}
+pub open spec fn mixed_values<T>(s:Seq<Option<T>>) -> bool {
+    exists|i:int,j:int|0<=i<s.len() && 0<=j<s.len()
+        && (#[trigger] s[i]).is_some() && (#[trigger] s[j]).is_some() && s[i]!=s[j]
+}
+pub open spec fn uniform_ok<T>(s:Seq<Option<T>>,q:nat,r:Uniform<T>) -> bool {
+    match r {
+        Uniform::InvalidQuorum => q==0 || received_count(s)!=q,
+        Uniform::Mixed => q>0 && received_count(s)==q && mixed_values(s),
+        Uniform::Unanimous(v) => q>0 && received_count(s)==q
+            && present_value(s,v) && all_equal(s,Some(v)),
+    }
+}
+
+proof fn count_prefix<T>(s:Seq<Option<T>>,i:int)
+    requires 0<=i<s.len()
+    ensures received_count(s.take(i+1))==received_count(s.take(i))+
+        if s[i].is_some() {1nat} else {0nat}
+{
+    assert(s.take(i+1).drop_last() =~= s.take(i));
+    assert(s.take(i+1).last()==s[i]);
+    reveal_with_fuel(received_count,2);
+}
+
+/// For exactly q distinct sender entries, a q-majority is unanimity.
+/// Invalid cardinality is reported even when the row is mixed.
+pub fn uniform<T: ExactEq>(entries:&[Option<T>],q:usize) -> (r:Uniform<T>)
+    ensures uniform_ok(entries@,q as nat,r)
+{
+    let mut i=0usize;
+    let mut count=0usize;
+    let mut first:Option<T>=None;
+    let mut mixed=false;
+    proof { reveal(received_count); }
+    while i<entries.len()
+        invariant i<=entries.len(),count<=i,
+            received_count(entries@.take(i as int))==count,
+            first.is_some()==(count>0),
+            first.is_some() ==> exists|j:int|0<=j<i && #[trigger] entries@[j]==first,
+            !mixed ==> forall|j:int|0<=j<i && (#[trigger] entries@[j]).is_some()
+                ==> entries@[j]==first,
+            mixed ==> exists|j:int,k:int|0<=j<i && 0<=k<i
+                && (#[trigger] entries@[j]).is_some() && (#[trigger] entries@[k]).is_some()
+                && entries@[j]!=entries@[k],
+        decreases entries.len()-i
+    {
+        let ghost old_first=first;
+        let ghost old_mixed=mixed;
+        let e=entries[i];
+        if let Some(value)=e {
+            count+=1;
+            if let Some(previous)=first {
+                if !previous.exact_eq(value) {
+                    mixed=true;
+                    proof {
+                        let j=choose|j:int|0<=j<i && #[trigger] entries@[j]==old_first;
+                        assert(entries@[i as int]==Some(value));
+                        assert(entries@[j]==Some(previous));
+                        assert(exists|j:int,k:int|0<=j<i+1 && 0<=k<i+1
+                            && (#[trigger] entries@[j]).is_some() && (#[trigger] entries@[k]).is_some()
+                            && entries@[j]!=entries@[k]);
+                    }
+                }
+            } else {
+                first=Some(value);
+            }
+        }
+        proof {
+            count_prefix(entries@,i as int);
+            if first.is_some() {
+                if old_first.is_some() {
+                    let j=choose|j:int|0<=j<i && #[trigger] entries@[j]==old_first;
+                    assert(first==old_first);
+                    assert(0<=j<i+1 && entries@[j]==first);
+                } else {
+                    assert(entries@[i as int]==first);
+                }
+                assert(exists|j:int|0<=j<i+1 && #[trigger] entries@[j]==first);
+            }
+            if !mixed {
+                assert forall|j:int|0<=j<i+1 && (#[trigger] entries@[j]).is_some()
+                    implies entries@[j]==first by {
+                    if j==i { assert(entries@[j]==e); }
+                    else {
+                        assert(!old_mixed);
+                        assert(entries@[j]==old_first);
+                        assert(old_first.is_some());
+                        assert(first==old_first);
+                    }
+                }
+            } else if old_mixed {
+                let (j,k)=choose|j:int,k:int|0<=j<i && 0<=k<i
+                    && (#[trigger] entries@[j]).is_some() && (#[trigger] entries@[k]).is_some()
+                    && entries@[j]!=entries@[k];
+                assert(0<=j<i+1 && 0<=k<i+1);
+                assert(exists|j:int,k:int|0<=j<i+1 && 0<=k<i+1
+                    && (#[trigger] entries@[j]).is_some() && (#[trigger] entries@[k]).is_some()
+                    && entries@[j]!=entries@[k]);
+            }
+        }
+        i+=1;
+    }
+    proof { assert(entries@.take(i as int) =~= entries@); }
+    if q==0 || count!=q { return Uniform::InvalidQuorum; }
+    if mixed {
+        assert(mixed_values(entries@));
+        return Uniform::Mixed;
+    }
+    match first {
+        Some(v) => {
+            assert(present_value(entries@,v));
+            assert(all_equal(entries@,Some(v)));
+            Uniform::Unanimous(v)
+        }
+        None => {
+            // q>0 and count==q exclude this branch.
+            assert(false);
+            Uniform::InvalidQuorum
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Candidate {
+    Unique(Option<Command>),
+    Conflict,
+}
+pub open spec fn command_of(v:Option<Value>) -> Option<Command> {
+    match v { Some(Value::Command(c))=>Some(c), _=>None }
+}
+pub open spec fn candidate_ok(s:Seq<Option<Value>>,r:Candidate) -> bool {
+    match r {
+        Candidate::Conflict => exists|i:int,j:int|0<=i<s.len() && 0<=j<s.len()
+            && (#[trigger] command_of(s[i])).is_some() && (#[trigger] command_of(s[j])).is_some()
+            && command_of(s[i])!=command_of(s[j]),
+        Candidate::Unique(c) =>
+            (forall|i:int|0<=i<s.len() && (#[trigger] command_of(s[i])).is_some()
+                ==> command_of(s[i])==c)
+            && (c.is_some() ==> exists|i:int|0<=i<s.len() && #[trigger] command_of(s[i])==c),
+    }
+}
+
+/// Retain a genuine candidate from the exact frozen STATE row; conflicting
+/// command values are an error, not a choice to invent another candidate.
+pub fn find_candidate(states:&[Option<Value>]) -> (r:Candidate)
+    ensures candidate_ok(states@,r)
+{
+    let mut i=0usize;
+    let mut candidate:Option<Command>=None;
+    while i<states.len()
+        invariant i<=states.len(),
+            forall|j:int|0<=j<i && (#[trigger] command_of(states@[j])).is_some()
+                ==> command_of(states@[j])==candidate,
+            candidate.is_some() ==> exists|j:int|0<=j<i && #[trigger] command_of(states@[j])==candidate,
+        decreases states.len()-i
+    {
+        let ghost old_candidate=candidate;
+        let e=states[i];
+        if let Some(Value::Command(value))=e {
+            if let Some(previous)=candidate {
+                if !previous.exact_eq(value) {
+                    proof {
+                        let j=choose|j:int|0<=j<i && #[trigger] command_of(states@[j])==old_candidate;
+                        assert(command_of(states@[i as int])==Some(value));
+                        assert(command_of(states@[j])==Some(previous));
+                        assert(candidate_ok(states@,Candidate::Conflict));
+                    }
+                    return Candidate::Conflict;
+                }
+            } else {
+                candidate=Some(value);
+            }
+        }
+        proof {
+            assert forall|j:int|0<=j<i+1 && (#[trigger] command_of(states@[j])).is_some()
+                implies command_of(states@[j])==candidate by {
+                if j==i { assert(command_of(states@[j])==command_of(e)); }
+                else {
+                    assert(command_of(states@[j])==old_candidate);
+                    assert(old_candidate.is_some());
+                    assert(candidate==old_candidate);
+                }
+            }
+            if candidate.is_some() {
+                if old_candidate.is_some() {
+                    let j=choose|j:int|0<=j<i && #[trigger] command_of(states@[j])==old_candidate;
+                    assert(candidate==old_candidate);
+                    assert(0<=j<i+1 && command_of(states@[j])==candidate);
+                } else {
+                    assert(command_of(states@[i as int])==candidate);
+                }
+                assert(exists|j:int|0<=j<i+1 && #[trigger] command_of(states@[j])==candidate);
+            }
+        }
+        i+=1;
+    }
+    Candidate::Unique(candidate)
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum StateResolution {
+    Vote { vote:Vote, candidate:Option<Command> },
+    Conflict,
+    InvalidQuorum,
+}
+pub open spec fn state_resolution_ok(s:Seq<Option<Value>>,q:nat,r:StateResolution) -> bool {
+    match r {
+        StateResolution::InvalidQuorum => q==0 || received_count(s)!=q,
+        StateResolution::Conflict => candidate_ok(s,Candidate::Conflict),
+        StateResolution::Vote{vote,candidate} => q>0 && received_count(s)==q
+            && candidate_ok(s,Candidate::Unique(candidate))
+            && match vote {
+                Vote::Known(v)=>present_value(s,v) && all_equal(s,Some(v)),
+                Vote::Unknown=>mixed_values(s) && candidate.is_some(),
+            },
+    }
+}
+
+pub fn resolve_states(states:&[Option<Value>],q:usize) -> (r:StateResolution)
+    ensures state_resolution_ok(states@,q as nat,r)
+{
+    let u=uniform(states,q);
+    if let Uniform::InvalidQuorum=u {
+        return StateResolution::InvalidQuorum;
+    }
+    match find_candidate(states) {
+        Candidate::Conflict => StateResolution::Conflict,
+        Candidate::Unique(candidate) => {
+            match u {
+                Uniform::InvalidQuorum => StateResolution::InvalidQuorum,
+                Uniform::Unanimous(v) => StateResolution::Vote { vote:Vote::Known(v),candidate },
+                Uniform::Mixed => {
+                    proof {
+                        if candidate.is_none() {
+                            let (i,j)=choose|i:int,j:int|0<=i<states@.len() && 0<=j<states@.len()
+                                && (#[trigger] states@[i]).is_some() && (#[trigger] states@[j]).is_some()
+                                && states@[i]!=states@[j];
+                            assert(command_of(states@[i]).is_none());
+                            assert(command_of(states@[j]).is_none());
+                            assert(states@[i]==Some(Value::Empty));
+                            assert(states@[j]==Some(Value::Empty));
+                            assert(false);
+                        }
+                    }
+                    StateResolution::Vote { vote:Vote::Unknown,candidate }
+                }
+            }
         }
     }
 }
