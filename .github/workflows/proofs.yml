@@ -1,4 +1,4 @@
-name: V0 and V1 proof checks
+name: Protocol and executable proof checks
 on:
   push:
   pull_request:
@@ -64,6 +64,12 @@ jobs:
           mkdir -p evidence/sender-row
           sha256sum src/sender_row.rs | tee evidence/sender-row/source.sha256
           "$VERUS_BIN" --no-cheating --crate-type=lib src/sender_row.rs 2>&1 | tee evidence/sender-row/verification.log
+      - name: Verify executable sequential KV
+        shell: bash
+        run: |
+          set -o pipefail
+          mkdir -p evidence/kv
+          "$VERUS_BIN" --no-cheating --crate-type=lib src/kv.rs 2>&1 | tee evidence/kv/verification.log
       - name: Reject intentionally broken proof models
         shell: bash
         run: python3 checks/check_verus_mutations.py
@@ -79,6 +85,7 @@ jobs:
             evidence/value-carrying/
             evidence/executable-rules/
             evidence/sender-row/
+            evidence/kv/
           if-no-files-found: warn
   coq:
     runs-on: ubuntu-24.04

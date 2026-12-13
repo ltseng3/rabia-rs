@@ -4,9 +4,23 @@ use vstd::prelude::*;
 
 verus! {
 
-/// An actual opaque 8-byte command, not a hash of a payload.
+/// Complete inline request and proxy ordering identity, not a payload hash.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
-pub struct Command(pub u64);
+pub struct Command {
+    pub client:u64,
+    pub sequence:u64,
+    pub proxy_sequence:u64,
+    pub proxy:u16,
+    pub operation:u8,
+    pub key:u32,
+    pub value:u64,
+}
+impl Command {
+    /// Test fixture, never used by the production request admission path.
+    pub fn sample(v:u64) -> Self {
+        Self {client:0,sequence:v,proxy_sequence:v,proxy:0,operation:1,key:0,value:v}
+    }
+}
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Value {
     Empty,
@@ -75,7 +89,7 @@ fn same_value(a:Value,b:Value) -> (r:bool)
 {
     match (a,b) {
         (Value::Empty,Value::Empty) => true,
-        (Value::Command(x),Value::Command(y)) => x.0==y.0,
+        (Value::Command(x),Value::Command(y)) => x.exact_eq(y),
         _ => false,
     }
 }
@@ -193,7 +207,11 @@ pub trait ExactEq: Copy {
         ensures r==(self==other);
 }
 impl ExactEq for Command {
-    fn exact_eq(self,other:Self) -> (r:bool) { self.0==other.0 }
+    fn exact_eq(self,other:Self) -> (r:bool) {
+        self.client==other.client && self.sequence==other.sequence
+        && self.proxy_sequence==other.proxy_sequence && self.proxy==other.proxy
+        && self.operation==other.operation && self.key==other.key && self.value==other.value
+    }
 }
 impl ExactEq for Value {
     fn exact_eq(self,other:Self) -> (r:bool) { same_value(self,other) }
@@ -484,8 +502,8 @@ mod tests {
             None,
             Some(Vote::Unknown),
             Some(Vote::Known(Value::Empty)),
-            Some(Vote::Known(Value::Command(Command(0)))),
-            Some(Vote::Known(Value::Command(Command(1)))),
+            Some(Vote::Known(Value::Command(Command::sample(0)))),
+            Some(Vote::Known(Value::Command(Command::sample(1)))),
         ];
         let mut cases = 0usize;
         for n in 1..=5usize {
@@ -528,8 +546,8 @@ mod tests {
         let alphabet = [
             None,
             Some(Value::Empty),
-            Some(Value::Command(Command(0))),
-            Some(Value::Command(Command(1))),
+            Some(Value::Command(Command::sample(0))),
+            Some(Value::Command(Command::sample(1))),
         ];
         let mut cases = 0usize;
         for n in 1..=5usize {
@@ -573,7 +591,7 @@ mod tests {
 
     #[test]
     fn exhaustive_proposal_rows() {
-        let alphabet = [None, Some(Command(0)), Some(Command(1))];
+        let alphabet = [None, Some(Command::sample(0)), Some(Command::sample(1))];
         let mut cases = 0usize;
         for n in 1..=5usize {
             for mut code in 0..alphabet.len().pow(n as u32) {

@@ -14,3 +14,6 @@ pub use replica::{
     Config, Effect, Envelope, Error, Message, PeerId, Phase, Replica, Slot, Status, Step,
 };
 pub use rules::{Command, Value, Vote};
+
+pub mod kv;
+pub mod request;

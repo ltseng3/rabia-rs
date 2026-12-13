@@ -368,10 +368,10 @@ mod tests {
         // Directly construct the boundary state; reaching it by execution
         // would require u64::MAX phases.
         let (mut replica, _) =
-            Replica::new(Config::new(3).unwrap(), PeerId(0), Slot(0), Command(1)).unwrap();
+            Replica::new(Config::new(3).unwrap(), PeerId(0), Slot(0), Command::sample(1)).unwrap();
         replica.phase = Phase(u64::MAX);
         replica.stage = Stage::Coin {
-            candidate: Command(1),
+            candidate: Command::sample(1),
         };
         assert_eq!(
             replica.coin(Phase(u64::MAX), true),

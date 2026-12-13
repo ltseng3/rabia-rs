@@ -55,7 +55,7 @@ fn asynchronous_schedules_preserve_decision_agreement_and_majority_provenance() 
             let slot = Slot(seed);
             let config = Config::new(n as u16).unwrap();
             let proposals: Vec<_> = (0..n)
-                .map(|i| Command((i as u64 + seed) % (1 + seed % 3)))
+                .map(|i| Command::sample((i as u64 + seed) % (1 + seed % 3)))
                 .collect();
             let mut random = seed + 1;
             let mut pending = Vec::new();
