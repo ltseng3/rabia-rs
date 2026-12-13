@@ -89,7 +89,8 @@ impl Ledger {
     {
         let machine=Machine::new();
         let ghost snap=Snapshot{state:machine.state(),applied:machine.history()};
-        Self{log:Vec::new(),machine,timeline:Ghost(seq![snap])}
+        let ghost timeline=seq![snap];
+        Self{log:Vec::new(),machine,timeline:Ghost(timeline)}
     }
     pub fn entries(&self)->(r:&[Value])
         ensures r@==self.history()
@@ -151,10 +152,10 @@ impl Ledger {
         };
         self.log.push(value);
         let ghost after=self.snapshot();
+        let ghost u=t.push(after);
         proof {
             assert(apply_ok(before,after,value));
             assert(t.last()==before);
-            let u=t.push(after);
             assert forall|i:int|0<=i<self.history().len()
                 implies #[trigger] apply_ok(u[i],u[i+1],self.history()[i]) by {
                 if i<log.len() {
@@ -166,8 +167,8 @@ impl Ledger {
                     assert(self.history()[i]==value);
                 }
             }
-            self.timeline=Ghost(u);
         }
+        self.timeline=Ghost(u);
         Commit::Applied(reply)
     }
 }
