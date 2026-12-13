@@ -1,7 +1,8 @@
-//! Verified sequential KV storage. A simple linear-search vector is
-//! intentional until the end-to-end refinement is established.
+//! Verified sequential KV storage and indexed request deduplication.
+//! The request index uses standard vstd HashMap specifications.
 //! Tombstones preserve key uniqueness; space is O(distinct keys).
 use vstd::prelude::*;
+use std::collections::HashMap;
 
 verus! {
 
@@ -181,9 +182,31 @@ pub open spec fn next_value(s:Seq<Cell>,op:Operation,key:u32)->Option<u64> {
     }
 }
 pub open spec fn same_request_id(a:RequestId,b:RequestId)->bool {a==b}
-fn id_eq(a:RequestId,b:RequestId)->(r:bool)
-    ensures r==(a==b)
-{a.client==b.client && a.sequence==b.sequence}
+pub open spec fn packed(id:RequestId)->u128 {
+    (id.client as int * 18446744073709551616 + id.sequence as int) as u128
+}
+pub fn pack_id(id:RequestId)->(r:u128)
+    ensures r==packed(id)
+{
+    proof {
+        assert(id.client as int * 18446744073709551616 + id.sequence as int <= u128::MAX) by(nonlinear_arith)
+            requires 0<=id.client as int<=u64::MAX,0<=id.sequence as int<=u64::MAX;
+    }
+    id.client as u128 * 18446744073709551616u128 + id.sequence as u128
+}
+pub proof fn packed_injective(a:RequestId,b:RequestId)
+    requires packed(a)==packed(b)
+    ensures a==b
+{
+    assert(a.client as int * 18446744073709551616 + a.sequence as int <= u128::MAX) by(nonlinear_arith)
+        requires 0<=a.client as int<=u64::MAX,0<=a.sequence as int<=u64::MAX;
+    assert(b.client as int * 18446744073709551616 + b.sequence as int <= u128::MAX) by(nonlinear_arith)
+        requires 0<=b.client as int<=u64::MAX,0<=b.sequence as int<=u64::MAX;
+    assert(a.client as int * 18446744073709551616 + a.sequence as int
+        == b.client as int * 18446744073709551616 + b.sequence as int);
+    assert(a.client==b.client);
+    assert(a.sequence==b.sequence);
+}
 fn op_eq(a:Operation,b:Operation)->(r:bool)
     ensures r==(a==b)
 {
@@ -221,30 +244,54 @@ proof fn cached_at(s:Seq<Applied>,r:Request,i:int)
 pub struct Machine {
     store:Store,
     applied:Vec<Applied>,
+    index:HashMap<u128,usize>,
 }
 impl Machine {
     pub closed spec fn state(&self)->Seq<Cell> {self.store.view()}
     pub closed spec fn history(&self)->Seq<Applied> {self.applied@}
-    pub closed spec fn wf(&self)->bool {self.store.wf() && unique_ids(self.history())}
+    pub closed spec fn index_view(&self)->Map<u128,usize> {self.index@}
+    pub open spec fn indexed(h:Seq<Applied>,m:Map<u128,usize>)->bool {
+        (forall|i:int|0<=i<h.len() ==> #[trigger] m.contains_key(packed(h[i].request.id))
+            && m[packed(h[i].request.id)]==i)
+        && (forall|k:u128| #[trigger] m.contains_key(k) ==> m[k]<h.len()
+            && packed(h[m[k] as int].request.id)==k)
+    }
+    pub closed spec fn wf(&self)->bool {
+        self.store.wf() && unique_ids(self.history()) && Self::indexed(self.history(),self.index_view())
+    }
     pub fn new()->(r:Self)
         ensures r.wf(),r.state().len()==0,r.history().len()==0
-    {Self{store:Store::new(),applied:Vec::new()}}
+    {Self{store:Store::new(),applied:Vec::new(),index:HashMap::new()}}
     fn find(&self,id:RequestId)->(r:Option<usize>)
+        requires self.wf()
         ensures match r {
             Some(i)=>i<self.history().len() && self.history()[i as int].request.id==id,
             None=>!has_id(self.history(),id),
         }
     {
-        let mut i=0usize;
-        while i<self.applied.len()
-            invariant i<=self.applied.len(),
-                forall|j:int|0<=j<i ==> (#[trigger] self.history()[j]).request.id!=id
-            decreases self.applied.len()-i
-        {
-            if id_eq(self.applied[i].request.id,id) {return Some(i);}
-            i+=1;
+        let key=pack_id(id);
+        match self.index.get(&key) {
+            Some(i)=>{
+                proof {
+                    assert(self.index_view().contains_key(key));
+                    assert(self.index_view()[key]==*i);
+                    assert(*i<self.history().len());
+                    packed_injective(self.history()[*i as int].request.id,id);
+                }
+                Some(*i)
+            },
+            None=>{
+                proof {
+                    assert(!self.index_view().contains_key(key));
+                    if has_id(self.history(),id) {
+                        let i=choose|i:int|0<=i<self.history().len() && (#[trigger] self.history()[i]).request.id==id;
+                        assert(self.index_view().contains_key(packed(self.history()[i].request.id)));
+                        assert(false);
+                    }
+                }
+                None
+            },
         }
-        None
     }
     pub fn completed(&self,req:Request)->(r:Option<Response>)
         requires self.wf()
@@ -263,6 +310,7 @@ impl Machine {
         ensures r==self.history().len()
     {self.applied.len()}
     pub fn has_completed(&self,id:RequestId)->(r:bool)
+        requires self.wf()
         ensures r==has_id(self.history(),id)
     {self.find(id).is_some()}
     pub fn get(&self,k:u32)->(r:Option<u64>)
@@ -290,10 +338,38 @@ impl Machine {
             Operation::Delete{key}=>self.store.write(key,None),
         });
         let ghost old_history=self.history();
+        let ghost old_index=self.index_view();
+        let key=pack_id(req.id);
+        let pos=self.applied.len();
+        proof {
+            if old_index.contains_key(key) {
+                let i=old_index[key];
+                assert(i<old_history.len());
+                packed_injective(old_history[i as int].request.id,req.id);
+                assert(has_id(old_history,req.id));
+                assert(false);
+            }
+        }
         self.applied.push(Applied{request:req,response:result});
+        let _previous=self.index.insert(key,pos);
         proof {
             assert(!has_id(old_history,req.id));
             let h=self.history();
+            let m=self.index_view();
+            assert(m==old_index.insert(key,pos));
+            assert forall|i:int|0<=i<h.len() implies #[trigger] m.contains_key(packed(h[i].request.id)) && m[packed(h[i].request.id)]==i by {
+                if i==pos {assert(h[i].request.id==req.id);}
+                else {
+                    assert(h[i]==old_history[i]);
+                    assert(old_index.contains_key(packed(h[i].request.id)));
+                    assert(packed(h[i].request.id)!=key);
+                }
+            }
+            assert forall|k:u128| #[trigger] m.contains_key(k) implies m[k]<h.len() && packed(h[m[k] as int].request.id)==k by {
+                if k==key {assert(m[k]==pos);}
+                else {assert(old_index.contains_key(k));assert(m[k]==old_index[k]);assert(h[m[k] as int]==old_history[old_index[k] as int]);}
+            }
+            assert(Self::indexed(h,m));
             assert forall|i:int,j:int|0<=i<h.len() && 0<=j<h.len()
                 && (#[trigger] h[i]).request.id==(#[trigger] h[j]).request.id implies i==j by {
                 if i==old_history.len() && j<old_history.len() {

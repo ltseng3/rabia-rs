@@ -66,6 +66,9 @@ CASES=[
     ("pipeline_skip_gap","pipeline.rs","        None\n    }\n}","        self.next+=1; None\n    }\n}"),
     ("pipeline_advance_twice","pipeline.rs","self.next+=1;","self.next+=2;"),
     ("pipeline_remove_bound","pipeline.rs","if slot==u64::MAX || slot-self.next>=self.cells.len() as u64 {return Offer::Outside;}","if slot==u64::MAX {return Offer::Outside;}"),
+    ("dedup_wrong_index","kv.rs","self.index.insert(key,pos)","self.index.insert(key,0)"),
+    ("dedup_missing_index","kv.rs","let _previous=self.index.insert(key,pos);","let _previous:Option<usize>=None;"),
+    ("dedup_key_alias","kv.rs","id.client as u128 * 18446744073709551616u128 + id.sequence as u128","id.sequence as u128"),
 ]
 
 def main():
