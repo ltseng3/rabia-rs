@@ -153,7 +153,8 @@ impl Window {
     {
         if self.next==u64::MAX {return None;}
         let i=(self.next%self.cells.len() as u64) as usize;
-        if let Some((s,v))=self.cells[i] && s==self.next {
+        match self.cells[i] {
+            Some((s,v)) if s==self.next=>{
                 let ghost before=self.contents();
                 let ghost cursor=self.cursor();
                 self.cells[i]=None;
@@ -175,6 +176,8 @@ impl Window {
                     }
                 }
                 return Some((s,v));
+            },
+            _=>{},
         }
         None
     }
@@ -186,41 +189,41 @@ mod tests {
     use super::*;
     #[test]
     fn merge_holds_gaps_and_wraps_without_overwriting() {
-        let mut w=Window::new(4);
-        let a=Value::Command(Command::sample(1));
-        let b=Value::Command(Command::sample(2));
-        assert_eq!(w.offer(3,a),Offer::Inserted);
-        assert_eq!(w.offer(1,b),Offer::Inserted);
-        assert_eq!(w.pop(),None);
-        assert_eq!(w.offer(4,b),Offer::Outside);
-        assert_eq!(w.offer(1,b),Offer::Duplicate);
-        assert_eq!(w.offer(1,a),Offer::Conflict);
-        assert_eq!(w.offer(0,Value::Empty),Offer::Inserted);
-        assert_eq!(w.pop(),Some((0,Value::Empty)));
-        assert_eq!(w.pop(),Some((1,b)));
-        assert_eq!(w.pop(),None);
-        assert_eq!(w.offer(4,b),Offer::Inserted);
-        assert_eq!(w.offer(2,a),Offer::Inserted);
-        assert_eq!(w.pop(),Some((2,a)));
-        assert_eq!(w.pop(),Some((3,a)));
-        assert_eq!(w.pop(),Some((4,b)));
-        assert_eq!(w.offer(1,a),Offer::Old);
+        let mut w = Window::new(4);
+        let a = Value::Command(Command::sample(1));
+        let b = Value::Command(Command::sample(2));
+        assert_eq!(w.offer(3, a), Offer::Inserted);
+        assert_eq!(w.offer(1, b), Offer::Inserted);
+        assert_eq!(w.pop(), None);
+        assert_eq!(w.offer(4, b), Offer::Outside);
+        assert_eq!(w.offer(1, b), Offer::Duplicate);
+        assert_eq!(w.offer(1, a), Offer::Conflict);
+        assert_eq!(w.offer(0, Value::Empty), Offer::Inserted);
+        assert_eq!(w.pop(), Some((0, Value::Empty)));
+        assert_eq!(w.pop(), Some((1, b)));
+        assert_eq!(w.pop(), None);
+        assert_eq!(w.offer(4, b), Offer::Inserted);
+        assert_eq!(w.offer(2, a), Offer::Inserted);
+        assert_eq!(w.pop(), Some((2, a)));
+        assert_eq!(w.pop(), Some((3, a)));
+        assert_eq!(w.pop(), Some((4, b)));
+        assert_eq!(w.offer(1, a), Offer::Old);
     }
     #[test]
     fn routing_round_trips_and_balances_each_proxy() {
         for n in 1..=64u16 {
-            for slot in [0,1,63,64,1000,u64::MAX] {
-                let (lane,round)=split(slot,n);
-                assert_eq!(join(lane,round,n),Some(slot));
+            for slot in [0, 1, 63, 64, 1000, u64::MAX] {
+                let (lane, round) = split(slot, n);
+                assert_eq!(join(lane, round, n), Some(slot));
             }
-            for proxy in [0,1,2,u16::MAX-1] {
-                let mut counts=vec![0usize;n as usize];
-                for s in 0..(n as u64*3) {
-                    counts[partition(s,proxy,n) as usize]+=1;
+            for proxy in [0, 1, 2, u16::MAX - 1] {
+                let mut counts = vec![0usize; n as usize];
+                for s in 0..(n as u64 * 3) {
+                    counts[partition(s, proxy, n) as usize] += 1;
                 }
-                assert!(counts.iter().all(|&v|v==3));
+                assert!(counts.iter().all(|&v| v == 3));
             }
         }
-        assert_eq!(join(1,u64::MAX,2),None);
+        assert_eq!(join(1, u64::MAX, 2), None);
     }
 }

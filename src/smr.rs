@@ -129,19 +129,19 @@ impl Orderer {
         self.batch_size = size;
         Ok(())
     }
-    pub(crate) fn configure_lane(&mut self,lane:u16,lanes:u16) {
-        assert!(lanes>0 && lane<lanes && self.log.is_empty());
-        self.lane=lane;
-        self.lanes=lanes;
+    pub(crate) fn configure_lane(&mut self, lane: u16, lanes: u16) {
+        assert!(lanes > 0 && lane < lanes && self.log.is_empty());
+        self.lane = lane;
+        self.lanes = lanes;
         // A common, lane-specific deterministic coin domain.
         self.seed ^= (lane as u64).wrapping_mul(0x9e3779b97f4a7c15);
     }
-    pub(crate) fn set_window(&mut self,ceiling:u64,demand:u64) {
-        self.ceiling=ceiling;
-        self.demand=demand;
+    pub(crate) fn set_window(&mut self, ceiling: u64, demand: u64) {
+        self.ceiling = ceiling;
+        self.demand = demand;
     }
-    fn idle(&self,c:Command)->bool {
-        self.lanes>1 && crate::pipeline::is_idle(c,self.lane)
+    fn idle(&self, c: Command) -> bool {
+        self.lanes > 1 && crate::pipeline::is_idle(c, self.lane)
     }
     pub fn stats(&self) -> Stats {
         self.stats
@@ -203,15 +203,21 @@ impl Orderer {
         Ok(out)
     }
     fn validate(&self, c: Command) -> Result<Vec<Request>, Error> {
-        if self.idle(c) {return Ok(Vec::new());}
-        if c.proxy >= self.config.replicas() || crate::pipeline::partition(c.proxy_sequence,c.proxy,self.lanes)!=self.lane {
+        if self.idle(c) {
+            return Ok(Vec::new());
+        }
+        if c.proxy >= self.config.replicas()
+            || crate::pipeline::partition(c.proxy_sequence, c.proxy, self.lanes) != self.lane
+        {
             return Err(Error::InvalidCommand);
         }
         batch::requests(c).ok_or(Error::InvalidCommand)
     }
     fn remember(&mut self, c: Command) -> Result<(), Error> {
         let requests = self.validate(c)?;
-        if self.idle(c) {return Ok(());}
+        if self.idle(c) {
+            return Ok(());
+        }
         let key = (c.proxy_sequence, c.proxy);
         if let Some(old) = self.known.get(&key) {
             if *old != c {
@@ -237,9 +243,11 @@ impl Orderer {
     }
     fn handle(&mut self, event: Event, out: &mut Vec<OrderEffect>) -> Result<(), Error> {
         match event {
-            Event::Wake=>{},
-            Event::Admit(c)=>{
-                if c.proxy!=self.id.0 || self.idle(c) {return Err(Error::InvalidCommand);}
+            Event::Wake => {}
+            Event::Admit(c) => {
+                if c.proxy != self.id.0 || self.idle(c) {
+                    return Err(Error::InvalidCommand);
+                }
                 self.remember(c)?;
                 out.push(OrderEffect::Broadcast(PeerMessage::Request(c)));
             }
@@ -251,14 +259,28 @@ impl Orderer {
                 }
                 match m {
                     PeerMessage::Request(c) => {
-                        if self.idle(c) {return Err(Error::InvalidCommand);}
+                        if self.idle(c) {
+                            return Err(Error::InvalidCommand);
+                        }
                         self.remember(c)?;
-                    },
+                    }
                     PeerMessage::Consensus { slot, message } => {
-                        if slot.0>=self.ceiling {return Ok(());}
+                        if slot.0 >= self.ceiling {
+                            return Ok(());
+                        }
                         match message {
-                            Message::Proposal(c)|Message::State{value:Value::Command(c),..}|Message::Vote{vote:crate::Vote::Known(Value::Command(c)),..}=>{self.validate(c)?;},
-                            _=>{},
+                            Message::Proposal(c)
+                            | Message::State {
+                                value: Value::Command(c),
+                                ..
+                            }
+                            | Message::Vote {
+                                vote: crate::Vote::Known(Value::Command(c)),
+                                ..
+                            } => {
+                                self.validate(c)?;
+                            }
+                            _ => {}
                         }
                         if slot.0 < self.next_slot().0 {
                             out.push(OrderEffect::Send(
@@ -289,7 +311,9 @@ impl Orderer {
                         }
                     }
                     PeerMessage::Decision { slot, value } => {
-                        if slot.0>=self.ceiling {return Ok(());}
+                        if slot.0 >= self.ceiling {
+                            return Ok(());
+                        }
                         if let Value::Command(c) = value {
                             self.validate(c)?;
                         }
@@ -388,11 +412,21 @@ impl Orderer {
         fallback: Option<Command>,
         out: &mut Vec<OrderEffect>,
     ) -> Result<(), Error> {
-        if self.active.is_some() || self.next_slot().0>=self.ceiling {
+        if self.active.is_some() || self.next_slot().0 >= self.ceiling {
             return Ok(());
         }
-        let idle=if self.lanes>1 && self.next_slot().0<self.demand {Some(crate::pipeline::idle_command(self.lane))}else{None};
-        if let Some(c) = self.pending.first_key_value().map(|(_, v)| *v).or(fallback).or(idle) {
+        let idle = if self.lanes > 1 && self.next_slot().0 < self.demand {
+            Some(crate::pipeline::idle_command(self.lane))
+        } else {
+            None
+        };
+        if let Some(c) = self
+            .pending
+            .first_key_value()
+            .map(|(_, v)| *v)
+            .or(fallback)
+            .or(idle)
+        {
             if self.log.len() >= self.limits.max_log {
                 return Err(Error::Capacity);
             }
@@ -472,11 +506,12 @@ impl Orderer {
             self.remember(c)?;
             let reqs = self.validate(c)?;
             if reqs.is_empty() {
-                self.stats.idle=self.stats.idle.saturating_add(1);
-                self.stats.empty=self.stats.empty.saturating_add(1);
+                self.stats.idle = self.stats.idle.saturating_add(1);
+                self.stats.empty = self.stats.empty.saturating_add(1);
             } else {
                 self.stats.nonempty = self.stats.nonempty.saturating_add(1);
-                self.stats.batch_entries = self.stats.batch_entries.saturating_add(reqs.len() as u64);
+                self.stats.batch_entries =
+                    self.stats.batch_entries.saturating_add(reqs.len() as u64);
             }
         } else {
             self.stats.empty = self.stats.empty.saturating_add(1);
@@ -518,7 +553,9 @@ impl Orderer {
     fn pump(&mut self, out: &mut Vec<OrderEffect>) -> Result<(), Error> {
         // Iterate while progress is made; never spin on a future-phase event.
         loop {
-            if self.next_slot().0>=self.ceiling {return Ok(());}
+            if self.next_slot().0 >= self.ceiling {
+                return Ok(());
+            }
             if let Some(v) = self.future.remove(&self.next_slot().0) {
                 self.finish(v, true, out)?;
                 continue;

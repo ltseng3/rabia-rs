@@ -31,7 +31,8 @@ jobs:
           cargo --version
       - name: Benchmark script syntax
         run: |
-          bash -n bench-rabia-parallel.sh bench-rabia-pipeline.sh
+          bash -n bench-rabia-parallel.sh
+          bash -n bench-rabia-pipeline.sh
           python3 -c 'from pathlib import Path; s=Path("bench-rabia-parallel.sh").read_text(); compile(s.split("<<\x27PY\x27\n",1)[1].rsplit("\nPY",1)[0], "benchmark", "exec")'
       - name: Test debug
         run: cargo test --locked
