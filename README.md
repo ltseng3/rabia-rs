@@ -1,13 +1,13 @@
-# Rabia-RS — experimental parallel distributed KV (V4)
+# Rabia-RS — experimental partitioned pipeline (V5)
 
-Research implementation of Rabia's value-carrying Weak-MVC and in-memory state-machine replication. The original SOSP 2021 Rabia paper and [2024 errata](https://cs.nyu.edu/~apanda/classes/sp26/papers/rabia-errata.pdf) are the protocol references. V1 and V2 remain on their respective review branches; V3 and V4 are **not yet fully formally verified** or production-ready. This branch is the V4 parallel-runtime experiment; the earlier branches are retained as baselines.
+Research implementation of Rabia's value-carrying Weak-MVC and in-memory state-machine replication. The original SOSP 2021 Rabia paper and [2024 errata](https://cs.nyu.edu/~apanda/classes/sp26/papers/rabia-errata.pdf) are the protocol references. V1 and V2 remain on their respective review branches; V3 and V4 are **not yet fully formally verified** or production-ready. This branch is the V5 partitioned-pipeline experiment; the earlier branches are retained as baselines.
 
 ## Scope
 
-- Static odd n=2f+1, q=f+1, crash-stop, one active slot, immutable batches of 1–32 requests per nonempty proposal, all reads ordered.
+- Static odd n=2f+1, q=f+1, crash-stop, one active Weak-MVC instance per lane, immutable batches of 1–32 requests per nonempty proposal, all reads ordered.
 - Full inline value-carrying commands (client ID, sequence, proxy sequence, proxy ID, operation, u32 key, u64 value). The singleton request body is 39 bytes before framing; RB04 peer batches add a count and 29 bytes per additional request. No payload hashes or FINDRETURNVALUE. Larger payloads amplify communication; compact IDs require separate identity and availability proof.
 - Persistent TCP/Tokio on a private, trusted experiment network; no cryptographic peer or client authentication. Never expose to untrusted networks. A cluster ID, common coin seed, membership size, sender, recipient and configured source IP are checked at handshake; these checks do not establish authentication against malicious peers.
-- No disk durability, restarting crashed replicas, snapshots, reconfiguration or consensus pipelining. One new cluster identity per fresh deployment. No probabilistic liveness claim.
+- No disk durability, restarting crashed replicas, snapshots or reconfiguration. One new cluster identity per fresh deployment. No probabilistic liveness claim.
 - Exact source/build/verification evidence and exclusions: [V3 report](docs/v3-verification-report.md), [V3 design and proof obligations](docs/v3-design.md).
 
 ## Build
@@ -242,4 +242,48 @@ All reported trials succeeded with zero errors and reported outbound drops. Batc
 
 ### V4 parallel-runtime results
 
-Not yet measured on CloudLab. Use the script above, including a one-core control and the four-core configuration, before attributing gains to concurrency. The current verified sequential application cache still scans its history; group response buffering and single-slot consensus remain. These limitations and the remaining formal composition proof are distinct from the benchmark observations.
+User-reported three-replica results: 32 clients, transport group 32, up to 1,024 in flight; all five trials succeeded for each batch size. These measurements precede V5. Exact raw CSV and run commit were not supplied.
+
+| Consensus batch | Median ops/s | p50 ms | p99 ms | Mean occupancy | Sampled empty % | Sampled local fast % |
+|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 1120.00 | 908.827 | 1002.983 | 1.00 | 0.02 | 100.00 |
+| 4 | 7353.60 | 136.360 | 200.806 | 4.00 | 0.01 | 100.00 |
+| 8 | 6489.60 | 155.518 | 215.275 | 8.00 | 0.21 | 100.00 |
+| 16 | 6624.00 | 152.631 | 209.186 | 16.00 | 1.56 | 99.46 |
+| 32 | 6758.40 | 147.256 | 217.446 | 32.00 | 0.33 | 99.72 |
+
+The singleton case regressed and batch 4 improved approximately 2.03x over the preceding single-core implementation; these are different CPU allocations. No unique bottleneck attribution. The application cache still scans history and client transport groups still buffer replies.
+
+## V5 partitioned consensus pipeline
+
+The router assigns each immutable batch to lane (proxy_sequence + proxy_id) mod P. Each lane owns a separate priority queue, lane-local ordered-ID index, one Weak-MVC instance, deferred messages and lane log. There is no shared PQ, reservation, migration or inter-lane mutable consensus state. Lane l, round k maps to global slot kP+l. Peer frames carry global slots, routing translates to lane-local slots, and RB05 handshake checks the configured lane count. All replicas must use the same lane count and protocol version; consensus worker count is local and may differ.
+
+```text
+client I/O -> admission/router -> lane worker 0: PQ0, PQW, ...
+                         |-----> lane worker 1: PQ1, PQ(W+1), ...
+peer I/O <-------------->|                |
+                                         v
+                              bounded global merger
+                                         |
+                                         v
+                               ordered application -> client replies
+```
+
+There are P logical lanes, W consensus workers (lane l is exclusively owned by worker l mod W), a router, a merger, an application thread and separate client/peer I/O runtimes. P and W are independent; the first experiment can keep W=1 to isolate communication overlap. The merger has a fixed-capacity tagged ring of P * R global slots, anchored to the next contiguous merged slot. A worker may start/learn only within its observed window ceiling; messages beyond that ceiling are discarded and recovered by tick replay/catch-up. Only contiguous decisions are sent to the verified application cursor. No speculative application or unilateral slot skipping. Backpressure on the application queue bounds merger progress. The window limits outstanding decided/active slots, not all pending client queues or total retained history.
+
+**Idle lane rule (new protocol decision):** a locally observed genuine nonempty decision at global slot s raises the demand watermark to s+1. An otherwise idle lane may propose a canonical system no-op for a missing slot below demand; genuine received proposals also permit joining. The reserved proxy ID is outside the set of actual replicas, and the command is lane-specific. It participates in unchanged Weak-MVC proposal/state/vote rules, can lose to a real command or forfeit, and is normalized to an empty application slot only after a decision. No-op decisions themselves do not raise demand, so quiescence does not generate an infinite stream of empty slots. This is not a liveness proof; a slow head, lossy traffic, deterministic common coin, overload and idle/no-op disagreements may delay progress. Retries through different proxies can cross lanes; application dedup is global and authoritative. The lane-local index does not certify globally unique IDs. The same first execution in global log order determines the result.
+
+```bash
+git fetch origin
+git switch dev/v5-partitioned-pipeline
+git pull --ff-only
+PIPELINE_LANES="1 2 4 8 16 32" CONSENSUS_WORKERS=1 \
+CONSENSUS_BATCHES="1 4 8" REPLICAS=3 CORES_PER_REPLICA=4 \
+./bench-rabia-pipeline.sh
+```
+
+To isolate physical worker parallelism, use PIPELINE_LANES=8 CONSENSUS_WORKERS="1 2 4" and the same fixed CPU allocation. V5 has extra router and merger threads compared with V4: a nominal one-worker/one-client-worker/one-peer-worker configuration uses six active ownership/execution domains per replica. Four cores per process oversubscribes those threads; on a 16-core machine the three-replica four-core experiment plus one client core still fits. Use more cores or multiple physical machines when available. The launcher reports per-configuration raw CSV and logs. RABIA_PIPELINE_ROUNDS (default 2, range 1–64) sets the reorder window in rounds. RABIA_PIPELINE_LANES (1–64) and RABIA_CONSENSUS_WORKERS (1..P) may also be set directly with bench-rabia-parallel.sh. V5 one-lane control has router/merger overhead, so compare within V5 and against preserved V4 separately.
+
+Counters include merged prefix, buffered decisions and peak, out-of-order arrivals, idle no-op slots, and application lag = merged - applied. Lane counters are cumulative snapshots taken asynchronously; installed is their sum within R0, not a precise simultaneous count, and new_requests sums lane-local IDs (not globally unique). The global executed count is authoritative. The historical "outbound queue drops" label includes inbound routing queue drops on V5. No performance result for V5 yet.
+
+Verification scope: routing arithmetic and the actual bounded merge-buffer implementation are new proof targets; per-slot exact payload equality, application cursor and ordered execution proofs are retained. The global lane/refinement, authentic no-op demand and decision provenance, routing adapter, channel composition, full codec, response routing and end-to-end linearizability remain open; tests do not substitute for these proofs. No shared reservation mechanism or cross-lane queue transfer. No liveness claim.

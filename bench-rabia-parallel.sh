@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run from dev/v4-parallel-runtime. Linux, Python >=3.11.
+# Run from dev/v5-partitioned-pipeline. Linux, Python >=3.11.
 # BATCHES=0: reconnect per operation; 1: persistent; >1: transport group.
 set -euo pipefail
 export REPLICAS="${REPLICAS:-3}"
@@ -18,6 +18,9 @@ export CORES_PER_REPLICA="${CORES_PER_REPLICA:-4}"
 export RABIA_CLIENT_WORKERS="${RABIA_CLIENT_WORKERS:-1}"
 export RABIA_PEER_WORKERS="${RABIA_PEER_WORKERS:-1}"
 export RABIA_APP_WINDOW="${RABIA_APP_WINDOW:-64}"
+export RABIA_PIPELINE_LANES="${RABIA_PIPELINE_LANES:-1}"
+export RABIA_CONSENSUS_WORKERS="${RABIA_CONSENSUS_WORKERS:-1}"
+export RABIA_PIPELINE_ROUNDS="${RABIA_PIPELINE_ROUNDS:-2}"
 export SERVER_CPUS="${SERVER_CPUS:-}" # comma-separated physical CPU representatives
 export CLIENT_CPU="${CLIENT_CPU:-}"
 export OUT="${OUT:-bench-parallel-$(date +%Y%m%d-%H%M%S)}"
@@ -36,7 +39,7 @@ mkdir -p "$OUT"
     git status --short
     uname -a
     lscpu
-    env | grep -E '^(REPLICAS|BATCHES|CONSENSUS_BATCHES|RABIA_STATS|RABIA_PEER_BATCH|TRIALS|CLIENTS|WARMUP|SECONDS_RUN|KEYS|WRITE_PCT|REQUEST_TIMEOUT|SERVER_CPUS|CLIENT_CPU|CORES_PER_REPLICA|RABIA_CLIENT_WORKERS|RABIA_PEER_WORKERS|RABIA_APP_WINDOW)=' | sort
+    env | grep -E '^(REPLICAS|BATCHES|CONSENSUS_BATCHES|RABIA_STATS|RABIA_PEER_BATCH|TRIALS|CLIENTS|WARMUP|SECONDS_RUN|KEYS|WRITE_PCT|REQUEST_TIMEOUT|SERVER_CPUS|CLIENT_CPU|CORES_PER_REPLICA|RABIA_CLIENT_WORKERS|RABIA_PEER_WORKERS|RABIA_APP_WINDOW|RABIA_PIPELINE_LANES|RABIA_CONSENSUS_WORKERS|RABIA_PIPELINE_ROUNDS)=' | sort
 } > "$OUT/environment.txt"
 python3 -u - <<'PY'
 import asyncio
@@ -230,7 +233,7 @@ def run(n, trial, batch, consensus_batch):
     processes, logs = [], []
     row = dict(replicas=n, batch=batch, consensus_batch=consensus_batch, peer_batch=peer_batch, trial=trial, clients=clients, max_inflight=clients*max(1,batch), seconds=duration,
                completed=0, ops_sec='', reads=0, writes=0, p50_ms='', p95_ms='',
-               p99_ms='', late=0, errors=0, status='FAILED', elapsed_incl_drain_s='', queue_drops=0, sampled_slots='', sampled_nonempty='', sampled_empty_pct='', sampled_batch_mean='', sampled_local_decisions='', sampled_local_fast_pct='', sampled_local_phases='', sampled_coins='', sampled_applied='', sampled_executed='', sampled_apply_lag='', cores_per_replica=width, client_workers=os.environ['RABIA_CLIENT_WORKERS'], peer_workers=os.environ['RABIA_PEER_WORKERS'])
+               p99_ms='', late=0, errors=0, status='FAILED', elapsed_incl_drain_s='', queue_drops=0, sampled_slots='', sampled_nonempty='', sampled_empty_pct='', sampled_batch_mean='', sampled_local_decisions='', sampled_local_fast_pct='', sampled_local_phases='', sampled_coins='', sampled_applied='', sampled_executed='', sampled_apply_lag='', sampled_merged='', sampled_buffered='', sampled_peak_buffered='', sampled_out_of_order='', sampled_idle='', pipeline_lanes=int(os.environ['RABIA_PIPELINE_LANES']), consensus_workers=int(os.environ['RABIA_CONSENSUS_WORKERS']), pipeline_rounds=int(os.environ['RABIA_PIPELINE_ROUNDS']), cores_per_replica=width, client_workers=os.environ['RABIA_CLIENT_WORKERS'], peer_workers=os.environ['RABIA_PEER_WORKERS'])
     try:
         env = dict(os.environ, RABIA_CONSENSUS_BATCH=str(consensus_batch), RABIA_STATS='1')
         for i in range(n):
@@ -295,11 +298,14 @@ def run(n, trial, batch, consensus_batch):
                     sampled_local_decisions=z['local_decisions'],
                     sampled_local_fast_pct=f"{100*ratio(z['local_fast'],z['local_decisions']):.2f}",
                     sampled_local_phases=f"{ratio(z['local_phases'],z['local_decisions']):.2f}",
-                    sampled_coins=z['coin_requests'], sampled_applied=z.get('applied',''), sampled_executed=z.get('executed',''), sampled_apply_lag=z['installed']-z['applied'] if 'applied' in z else '')
+                    sampled_coins=z['coin_requests'], sampled_applied=z.get('applied',''), sampled_executed=z.get('executed',''), sampled_apply_lag=z.get('merged',z['installed'])-z['applied'] if 'applied' in z else '',
+                    sampled_merged=z.get('merged',''), sampled_buffered=z.get('buffered',''),
+                    sampled_peak_buffered=z.get('peak_buffered',''), sampled_out_of_order=z.get('out_of_order',''),
+                    sampled_idle=z.get('idle',''))
     print(f"n={n:2d} b={batch:2d} cb={consensus_batch:2d} trial={trial} status={row['status']} ops/s={row['ops_sec']} "
           f"p50={row['p50_ms']}ms p99={row['p99_ms']}ms late={row['late']} "
           f"errors={row['errors']} reported_drops={row['queue_drops']} "
-          f"R0_sample_slots={row['sampled_slots']} mean_batch={row['sampled_batch_mean']} empty%={row['sampled_empty_pct']} local_fast%={row['sampled_local_fast_pct']} apply_lag={row['sampled_apply_lag']}", flush=True)
+          f"R0_sample_slots={row['sampled_slots']} mean_batch={row['sampled_batch_mean']} empty%={row['sampled_empty_pct']} local_fast%={row['sampled_local_fast_pct']} apply_lag={row['sampled_apply_lag']} buffered={row['sampled_buffered']} peak_buffered={row['sampled_peak_buffered']} out_of_order={row['sampled_out_of_order']} idle={row['sampled_idle']}", flush=True)
     return row
 
 def terminate(_signum, _frame):
