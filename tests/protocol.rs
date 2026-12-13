@@ -9,9 +9,14 @@ fn msg(sender: u16, message: Message) -> Envelope {
     }
 }
 fn node(id: u16, command: u64) -> Replica {
-    Replica::new(Config::new(3).unwrap(), PeerId(id), SLOT, Command::sample(command))
-        .unwrap()
-        .0
+    Replica::new(
+        Config::new(3).unwrap(),
+        PeerId(id),
+        SLOT,
+        Command::sample(command),
+    )
+    .unwrap()
+    .0
 }
 fn state(p: u64, v: Value) -> Message {
     Message::State {
@@ -28,7 +33,8 @@ fn vote(p: u64, v: Vote) -> Message {
 
 #[test]
 fn single_replica_decides_actual_zero_command() {
-    let (r, s) = Replica::new(Config::new(1).unwrap(), PeerId(0), SLOT, Command::sample(0)).unwrap();
+    let (r, s) =
+        Replica::new(Config::new(1).unwrap(), PeerId(0), SLOT, Command::sample(0)).unwrap();
     assert_eq!(r.decision(), Some(Value::Command(Command::sample(0))));
     assert_eq!(
         s.effects
@@ -41,7 +47,8 @@ fn single_replica_decides_actual_zero_command() {
 
 #[test]
 fn duplicate_sender_does_not_fill_quorum_and_bad_context_is_ignored() {
-    let (mut r, _) = Replica::new(Config::new(5).unwrap(), PeerId(0), SLOT, Command::sample(1)).unwrap();
+    let (mut r, _) =
+        Replica::new(Config::new(5).unwrap(), PeerId(0), SLOT, Command::sample(1)).unwrap();
     let m = msg(1, Message::Proposal(Command::sample(1)));
     assert!(r.receive(m).unwrap().effects.is_empty());
     assert_eq!(r.receive(m).unwrap().status, Status::Duplicate);
@@ -65,13 +72,17 @@ fn duplicate_sender_does_not_fill_quorum_and_bad_context_is_ignored() {
         r.receive(msg(2, Message::Proposal(Command::sample(1))))
             .unwrap()
             .effects,
-        vec![Effect::Broadcast(state(0, Value::Command(Command::sample(1))))]
+        vec![Effect::Broadcast(state(
+            0,
+            Value::Command(Command::sample(1))
+        ))]
     );
 }
 
 #[test]
 fn conflicting_duplicate_fails_closed() {
-    let (mut r, _) = Replica::new(Config::new(5).unwrap(), PeerId(0), SLOT, Command::sample(1)).unwrap();
+    let (mut r, _) =
+        Replica::new(Config::new(5).unwrap(), PeerId(0), SLOT, Command::sample(1)).unwrap();
     assert_eq!(
         r.receive(msg(1, Message::Proposal(Command::sample(1))))
             .unwrap()

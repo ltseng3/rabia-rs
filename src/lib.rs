@@ -17,6 +17,6 @@ pub use rules::{Command, Value, Vote};
 
 pub mod kv;
 pub mod request;
+pub mod runtime;
 pub mod smr;
 pub mod wire;
-pub mod runtime;

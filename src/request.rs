@@ -25,12 +25,18 @@ impl Request {
 pub fn request_of(c: Command) -> Option<Request> {
     let operation = match c.operation {
         0 if c.value == 0 => Operation::Get { key: c.key },
-        1 => Operation::Put { key: c.key, value: c.value },
+        1 => Operation::Put {
+            key: c.key,
+            value: c.value,
+        },
         2 if c.value == 0 => Operation::Delete { key: c.key },
         _ => return None,
     };
     Some(Request {
-        id: RequestId { client: c.client, sequence: c.sequence },
+        id: RequestId {
+            client: c.client,
+            sequence: c.sequence,
+        },
         operation,
     })
 }

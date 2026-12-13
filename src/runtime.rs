@@ -1,58 +1,94 @@
 //! Trusted Tokio I/O adapter. Only the Engine owns consensus/application state.
 //! Connection identity is checked against static configuration; this is NOT
 //! cryptographic authentication. Use only a private trusted experiment LAN.
-use crate::request::{Request,RequestId,Response};
-use crate::smr::{Engine,Limits,Event,Effect,PeerMessage};
-use crate::wire::{self,MAX_FRAME};
-use crate::{Config,PeerId};
-use std::{io,net::SocketAddr,sync::Arc,time::Duration,collections::BTreeMap};
-use tokio::{io::{AsyncReadExt,AsyncWriteExt},net::{TcpListener,TcpStream},sync::{mpsc,oneshot,Semaphore},time::{sleep,timeout,interval,MissedTickBehavior}};
+use crate::request::{Request, RequestId, Response};
+use crate::smr::{Effect, Engine, Event, Limits, PeerMessage};
+use crate::wire::{self, MAX_FRAME};
+use crate::{Config, PeerId};
+use std::{collections::BTreeMap, io, net::SocketAddr, sync::Arc, time::Duration};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, TcpStream},
+    sync::{Semaphore, mpsc, oneshot},
+    time::{MissedTickBehavior, interval, sleep, timeout},
+};
 
-const QUEUE:usize=4096;
-const MAX_WAITERS:usize=4096;
-const IO_TIMEOUT:Duration=Duration::from_secs(10);
-const MAGIC:[u8;4]=*b"RB03";
-#[derive(Clone,Debug)]
-pub struct Node {pub peer:SocketAddr,pub client:SocketAddr}
-#[derive(Clone,Debug)]
-pub struct Cluster {pub id:u64,pub seed:u64,pub nodes:Vec<Node>}
-fn invalid(s:&str)->io::Error {io::Error::new(io::ErrorKind::InvalidData,s)}
+const QUEUE: usize = 4096;
+const MAX_WAITERS: usize = 4096;
+const IO_TIMEOUT: Duration = Duration::from_secs(10);
+const MAGIC: [u8; 4] = *b"RB03";
+#[derive(Clone, Debug)]
+pub struct Node {
+    pub peer: SocketAddr,
+    pub client: SocketAddr,
+}
+#[derive(Clone, Debug)]
+pub struct Cluster {
+    pub id: u64,
+    pub seed: u64,
+    pub nodes: Vec<Node>,
+}
+fn invalid(s: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, s)
+}
 impl Cluster {
     /// First two lines: cluster ID, seed. Remaining lines: peer client addresses.
-    pub fn parse(s:&str)->io::Result<Self>{
-        let mut lines=s.lines().map(str::trim).filter(|l|!l.is_empty()&&!l.starts_with('#'));
-        let id=lines.next().ok_or(invalid("missing cluster ID"))?.parse().map_err(|_|invalid("cluster ID"))?;
-        let seed=lines.next().ok_or(invalid("missing seed"))?.parse().map_err(|_|invalid("seed"))?;
-        let mut nodes=Vec::new();
-        let mut seen=std::collections::BTreeSet::new();
+    pub fn parse(s: &str) -> io::Result<Self> {
+        let mut lines = s
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty() && !l.starts_with('#'));
+        let id = lines
+            .next()
+            .ok_or(invalid("missing cluster ID"))?
+            .parse()
+            .map_err(|_| invalid("cluster ID"))?;
+        let seed = lines
+            .next()
+            .ok_or(invalid("missing seed"))?
+            .parse()
+            .map_err(|_| invalid("seed"))?;
+        let mut nodes = Vec::new();
+        let mut seen = std::collections::BTreeSet::new();
         for l in lines {
-            let a:Vec<_>=l.split_whitespace().collect();
-            if a.len()!=2 {return Err(invalid("expected peer and client address"));}
-            let peer=a[0].parse().map_err(|_|invalid("peer address"))?;
-            let client=a[1].parse().map_err(|_|invalid("client address"))?;
-            if !seen.insert(peer)||!seen.insert(client){return Err(invalid("duplicate address"));}
-            nodes.push(Node{peer,client});
+            let a: Vec<_> = l.split_whitespace().collect();
+            if a.len() != 2 {
+                return Err(invalid("expected peer and client address"));
+            }
+            let peer = a[0].parse().map_err(|_| invalid("peer address"))?;
+            let client = a[1].parse().map_err(|_| invalid("client address"))?;
+            if !seen.insert(peer) || !seen.insert(client) {
+                return Err(invalid("duplicate address"));
+            }
+            nodes.push(Node { peer, client });
         }
-        Config::new(u16::try_from(nodes.len()).map_err(|_|invalid("too many nodes"))?).map_err(io::Error::other)?;
-        Ok(Self{id,seed,nodes})
+        Config::new(u16::try_from(nodes.len()).map_err(|_| invalid("too many nodes"))?)
+            .map_err(io::Error::other)?;
+        Ok(Self { id, seed, nodes })
     }
 }
 enum Input {
-    Peer(PeerId,PeerMessage),
-    Client(Request,oneshot::Sender<Response>),
+    Peer(PeerId, PeerMessage),
+    Client(Request, oneshot::Sender<Response>),
 }
-async fn read_frame(s:&mut TcpStream)->io::Result<Vec<u8>> {
-    let n=s.read_u16().await? as usize;
-    if n==0||n>MAX_FRAME {return Err(invalid("frame length"));}
-    let mut b=vec![0;n];s.read_exact(&mut b).await?;Ok(b)
+async fn read_frame(s: &mut TcpStream) -> io::Result<Vec<u8>> {
+    let n = s.read_u16().await? as usize;
+    if n == 0 || n > MAX_FRAME {
+        return Err(invalid("frame length"));
+    }
+    let mut b = vec![0; n];
+    s.read_exact(&mut b).await?;
+    Ok(b)
 }
-async fn write_frame(s:&mut TcpStream,b:&[u8])->io::Result<()> {
-    if b.is_empty()||b.len()>MAX_FRAME {return Err(invalid("frame length"));}
+async fn write_frame(s: &mut TcpStream, b: &[u8]) -> io::Result<()> {
+    if b.is_empty() || b.len() > MAX_FRAME {
+        return Err(invalid("frame length"));
+    }
     s.write_u16(b.len() as u16).await?;
     s.write_all(b).await
 }
-async fn outbound_connect(c:&Cluster,own:PeerId,peer:PeerId)->io::Result<TcpStream>{
-    let mut s=TcpStream::connect(c.nodes[peer.0 as usize].peer).await?;
+async fn outbound_connect(c: &Cluster, own: PeerId, peer: PeerId) -> io::Result<TcpStream> {
+    let mut s = TcpStream::connect(c.nodes[peer.0 as usize].peer).await?;
     s.set_nodelay(true)?;
     s.write_all(&MAGIC).await?;
     s.write_u64(c.id).await?;
@@ -62,103 +98,173 @@ async fn outbound_connect(c:&Cluster,own:PeerId,peer:PeerId)->io::Result<TcpStre
     s.write_u16(peer.0).await?;
     Ok(s)
 }
-async fn inbound_hello(c:&Cluster,own:PeerId,s:&mut TcpStream)->io::Result<PeerId>{
-    let mut magic=[0;4];s.read_exact(&mut magic).await?;
-    let cluster=s.read_u64().await?;
-    let seed=s.read_u64().await?;
-    let n=s.read_u16().await?;
-    let sender=PeerId(s.read_u16().await?);
-    let recipient=s.read_u16().await?;
-    if magic!=MAGIC||cluster!=c.id||seed!=c.seed||n as usize!=c.nodes.len()||recipient!=own.0||sender==own {
+async fn inbound_hello(c: &Cluster, own: PeerId, s: &mut TcpStream) -> io::Result<PeerId> {
+    let mut magic = [0; 4];
+    s.read_exact(&mut magic).await?;
+    let cluster = s.read_u64().await?;
+    let seed = s.read_u64().await?;
+    let n = s.read_u16().await?;
+    let sender = PeerId(s.read_u16().await?);
+    let recipient = s.read_u16().await?;
+    if magic != MAGIC
+        || cluster != c.id
+        || seed != c.seed
+        || n as usize != c.nodes.len()
+        || recipient != own.0
+        || sender == own
+    {
         return Err(invalid("bad handshake"));
     }
-    let p=c.nodes.get(sender.0 as usize).ok_or(invalid("unknown peer"))?;
-    if s.peer_addr()?.ip()!=p.peer.ip(){return Err(invalid("peer address mismatch"));}
+    let p = c
+        .nodes
+        .get(sender.0 as usize)
+        .ok_or(invalid("unknown peer"))?;
+    if s.peer_addr()?.ip() != p.peer.ip() {
+        return Err(invalid("peer address mismatch"));
+    }
     Ok(sender)
 }
-async fn peer_writer(c:Arc<Cluster>,own:PeerId,peer:PeerId,mut rx:mpsc::Receiver<PeerMessage>){
-    let mut stream=None;
-    while let Some(m)=rx.recv().await {
-        let bytes=wire::encode(m);
+async fn peer_writer(
+    c: Arc<Cluster>,
+    own: PeerId,
+    peer: PeerId,
+    mut rx: mpsc::Receiver<PeerMessage>,
+) {
+    let mut stream = None;
+    while let Some(m) = rx.recv().await {
+        let bytes = wire::encode(m);
         loop {
             if stream.is_none() {
-                match timeout(IO_TIMEOUT,outbound_connect(&c,own,peer)).await {
-                    Ok(Ok(s))=>stream=Some(s),
-                    _=>{sleep(Duration::from_millis(200)).await;continue;}
+                match timeout(IO_TIMEOUT, outbound_connect(&c, own, peer)).await {
+                    Ok(Ok(s)) => stream = Some(s),
+                    _ => {
+                        sleep(Duration::from_millis(200)).await;
+                        continue;
+                    }
                 }
             }
-            let Some(s)=stream.as_mut() else {continue;};
-            if matches!(timeout(IO_TIMEOUT,write_frame(s,&bytes)).await,Ok(Ok(()))){break;}
+            let Some(s) = stream.as_mut() else {
+                continue;
+            };
+            if matches!(
+                timeout(IO_TIMEOUT, write_frame(s, &bytes)).await,
+                Ok(Ok(()))
+            ) {
+                break;
+            }
             // May have delivered a partial/complete frame. Retry is duplicate-safe.
-            stream=None;
+            stream = None;
         }
     }
 }
-async fn peer_reader(c:Arc<Cluster>,own:PeerId,mut s:TcpStream,tx:mpsc::Sender<Input>)->io::Result<()>{
-    let sender=timeout(IO_TIMEOUT,inbound_hello(&c,own,&mut s)).await.map_err(io::Error::other)??;
+async fn peer_reader(
+    c: Arc<Cluster>,
+    own: PeerId,
+    mut s: TcpStream,
+    tx: mpsc::Sender<Input>,
+) -> io::Result<()> {
+    let sender = timeout(IO_TIMEOUT, inbound_hello(&c, own, &mut s))
+        .await
+        .map_err(io::Error::other)??;
     loop {
-        let bytes=timeout(Duration::from_secs(30),read_frame(&mut s)).await.map_err(io::Error::other)??;
-        let m=wire::decode(&bytes).map_err(|_|invalid("peer frame"))?;
-        tx.send(Input::Peer(sender,m)).await.map_err(io::Error::other)?;
+        let bytes = timeout(Duration::from_secs(30), read_frame(&mut s))
+            .await
+            .map_err(io::Error::other)??;
+        let m = wire::decode(&bytes).map_err(|_| invalid("peer frame"))?;
+        tx.send(Input::Peer(sender, m))
+            .await
+            .map_err(io::Error::other)?;
     }
 }
-async fn client_connection(mut s:TcpStream,tx:mpsc::Sender<Input>)->io::Result<()>{
-    let bytes=timeout(IO_TIMEOUT,read_frame(&mut s)).await.map_err(io::Error::other)??;
-    let req=wire::decode_client(&bytes).map_err(|_|invalid("client request"))?;
-    let (send,recv)=oneshot::channel();
-    timeout(IO_TIMEOUT,tx.send(Input::Client(req,send))).await.map_err(io::Error::other)?.map_err(io::Error::other)?;
-    let response=timeout(Duration::from_secs(30),recv).await.map_err(io::Error::other)?.map_err(io::Error::other)?;
-    timeout(IO_TIMEOUT,write_frame(&mut s,&wire::encode_response(response))).await.map_err(io::Error::other)??;
+async fn client_connection(mut s: TcpStream, tx: mpsc::Sender<Input>) -> io::Result<()> {
+    let bytes = timeout(IO_TIMEOUT, read_frame(&mut s))
+        .await
+        .map_err(io::Error::other)??;
+    let req = wire::decode_client(&bytes).map_err(|_| invalid("client request"))?;
+    let (send, recv) = oneshot::channel();
+    timeout(IO_TIMEOUT, tx.send(Input::Client(req, send)))
+        .await
+        .map_err(io::Error::other)?
+        .map_err(io::Error::other)?;
+    let response = timeout(Duration::from_secs(30), recv)
+        .await
+        .map_err(io::Error::other)?
+        .map_err(io::Error::other)?;
+    timeout(
+        IO_TIMEOUT,
+        write_frame(&mut s, &wire::encode_response(response)),
+    )
+    .await
+    .map_err(io::Error::other)??;
     Ok(())
 }
-fn enqueue(writers:&[Option<mpsc::Sender<PeerMessage>>],peer:PeerId,m:PeerMessage){
-    if let Some(Some(tx))=writers.get(peer.0 as usize) {
+fn enqueue(writers: &[Option<mpsc::Sender<PeerMessage>>], peer: PeerId, m: PeerMessage) {
+    if let Some(Some(tx)) = writers.get(peer.0 as usize) {
         // Never block the owner on a crashed peer. Tick replays active
         // consensus and pending messages; catch-up replays decided history.
         // Queue-full loss is allowed by the safety model; no liveness proof.
-        let _=tx.try_send(m);
+        let _ = tx.try_send(m);
     }
 }
-type Waiters=BTreeMap<RequestId,Vec<(Request,oneshot::Sender<Response>)>>;
-fn dispatch(engine:&Engine,writers:&[Option<mpsc::Sender<PeerMessage>>],waiting:&mut Waiters,effects:Vec<Effect>){
+type Waiters = BTreeMap<RequestId, Vec<(Request, oneshot::Sender<Response>)>>;
+fn dispatch(
+    engine: &Engine,
+    writers: &[Option<mpsc::Sender<PeerMessage>>],
+    waiting: &mut Waiters,
+    effects: Vec<Effect>,
+) {
     for e in effects {
         match e {
-            Effect::Send(peer,m)=>enqueue(writers,peer,m),
-            Effect::Broadcast(m)=>for i in 0..writers.len(){enqueue(writers,PeerId(i as u16),m);},
-            Effect::Reply(id,_)=>{
-                if let Some(entries)=waiting.remove(&id) {
-                    for (request,tx) in entries {
+            Effect::Send(peer, m) => enqueue(writers, peer, m),
+            Effect::Broadcast(m) => {
+                for i in 0..writers.len() {
+                    enqueue(writers, PeerId(i as u16), m);
+                }
+            }
+            Effect::Reply(id, _) => {
+                if let Some(entries) = waiting.remove(&id) {
+                    for (request, tx) in entries {
                         // Bind reply to the actual request, not merely its ID.
                         // A conflicting concurrent reuse receives IdConflict.
-                        if let Some(r)=engine.completed(request){let _=tx.send(r);}
+                        if let Some(r) = engine.completed(request) {
+                            let _ = tx.send(r);
+                        }
                     }
                 }
             }
         }
     }
 }
-pub async fn serve(c:Cluster,own:PeerId)->io::Result<()>{
-    let node=c.nodes.get(own.0 as usize).ok_or(invalid("local ID"))?.clone();
-    let config=Config::new(c.nodes.len() as u16).map_err(io::Error::other)?;
-    let mut engine=Engine::new(config,own,c.seed,Limits::default()).map_err(io::Error::other)?;
-    let c=Arc::new(c);
-    let peer_listener=TcpListener::bind(node.peer).await?;
-    let client_listener=TcpListener::bind(node.client).await?;
-    let (tx,mut rx)=mpsc::channel(QUEUE);
-    let mut writers=Vec::new();
-    for i in 0..config.replicas(){
-        if i==own.0 {writers.push(None);continue;}
-        let (send,recv)=mpsc::channel(QUEUE);
+pub async fn serve(c: Cluster, own: PeerId) -> io::Result<()> {
+    let node = c
+        .nodes
+        .get(own.0 as usize)
+        .ok_or(invalid("local ID"))?
+        .clone();
+    let config = Config::new(c.nodes.len() as u16).map_err(io::Error::other)?;
+    let mut engine =
+        Engine::new(config, own, c.seed, Limits::default()).map_err(io::Error::other)?;
+    let c = Arc::new(c);
+    let peer_listener = TcpListener::bind(node.peer).await?;
+    let client_listener = TcpListener::bind(node.client).await?;
+    let (tx, mut rx) = mpsc::channel(QUEUE);
+    let mut writers = Vec::new();
+    for i in 0..config.replicas() {
+        if i == own.0 {
+            writers.push(None);
+            continue;
+        }
+        let (send, recv) = mpsc::channel(QUEUE);
         writers.push(Some(send));
-        tokio::spawn(peer_writer(c.clone(),own,PeerId(i),recv));
+        tokio::spawn(peer_writer(c.clone(), own, PeerId(i), recv));
     }
-    let peer_slots=Arc::new(Semaphore::new(c.nodes.len()*2+8));
-    let client_slots=Arc::new(Semaphore::new(MAX_WAITERS));
-    let mut waiting=Waiters::new();
-    let mut tick=interval(Duration::from_millis(200));
+    let peer_slots = Arc::new(Semaphore::new(c.nodes.len() * 2 + 8));
+    let client_slots = Arc::new(Semaphore::new(MAX_WAITERS));
+    let mut waiting = Waiters::new();
+    let mut tick = interval(Duration::from_millis(200));
     tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
     loop {
-        let event=tokio::select! {
+        let event = tokio::select! {
             accepted=peer_listener.accept()=>{
                 let (s,_)=accepted?;
                 if let Ok(permit)=peer_slots.clone().try_acquire_owned(){
@@ -191,14 +297,23 @@ pub async fn serve(c:Cluster,own:PeerId)->io::Result<()>{
                 Event::Tick
             }
         };
-        let effects=engine.step(event).map_err(io::Error::other)?;
-        dispatch(&engine,&writers,&mut waiting,effects);
+        let effects = engine.step(event).map_err(io::Error::other)?;
+        dispatch(&engine, &writers, &mut waiting, effects);
     }
 }
-pub async fn call(addr:SocketAddr,request:Request)->io::Result<Response>{
-    let mut s=timeout(IO_TIMEOUT,TcpStream::connect(addr)).await.map_err(io::Error::other)??;
+pub async fn call(addr: SocketAddr, request: Request) -> io::Result<Response> {
+    let mut s = timeout(IO_TIMEOUT, TcpStream::connect(addr))
+        .await
+        .map_err(io::Error::other)??;
     s.set_nodelay(true)?;
-    timeout(IO_TIMEOUT,write_frame(&mut s,&wire::encode_client(request))).await.map_err(io::Error::other)??;
-    let bytes=timeout(Duration::from_secs(35),read_frame(&mut s)).await.map_err(io::Error::other)??;
-    wire::decode_response(&bytes).map_err(|_|invalid("response"))
+    timeout(
+        IO_TIMEOUT,
+        write_frame(&mut s, &wire::encode_client(request)),
+    )
+    .await
+    .map_err(io::Error::other)??;
+    let bytes = timeout(Duration::from_secs(35), read_frame(&mut s))
+        .await
+        .map_err(io::Error::other)??;
+    wire::decode_response(&bytes).map_err(|_| invalid("response"))
 }
