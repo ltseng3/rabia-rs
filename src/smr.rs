@@ -262,7 +262,14 @@ impl Engine {
                     PeerMessage::CatchUp { from } => {
                         // Bounded page; requester continues on ticks.
                         if let Ok(start) = usize::try_from(from.0) {
-                            for (i, &value) in self.ledger.entries().iter().enumerate().skip(start).take(256) {
+                            for (i, &value) in self
+                                .ledger
+                                .entries()
+                                .iter()
+                                .enumerate()
+                                .skip(start)
+                                .take(256)
+                            {
                                 out.push(Effect::Send(
                                     sender,
                                     PeerMessage::Decision {

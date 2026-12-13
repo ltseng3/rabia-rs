@@ -1,7 +1,7 @@
 //! Verified ordered log application. Historical snapshots are ghost-only.
 //! Decision authenticity is an obligation of the surrounding SMR engine.
 use crate::kv::{Applied, Cell, Machine, Operation, Request, RequestId, Response};
-use crate::rules::{Command,Value};
+use crate::rules::{Command, Value};
 use vstd::prelude::*;
 
 verus! {
