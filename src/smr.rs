@@ -1,0 +1,291 @@
+//! Single-owner, sans-I/O, one-active-slot SMR prototype.
+//! This module is tested but NOT yet mechanically refined to the V2 theorem.
+//! Peer messages must have authentic origin; process restart is forbidden.
+use crate::kv::Store;
+use crate::request::{Request, RequestId, Response, Operation, request_of};
+use crate::{Command, Config, Effect as CoreEffect, Envelope, Message, PeerId, Phase, Replica, Slot, Status, Value};
+use std::collections::BTreeMap;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PeerMessage {
+    Request(Command),
+    Consensus { slot: Slot, message: Message },
+    Decision { slot: Slot, value: Value },
+    CatchUp { from: Slot },
+}
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Event {
+    Client(Request),
+    Peer(PeerId, PeerMessage),
+    Tick,
+}
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Effect {
+    Send(PeerId, PeerMessage),
+    Broadcast(PeerMessage),
+    Reply(RequestId, Response),
+}
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Error {
+    Core(crate::Error),
+    InvalidPeer,
+    InvalidCommand,
+    ConflictingOrder,
+    ConflictingDecision,
+    Capacity,
+    Exhausted,
+    Failed,
+}
+impl From<crate::Error> for Error {
+    fn from(e:crate::Error)->Self {Self::Core(e)}
+}
+impl std::fmt::Display for Error {
+    fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result {write!(f,"{self:?}")}
+}
+impl std::error::Error for Error {}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Limits {
+    pub max_log: usize,
+    pub max_pending: usize,
+    pub max_deferred: usize,
+}
+impl Default for Limits {
+    fn default()->Self {Self{max_log:1_000_000,max_pending:65_536,max_deferred:65_536}}
+}
+
+/// A log entry is either a no-op or a complete immutable command.
+/// Only the owner of this engine mutates it. No state is recycled.
+pub struct Engine {
+    config: Config,
+    id: PeerId,
+    seed: u64,
+    limits: Limits,
+    proxy_seq: u64,
+    pending: BTreeMap<(u64,u16),Command>,
+    known: BTreeMap<(u64,u16),Command>,
+    applied: BTreeMap<RequestId,(Operation,Response)>,
+    store: Store,
+    log: Vec<Value>,
+    active: Option<Replica>,
+    deferred: Vec<(PeerId,Slot,Message)>,
+    future: BTreeMap<u64,Value>,
+    failed: bool,
+}
+
+impl Engine {
+    pub fn new(config:Config,id:PeerId,seed:u64,limits:Limits)->Result<Self,Error> {
+        if id.0>=config.replicas() {return Err(Error::InvalidPeer);}
+        if limits.max_log==0 || limits.max_pending==0 || limits.max_deferred==0 {return Err(Error::Capacity);}
+        Ok(Self{config,id,seed,limits,proxy_seq:0,pending:BTreeMap::new(),known:BTreeMap::new(),
+            applied:BTreeMap::new(),store:Store::new(),log:Vec::new(),active:None,deferred:Vec::new(),
+            future:BTreeMap::new(),failed:false})
+    }
+    pub fn log(&self)->&[Value] {&self.log}
+    pub fn next_slot(&self)->Slot {Slot(self.log.len() as u64)}
+    pub fn local_value(&self,key:u32)->Option<u64> {self.store.get(key)}
+    pub fn failed(&self)->bool {self.failed}
+
+    /// Errors fail closed: do not dispatch partial output or restart this ID.
+    pub fn step(&mut self,event:Event)->Result<Vec<Effect>,Error> {
+        if self.failed {return Err(Error::Failed);}
+        let mut out=Vec::new();
+        if let Err(e)=self.handle(event,&mut out).and_then(|_|self.pump(&mut out)) {
+            self.failed=true;
+            return Err(e);
+        }
+        Ok(out)
+    }
+    fn validate(&self,c:Command)->Result<Request,Error> {
+        if c.proxy>=self.config.replicas() {return Err(Error::InvalidCommand);}
+        request_of(c).ok_or(Error::InvalidCommand)
+    }
+    fn remember(&mut self,c:Command)->Result<(),Error> {
+        let r=self.validate(c)?;
+        let key=(c.proxy_sequence,c.proxy);
+        if let Some(old)=self.known.get(&key) {
+            if *old!=c {return Err(Error::ConflictingOrder);}
+        } else {
+            // Registry is retained to detect reuse. Bound memory explicitly.
+            let cap=self.limits.max_log.saturating_add(self.limits.max_pending);
+            if self.known.len()>=cap {return Err(Error::Capacity);}
+            self.known.insert(key,c);
+        }
+        if !self.applied.contains_key(&r.id) && !self.pending.contains_key(&key) {
+            if self.pending.len()>=self.limits.max_pending {return Err(Error::Capacity);}
+            self.pending.insert(key,c);
+        }
+        Ok(())
+    }
+    fn handle(&mut self,event:Event,out:&mut Vec<Effect>)->Result<(),Error> {
+        match event {
+            Event::Client(r)=>{
+                if let Some(&(op,result))=self.applied.get(&r.id) {
+                    out.push(Effect::Reply(r.id,if op==r.operation {result}else{Response::IdConflict}));
+                } else if let Some(c)=self.pending.values().find(|c|c.client==r.id.client && c.sequence==r.id.sequence).copied() {
+                    // A conflicting outstanding ID is not acknowledged as
+                    // executed. Let the agreed operation determine the result.
+                    if request_of(c)==Some(r) {out.push(Effect::Broadcast(PeerMessage::Request(c)));}
+                    else {
+                        // No local conflict response before an agreed execution.
+                        // Admit both variants; whichever executes first owns ID.
+                        self.admit(r,out)?;
+                    }
+                } else {self.admit(r,out)?;}
+            }
+            Event::Peer(sender,m)=>{
+                if sender.0>=self.config.replicas() || sender==self.id {return Err(Error::InvalidPeer);}
+                match m {
+                    PeerMessage::Request(c)=>self.remember(c)?,
+                    PeerMessage::Consensus{slot,message}=>{
+                        if slot.0<self.next_slot().0 {
+                            out.push(Effect::Send(sender,PeerMessage::Decision{slot,value:self.log[slot.0 as usize]}));
+                        } else {
+                            if let Message::Proposal(c)=message {self.remember(c)?;}
+                            if slot==self.next_slot() && self.active.is_none() {
+                                if let Message::Proposal(c)=message {
+                                    // Idle join: a real peer proposal can supply the
+                                    // command even if already executed (dedup no-op).
+                                    self.start(Some(c),out)?;
+                                }
+                            }
+                            if self.deferred.len()>=self.limits.max_deferred {return Err(Error::Capacity);}
+                            if !self.deferred.contains(&(sender,slot,message)) {self.deferred.push((sender,slot,message));}
+                        }
+                    }
+                    PeerMessage::Decision{slot,value}=>{
+                        if let Value::Command(c)=value {self.validate(c)?;}
+                        if slot.0<self.next_slot().0 {
+                            if self.log[slot.0 as usize]!=value {return Err(Error::ConflictingDecision);}
+                        } else if slot==self.next_slot() {
+                            self.finish(value,true,out)?;
+                        } else {
+                            if self.future.len()>=self.limits.max_deferred && !self.future.contains_key(&slot.0) {return Err(Error::Capacity);}
+                            if let Some(old)=self.future.get(&slot.0) {
+                                if *old!=value {return Err(Error::ConflictingDecision);}
+                            } else {self.future.insert(slot.0,value);}
+                            out.push(Effect::Send(sender,PeerMessage::CatchUp{from:self.next_slot()}));
+                        }
+                    }
+                    PeerMessage::CatchUp{from}=>{
+                        // Bounded page; requester continues on ticks.
+                        if let Ok(start)=usize::try_from(from.0) {
+                            for (i,&value) in self.log.iter().enumerate().skip(start).take(256) {
+                                out.push(Effect::Send(sender,PeerMessage::Decision{slot:Slot(i as u64),value}));
+                            }
+                        }
+                    }
+                }
+            }
+            Event::Tick=>{
+                out.push(Effect::Broadcast(PeerMessage::CatchUp{from:self.next_slot()}));
+                // Re-disseminate a bounded prefix of pending requests.
+                for &c in self.pending.values().take(32) {out.push(Effect::Broadcast(PeerMessage::Request(c)));}
+            }
+        }
+        Ok(())
+    }
+    fn admit(&mut self,r:Request,out:&mut Vec<Effect>)->Result<(),Error> {
+        let c=r.command(self.id,self.proxy_seq);
+        self.proxy_seq=self.proxy_seq.checked_add(1).ok_or(Error::Exhausted)?;
+        self.remember(c)?;
+        out.push(Effect::Broadcast(PeerMessage::Request(c)));
+        Ok(())
+    }
+    fn start(&mut self,fallback:Option<Command>,out:&mut Vec<Effect>)->Result<(),Error> {
+        if self.active.is_some() {return Ok(());}
+        if let Some(c)=self.pending.first_key_value().map(|(_,v)|*v).or(fallback) {
+            if self.log.len()>=self.limits.max_log {return Err(Error::Capacity);}
+            let slot=self.next_slot();
+            let (r,step)=Replica::new(self.config,self.id,slot,c)?;
+            self.active=Some(r);
+            self.core_effects(slot,step.effects,out)?;
+        }
+        Ok(())
+    }
+    fn core_effects(&mut self,slot:Slot,effects:Vec<CoreEffect>,out:&mut Vec<Effect>)->Result<(),Error> {
+        // A one-node instance may emit several effects in one call.
+        let mut work:std::collections::VecDeque<_>=effects.into();
+        while let Some(e)=work.pop_front() {
+            match e {
+                CoreEffect::Broadcast(message)=>out.push(Effect::Broadcast(PeerMessage::Consensus{slot,message})),
+                CoreEffect::RequestCoin(phase)=>{
+                    let bit=coin(self.seed,slot,phase);
+                    let r=self.active.as_mut().ok_or(Error::Failed)?;
+                    work.extend(r.coin(phase,bit)?.effects);
+                }
+                CoreEffect::Decide(value)=>self.finish(value,true,out)?,
+            }
+        }
+        Ok(())
+    }
+    fn finish(&mut self,value:Value,announce:bool,out:&mut Vec<Effect>)->Result<(),Error> {
+        if self.log.len()>=self.limits.max_log {return Err(Error::Capacity);}
+        let slot=self.next_slot();
+        if let Some(r)=&self.active {
+            if let Some(d)=r.decision() && d!=value {return Err(Error::ConflictingDecision);}
+        }
+        if let Some(v)=self.future.remove(&slot.0) && v!=value {return Err(Error::ConflictingDecision);}
+        if let Value::Command(c)=value {
+            let r=self.validate(c)?;
+            self.remember(c)?;
+            let result=if let Some(&(op,result))=self.applied.get(&r.id) {
+                if op==r.operation {result}else{Response::IdConflict}
+            } else {
+                let result=Response::Value(match r.operation {
+                    Operation::Get{key}=>self.store.get(key),
+                    Operation::Put{key,value}=>self.store.write(key,Some(value)),
+                    Operation::Delete{key}=>self.store.write(key,None),
+                });
+                self.applied.insert(r.id,(r.operation,result));
+                result
+            };
+            self.pending.retain(|_,p|p.client!=r.id.client || p.sequence!=r.id.sequence);
+            out.push(Effect::Reply(r.id,result));
+        }
+        self.log.push(value);
+        self.active=None;
+        self.deferred.retain(|(_,s,_)|s.0>slot.0);
+        if announce {out.push(Effect::Broadcast(PeerMessage::Decision{slot,value}));}
+        Ok(())
+    }
+    fn pump(&mut self,out:&mut Vec<Effect>)->Result<(),Error> {
+        // Iterate while progress is made; never spin on a future-phase event.
+        loop {
+            if let Some(v)=self.future.remove(&self.next_slot().0) {
+                self.finish(v,true,out)?;
+                continue;
+            }
+            if self.active.is_none() {
+                let fallback=self.deferred.iter().find_map(|(_,s,m)|{
+                    if *s==self.next_slot() && let Message::Proposal(c)=m {Some(*c)} else {None}
+                });
+                let before=self.next_slot();
+                self.start(fallback,out)?;
+                if self.next_slot()!=before {continue;}
+            }
+            if self.active.is_none() {return Ok(());}
+            let slot=self.next_slot();
+            let mut progress=false;
+            let mut i=0;
+            while i<self.deferred.len() {
+                let (sender,s,message)=self.deferred[i];
+                if s!=slot {i+=1;continue;}
+                let step=self.active.as_mut().ok_or(Error::Failed)?.receive(Envelope{slot,sender,message})?;
+                if step.status==Status::Deferred {i+=1;continue;}
+                self.deferred.swap_remove(i);
+                progress=true;
+                self.core_effects(slot,step.effects,out)?;
+                if self.next_slot()!=slot {break;}
+            }
+            if !progress {return Ok(());}
+        }
+    }
+}
+/// A deterministic indexed experiment coin, not a probabilistic-liveness proof.
+fn coin(seed:u64,slot:Slot,phase:Phase)->bool {
+    let mut x=seed ^ slot.0.wrapping_mul(0x9e3779b97f4a7c15) ^ phase.0.wrapping_mul(0xbf58476d1ce4e5b9);
+    x=(x^(x>>30)).wrapping_mul(0xbf58476d1ce4e5b9);
+    x=(x^(x>>27)).wrapping_mul(0x94d049bb133111eb);
+    (x^(x>>31))&1==1
+}
