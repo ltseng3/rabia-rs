@@ -2,6 +2,7 @@
 //! This module is tested but NOT yet mechanically refined to the V2 theorem.
 //! Peer messages must have authentic origin; process restart is forbidden.
 use crate::batch::{self, BatchLedger};
+use crate::decided_log::DecidedLog;
 use crate::request::{Request, RequestId, Response};
 use crate::{
     Command, Config, Effect as CoreEffect, Envelope, MAX_BATCH, Message, PeerId, Phase, Replica,
@@ -86,7 +87,7 @@ pub(crate) struct Orderer {
     proxy_seq: u64,
     pending: BTreeMap<(u64, u16), Command>,
     known: BTreeMap<(u64, u16), Command>,
-    log: Vec<Value>,
+    log: DecidedLog,
     ordered: BTreeSet<RequestId>,
     batch_size: usize,
     stats: Stats,
@@ -140,7 +141,7 @@ impl Orderer {
             proxy_seq: 0,
             pending: BTreeMap::new(),
             known: BTreeMap::new(),
-            log: Vec::new(),
+            log: DecidedLog::new(),
             ordered: BTreeSet::new(),
             batch_size: 1,
             stats: Stats::default(),
@@ -426,7 +427,9 @@ impl Orderer {
                 }
             }
         }
-        self.log.push(value);
+        if !self.log.append(slot.0, value) {
+            return Err(Error::ConflictingDecision);
+        }
         self.stats.installed = self.stats.installed.saturating_add(1);
         if announce {
             self.stats.learned = self.stats.learned.saturating_add(1);

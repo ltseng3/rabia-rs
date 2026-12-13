@@ -61,6 +61,7 @@ CASES=[
     ("discard_batch_tail_at_singleton_ledger","ledger.rs","if c.tail[i].is_some() {return None;}","if false {return None;}"),
     ("application_skip_slot","batch_apply.rs","if slot!=self.next || slot==u64::MAX {return None;}","if slot==u64::MAX {return None;}"),
     ("application_advance_twice","batch_apply.rs","self.next+=1;","self.next+=2;"),
+    ("decided_log_skip_slot","decided_log.rs","if slot!=self.entries.len() as u64 {return false;}","if false {return false;}"),
 ]
 
 def main():
@@ -71,7 +72,7 @@ def main():
             p=pathlib.Path(td)
             for src in ("weak_mvc.rs","operational.rs","value_carrying.rs"):
                 shutil.copyfile(ROOT/"spec"/src,p/src)
-            for src in ("rules.rs","sender_row.rs","kv.rs","ledger.rs","batch_apply.rs"):
+            for src in ("rules.rs","sender_row.rs","kv.rs","ledger.rs","batch_apply.rs","decided_log.rs"):
                 shutil.copyfile(ROOT/"src"/src,p/src)
             target=p/file
             s=target.read_text()
@@ -85,6 +86,9 @@ def main():
             if file=="ledger.rs":
                 entry="ledger_entry.rs"
                 (p/entry).write_text('pub mod kv;\npub mod rules;\npub mod ledger;\nfn main() {}\n')
+            if file=="decided_log.rs":
+                entry="decided_log_entry.rs"
+                (p/entry).write_text('pub mod rules;\npub mod decided_log;\nfn main() {}\n')
             if file=="batch_apply.rs":
                 entry="batch_apply_entry.rs"
                 (p/entry).write_text('pub mod kv;\npub mod batch_apply;\nfn main() {}\n')

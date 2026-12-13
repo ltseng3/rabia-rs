@@ -4,4 +4,6 @@ pub mod kv;
 pub mod rules;
 #[path="../src/ledger.rs"]
 pub mod ledger;
+#[path="../src/decided_log.rs"]
+pub mod decided_log;
 fn main() {}
