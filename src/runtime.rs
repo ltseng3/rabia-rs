@@ -15,6 +15,8 @@ use tokio::{
 
 const QUEUE: usize = 4096;
 const MAX_WAITERS: usize = 4096;
+const MAX_CLIENT_BATCH: usize = 64;
+const CLIENT_BATCH_TAG: u8 = 6;
 const IO_TIMEOUT: Duration = Duration::from_secs(10);
 const MAGIC: [u8; 4] = *b"RB03";
 #[derive(Clone, Debug)]
@@ -129,10 +131,25 @@ async fn peer_writer(
     own: PeerId,
     peer: PeerId,
     mut rx: mpsc::Receiver<PeerMessage>,
+    batch: usize,
 ) {
     let mut stream = None;
     while let Some(m) = rx.recv().await {
-        let bytes = wire::encode(m);
+        let mut bytes = Vec::with_capacity(batch * (MAX_FRAME + 2));
+        // encode() produces bounded nonempty frames for all PeerMessage variants.
+        if append_frame(&mut bytes, &wire::encode(m)).is_err() {
+            return;
+        }
+        for _ in 1..batch {
+            match rx.try_recv() {
+                Ok(m) => {
+                    if append_frame(&mut bytes, &wire::encode(m)).is_err() {
+                        return;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
         loop {
             if stream.is_none() {
                 match timeout(IO_TIMEOUT, outbound_connect(&c, own, peer)).await {
@@ -147,7 +164,7 @@ async fn peer_writer(
                 continue;
             };
             if matches!(
-                timeout(IO_TIMEOUT, write_frame(s, &bytes)).await,
+                timeout(IO_TIMEOUT, s.write_all(&bytes)).await,
                 Ok(Ok(()))
             ) {
                 break;
@@ -177,25 +194,70 @@ async fn peer_reader(
     }
 }
 async fn client_connection(mut s: TcpStream, tx: mpsc::Sender<Input>) -> io::Result<()> {
-    let bytes = timeout(IO_TIMEOUT, read_frame(&mut s))
+    s.set_nodelay(true)?;
+    loop {
+        // Legacy single request frames remain valid. A batch header is a
+        // three-byte payload: tag 6, big-endian u16 count. It is followed by
+        // count ordinary request frames. Bound and validate before admission.
+        let first = timeout(Duration::from_secs(30), read_frame(&mut s))
+            .await
+            .map_err(io::Error::other)??;
+        let mut requests = Vec::new();
+        if let [CLIENT_BATCH_TAG, hi, lo] = first.as_slice() {
+            let count = u16::from_be_bytes([*hi, *lo]) as usize;
+            if count == 0 || count > MAX_CLIENT_BATCH {
+                return Err(invalid("client batch count"));
+            }
+            timeout(IO_TIMEOUT, async {
+                for _ in 0..count {
+                    let bytes = read_frame(&mut s).await?;
+                    requests.push(wire::decode_client(&bytes).map_err(|_| invalid("client request"))?);
+                }
+                Ok::<(), io::Error>(())
+            })
+            .await
+            .map_err(io::Error::other)??;
+        } else {
+            requests.push(wire::decode_client(&first).map_err(|_| invalid("client request"))?);
+        }
+
+        // Admit the entire group before waiting. Every request still goes
+        // through Engine::step and its own consensus slot. Ordered responses
+        // preserve correspondence without changing the response wire format.
+        let mut responses = Vec::with_capacity(requests.len());
+        timeout(IO_TIMEOUT, async {
+            for req in requests {
+                let (send, recv) = oneshot::channel();
+                tx.send(Input::Client(req, send))
+                    .await
+                    .map_err(io::Error::other)?;
+                responses.push(recv);
+            }
+            Ok::<(), io::Error>(())
+        })
         .await
         .map_err(io::Error::other)??;
-    let req = wire::decode_client(&bytes).map_err(|_| invalid("client request"))?;
-    let (send, recv) = oneshot::channel();
-    timeout(IO_TIMEOUT, tx.send(Input::Client(req, send)))
+        let output = timeout(Duration::from_secs(30), async {
+            let mut output = Vec::with_capacity(responses.len() * 11);
+            for recv in responses {
+                let response = recv.await.map_err(io::Error::other)?;
+                append_frame(&mut output, &wire::encode_response(response))?;
+            }
+            Ok::<_, io::Error>(output)
+        })
         .await
-        .map_err(io::Error::other)?
-        .map_err(io::Error::other)?;
-    let response = timeout(Duration::from_secs(30), recv)
-        .await
-        .map_err(io::Error::other)?
-        .map_err(io::Error::other)?;
-    timeout(
-        IO_TIMEOUT,
-        write_frame(&mut s, &wire::encode_response(response)),
-    )
-    .await
-    .map_err(io::Error::other)??;
+        .map_err(io::Error::other)??;
+        timeout(IO_TIMEOUT, s.write_all(&output))
+            .await
+            .map_err(io::Error::other)??;
+    }
+}
+fn append_frame(out: &mut Vec<u8>, payload: &[u8]) -> io::Result<()> {
+    if payload.is_empty() || payload.len() > MAX_FRAME {
+        return Err(invalid("frame length"));
+    }
+    out.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+    out.extend_from_slice(payload);
     Ok(())
 }
 fn enqueue(
@@ -267,6 +329,14 @@ pub async fn serve(c: Cluster, own: PeerId) -> io::Result<()> {
     let peer_listener = TcpListener::bind(node.peer).await?;
     let client_listener = TcpListener::bind(node.client).await?;
     let (tx, mut rx) = mpsc::channel(QUEUE);
+    let peer_batch = match std::env::var("RABIA_PEER_BATCH") {
+        Ok(v) => v.parse::<usize>().map_err(|_| invalid("RABIA_PEER_BATCH"))?,
+        Err(std::env::VarError::NotPresent) => 1,
+        Err(_) => return Err(invalid("RABIA_PEER_BATCH")),
+    };
+    if !(1..=64).contains(&peer_batch) {
+        return Err(invalid("RABIA_PEER_BATCH must be 1..=64"));
+    }
     let mut writers = Vec::new();
     for i in 0..config.replicas() {
         if i == own.0 {
@@ -275,7 +345,7 @@ pub async fn serve(c: Cluster, own: PeerId) -> io::Result<()> {
         }
         let (send, recv) = mpsc::channel(QUEUE);
         writers.push(Some(send));
-        tokio::spawn(peer_writer(c.clone(), own, PeerId(i), recv));
+        tokio::spawn(peer_writer(c.clone(), own, PeerId(i), recv, peer_batch));
     }
     let peer_slots = Arc::new(Semaphore::new(c.nodes.len() * 2 + 8));
     let client_slots = Arc::new(Semaphore::new(MAX_WAITERS));
