@@ -83,9 +83,9 @@ async def phase(cfg, sessions, seqs, rngs, begin, end, measure):
                 payload = frame(struct.pack(">BH", 6, batch)) + payload
             sent = time.monotonic_ns()
             try:
-                sessions[i], r, w, l = await asyncio.wait_for(
-                    request_group(sessions[i], address, payload, ops, end, sent,
-                                  hist if measure else None), cfg["request_timeout"])
+                async with asyncio.timeout(cfg["request_timeout"]):
+                    sessions[i], r, w, l = await request_group(
+                        sessions[i], address, payload, ops, end, sent, hist if measure else None)
                 reads += r
                 writes += w
                 late += l
