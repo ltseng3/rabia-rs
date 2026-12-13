@@ -7,7 +7,7 @@ use crate::{
     Command, Config, Effect as CoreEffect, Envelope, MAX_BATCH, Message, PeerId, Phase, Replica,
     Slot, Status, Value,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PeerMessage {
@@ -29,6 +29,14 @@ pub enum Effect {
     Send(PeerId, PeerMessage),
     Broadcast(PeerMessage),
     Reply(RequestId, Response),
+}
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[allow(clippy::large_enum_variant)]
+pub(crate) enum OrderEffect {
+    Send(PeerId, PeerMessage),
+    Broadcast(PeerMessage),
+    Apply(Slot, Value),
+    Lookup(Request),
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
@@ -69,9 +77,8 @@ impl Default for Limits {
     }
 }
 
-/// A log entry is either a no-op or a complete immutable command.
-/// Only the owner of this engine mutates it. No state is recycled.
-pub struct Engine {
+/// The ordering owner has no KV state or application response cache.
+pub(crate) struct Orderer {
     config: Config,
     id: PeerId,
     seed: u64,
@@ -79,7 +86,8 @@ pub struct Engine {
     proxy_seq: u64,
     pending: BTreeMap<(u64, u16), Command>,
     known: BTreeMap<(u64, u16), Command>,
-    ledger: BatchLedger,
+    log: Vec<Value>,
+    ordered: BTreeSet<RequestId>,
     batch_size: usize,
     stats: Stats,
     active: Option<Replica>,
@@ -105,9 +113,9 @@ pub struct Stats {
     pub coin_requests: u64,
     pub learned: u64,
 }
-impl Engine {
+impl Orderer {
     pub fn set_batch_size(&mut self, size: usize) -> Result<(), Error> {
-        if !(1..=MAX_BATCH).contains(&size) || !self.ledger.is_empty() || self.active.is_some() {
+        if !(1..=MAX_BATCH).contains(&size) || !self.log.is_empty() || self.active.is_some() {
             return Err(Error::InvalidCommand);
         }
         self.batch_size = size;
@@ -132,7 +140,8 @@ impl Engine {
             proxy_seq: 0,
             pending: BTreeMap::new(),
             known: BTreeMap::new(),
-            ledger: BatchLedger::default(),
+            log: Vec::new(),
+            ordered: BTreeSet::new(),
             batch_size: 1,
             stats: Stats::default(),
             active: None,
@@ -143,23 +152,17 @@ impl Engine {
         })
     }
     pub fn log(&self) -> &[Value] {
-        self.ledger.entries()
+        self.log.as_slice()
     }
     pub fn next_slot(&self) -> Slot {
-        Slot(self.ledger.len() as u64)
-    }
-    pub fn local_value(&self, key: u32) -> Option<u64> {
-        self.ledger.get(key)
+        Slot(self.log.len() as u64)
     }
     pub fn failed(&self) -> bool {
         self.failed
     }
-    pub fn completed(&self, r: Request) -> Option<Response> {
-        self.ledger.completed(r)
-    }
 
     /// Errors fail closed: do not dispatch partial output or restart this ID.
-    pub fn step(&mut self, event: Event) -> Result<Vec<Effect>, Error> {
+    pub fn step(&mut self, event: Event) -> Result<Vec<OrderEffect>, Error> {
         if self.failed {
             return Err(Error::Failed);
         }
@@ -194,7 +197,7 @@ impl Engine {
             }
             self.known.insert(key, c);
         }
-        if requests.iter().any(|r| !self.ledger.has_completed(r.id))
+        if requests.iter().any(|r| !self.ordered.contains(&r.id))
             && !self.pending.contains_key(&key)
         {
             if self.pending.len() >= self.limits.max_pending {
@@ -216,11 +219,11 @@ impl Engine {
                     PeerMessage::Request(c) => self.remember(c)?,
                     PeerMessage::Consensus { slot, message } => {
                         if slot.0 < self.next_slot().0 {
-                            out.push(Effect::Send(
+                            out.push(OrderEffect::Send(
                                 sender,
                                 PeerMessage::Decision {
                                     slot,
-                                    value: self.ledger.entries()[slot.0 as usize],
+                                    value: self.log.as_slice()[slot.0 as usize],
                                 },
                             ));
                         } else {
@@ -248,7 +251,7 @@ impl Engine {
                             self.validate(c)?;
                         }
                         if slot.0 < self.next_slot().0 {
-                            if self.ledger.entries()[slot.0 as usize] != value {
+                            if self.log.as_slice()[slot.0 as usize] != value {
                                 return Err(Error::ConflictingDecision);
                             }
                         } else if slot == self.next_slot() {
@@ -266,7 +269,7 @@ impl Engine {
                             } else {
                                 self.future.insert(slot.0, value);
                             }
-                            out.push(Effect::Send(
+                            out.push(OrderEffect::Send(
                                 sender,
                                 PeerMessage::CatchUp {
                                     from: self.next_slot(),
@@ -277,15 +280,13 @@ impl Engine {
                     PeerMessage::CatchUp { from } => {
                         // Bounded page; requester continues on ticks.
                         if let Ok(start) = usize::try_from(from.0) {
-                            for (i, &value) in self
-                                .ledger
-                                .entries()
+                            for (i, &value) in self.log.as_slice()
                                 .iter()
                                 .enumerate()
                                 .skip(start)
                                 .take(256)
                             {
-                                out.push(Effect::Send(
+                                out.push(OrderEffect::Send(
                                     sender,
                                     PeerMessage::Decision {
                                         slot: Slot(i as u64),
@@ -298,16 +299,16 @@ impl Engine {
                 }
             }
             Event::Tick => {
-                out.push(Effect::Broadcast(PeerMessage::CatchUp {
+                out.push(OrderEffect::Broadcast(PeerMessage::CatchUp {
                     from: self.next_slot(),
                 }));
                 let slot = self.next_slot();
                 for &message in &self.sent {
-                    out.push(Effect::Broadcast(PeerMessage::Consensus { slot, message }));
+                    out.push(OrderEffect::Broadcast(PeerMessage::Consensus { slot, message }));
                 }
                 // Re-disseminate a bounded prefix of pending requests.
                 for &c in self.pending.values().take(32) {
-                    out.push(Effect::Broadcast(PeerMessage::Request(c)));
+                    out.push(OrderEffect::Broadcast(PeerMessage::Request(c)));
                 }
             }
         }
@@ -319,8 +320,8 @@ impl Engine {
         }
         let mut fresh = Vec::new();
         for r in requests {
-            if let Some(result) = self.ledger.completed(r) {
-                out.push(Effect::Reply(r.id, result));
+            if self.ordered.contains(&r.id) {
+                out.push(OrderEffect::Lookup(r));
             } else {
                 // Do not mutate a previously disseminated batch. Retries
                 // may enter another batch; per-request dedup makes them safe.
@@ -331,7 +332,7 @@ impl Engine {
             let c = batch::build(group, self.id, self.proxy_seq).ok_or(Error::InvalidCommand)?;
             self.proxy_seq = self.proxy_seq.checked_add(1).ok_or(Error::Exhausted)?;
             self.remember(c)?;
-            out.push(Effect::Broadcast(PeerMessage::Request(c)));
+            out.push(OrderEffect::Broadcast(PeerMessage::Request(c)));
         }
         Ok(())
     }
@@ -340,7 +341,7 @@ impl Engine {
             return Ok(());
         }
         if let Some(c) = self.pending.first_key_value().map(|(_, v)| *v).or(fallback) {
-            if self.ledger.len() >= self.limits.max_log {
+            if self.log.len() >= self.limits.max_log {
                 return Err(Error::Capacity);
             }
             let slot = self.next_slot();
@@ -365,7 +366,7 @@ impl Engine {
                         return Err(Error::Capacity);
                     }
                     self.sent.push(message);
-                    out.push(Effect::Broadcast(PeerMessage::Consensus { slot, message }));
+                    out.push(OrderEffect::Broadcast(PeerMessage::Consensus { slot, message }));
                 }
                 CoreEffect::RequestCoin(phase) => {
                     self.stats.coin_requests = self.stats.coin_requests.saturating_add(1);
@@ -392,7 +393,7 @@ impl Engine {
         Ok(())
     }
     fn finish(&mut self, value: Value, announce: bool, out: &mut Vec<Effect>) -> Result<(), Error> {
-        if self.ledger.len() >= self.limits.max_log {
+        if self.log.len() >= self.limits.max_log {
             return Err(Error::Capacity);
         }
         let slot = self.next_slot();
@@ -415,34 +416,33 @@ impl Engine {
         } else {
             self.stats.empty = self.stats.empty.saturating_add(1);
         }
-        let before = self.ledger.completed_count();
-        let replies = self
-            .ledger
-            .commit(slot.0, value)
-            .map_err(|_| Error::InvalidCommand)?;
-        let added = self.ledger.completed_count() - before;
-        self.stats.new_requests = self.stats.new_requests.saturating_add(added as u64);
+        // Mark ordering, not execution. The application owns the cache.
+        let mut ids = BTreeSet::new();
+        if let Value::Command(c) = value {
+            for r in self.validate(c)? {
+                ids.insert(r.id);
+                if self.ordered.insert(r.id) {
+                    self.stats.new_requests = self.stats.new_requests.saturating_add(1);
+                }
+            }
+        }
+        self.log.push(value);
         self.stats.installed = self.stats.installed.saturating_add(1);
         if announce {
             self.stats.learned = self.stats.learned.saturating_add(1);
         }
-        if !replies.is_empty() {
-            // Drop a batch only when ALL its request IDs are completed.
-            // Partial overlap must not discard outstanding operations.
-            let ids: std::collections::BTreeSet<_> = replies.iter().map(|(id, _)| *id).collect();
+        if !ids.is_empty() {
             self.pending.retain(|_, c| {
                 let rs = batch::requests(*c).expect("validated pending batch");
                 !rs.iter().any(|r| ids.contains(&r.id))
-                    || !rs.iter().all(|r| self.ledger.has_completed(r.id))
+                    || !rs.iter().all(|r| self.ordered.contains(&r.id))
             });
         }
-        for (id, result) in replies {
-            out.push(Effect::Reply(id, result));
-        }
+        out.push(OrderEffect::Apply(slot, value));
         self.active = None;
         self.sent.clear();
         self.deferred.retain(|(_, s, _)| s.0 > slot.0);
-        out.push(Effect::Broadcast(PeerMessage::Decision { slot, value }));
+        out.push(OrderEffect::Broadcast(PeerMessage::Decision { slot, value }));
         Ok(())
     }
     fn pump(&mut self, out: &mut Vec<Effect>) -> Result<(), Error> {
@@ -506,6 +506,44 @@ impl Engine {
         }
     }
 }
+/// Synchronous adapter for deterministic simulations. Production uses
+/// the same Orderer and an independently scheduled application owner.
+pub struct Engine {
+    orderer: Orderer,
+    ledger: BatchLedger,
+}
+impl Engine {
+    pub fn new(config: Config, id: PeerId, seed: u64, limits: Limits) -> Result<Self, Error> {
+        Ok(Self { orderer: Orderer::new(config,id,seed,limits)?, ledger: BatchLedger::default() })
+    }
+    pub fn set_batch_size(&mut self,size:usize)->Result<(),Error>{self.orderer.set_batch_size(size)}
+    pub fn stats(&self)->Stats{self.orderer.stats()}
+    pub fn log(&self)->&[Value]{self.orderer.log()}
+    pub fn next_slot(&self)->Slot{self.orderer.next_slot()}
+    pub fn failed(&self)->bool{self.orderer.failed()}
+    pub fn local_value(&self,key:u32)->Option<u64>{self.ledger.get(key)}
+    pub fn completed(&self,r:Request)->Option<Response>{self.ledger.completed(r)}
+    pub fn step(&mut self,event:Event)->Result<Vec<Effect>,Error>{
+        let mut out=Vec::new();
+        for e in self.orderer.step(event)? {
+            match e {
+                OrderEffect::Send(p,m)=>out.push(Effect::Send(p,m)),
+                OrderEffect::Broadcast(m)=>out.push(Effect::Broadcast(m)),
+                OrderEffect::Apply(slot,value)=>{
+                    for (id,result) in self.ledger.commit(slot.0,value).map_err(|_|Error::InvalidCommand)? {
+                        out.push(Effect::Reply(id,result));
+                    }
+                }
+                OrderEffect::Lookup(r)=>{
+                    let result=self.ledger.completed(r).ok_or(Error::Failed)?;
+                    out.push(Effect::Reply(r.id,result));
+                }
+            }
+        }
+        Ok(out)
+    }
+}
+
 /// A deterministic indexed experiment coin, not a probabilistic-liveness proof.
 fn coin(seed: u64, slot: Slot, phase: Phase) -> bool {
     let mut x =
