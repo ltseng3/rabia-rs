@@ -12,14 +12,5 @@ mod sender_row;
 
 pub use replica::{
     Config, Effect, Envelope, Error, Message, PeerId, Phase, Replica, Slot, Status, Step,
-};
-pub use rules::{BatchItem, Command, MAX_BATCH, Value, Vote};
-
-pub mod kv;
-pub mod ledger;
-pub mod request;
-pub mod runtime;
-pub mod smr;
-pub mod wire;
 pub mod batch;
 mod batch_apply;

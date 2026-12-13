@@ -56,6 +56,9 @@ CASES=[
     ("kv_repeat_execution","kv.rs","if let Some(r)=self.completed(req) {return r;}","let _=self.completed(req);"),
     ("ledger_out_of_order","ledger.rs","if slot!=self.log.len() as u64 {return Commit::WrongSlot;}","if false {return Commit::WrongSlot;}"),
     ("wrong_request_tag","ledger.rs","Operation::Get{key}=>(0u8,key,0u64),","Operation::Get{key}=>(1u8,key,0u64),"),
+    ("ignore_batch_tail","rules.rs","&& tail_eq(&self.tail,&other.tail)","&& true"),
+    ("reverse_batch_execution","batch_apply.rs","let request=requests[i];","let request=requests[requests.len()-1-i];"),
+    ("discard_batch_tail_at_singleton_ledger","ledger.rs","if c.tail[i].is_some() {return None;}","if false {return None;}"),
 ]
 
 def main():
@@ -66,7 +69,7 @@ def main():
             p=pathlib.Path(td)
             for src in ("weak_mvc.rs","operational.rs","value_carrying.rs"):
                 shutil.copyfile(ROOT/"spec"/src,p/src)
-            for src in ("rules.rs","sender_row.rs","kv.rs","ledger.rs"):
+            for src in ("rules.rs","sender_row.rs","kv.rs","ledger.rs","batch_apply.rs"):
                 shutil.copyfile(ROOT/"src"/src,p/src)
             target=p/file
             s=target.read_text()
@@ -80,6 +83,9 @@ def main():
             if file=="ledger.rs":
                 entry="ledger_entry.rs"
                 (p/entry).write_text('pub mod kv;\npub mod rules;\npub mod ledger;\nfn main() {}\n')
+            if file=="batch_apply.rs":
+                entry="batch_apply_entry.rs"
+                (p/entry).write_text('pub mod kv;\npub mod batch_apply;\nfn main() {}\n')
             proc=subprocess.run(command+[str(p/entry)],cwd=p,
                                 capture_output=True,text=True,timeout=120)
             output=proc.stdout+"\n"+proc.stderr

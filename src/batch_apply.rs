@@ -2,6 +2,7 @@
 use crate::kv::{Applied, Cell, Machine, Request, RequestId, Response};
 use vstd::prelude::*;
 verus! {
+#[allow(dead_code)] // Constructed only in erased specifications.
 pub struct Snap {
     pub cells:Seq<Cell>,
     pub applied:Seq<Applied>,

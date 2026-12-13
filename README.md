@@ -71,3 +71,11 @@ See AGENTS.md. Public package release remains disabled. Independent review, lice
 ## Experimental transport optimization (dev/v3-persistent-io)
 
 Client sessions now support repeated requests and bounded groups of up to 64 requests on one TCP connection. Legacy clients remain compatible. A client group uses a three-byte header (tag 6, big-endian u16 count), followed by ordinary request frames; replies follow submission order. No group atomicity: each request is ordered in its own consensus slot and may complete independently. Peer writers optionally coalesce up to `RABIA_PEER_BATCH` (1–64, default 1) already queued frames into a single write, without waiting to fill a group. This is transport batching, NOT consensus batching. The core/ledger proof source is unchanged; the runtime and new session framing are tested, not formally verified. See `checks/persistent_smoke.py`.
+
+## Experimental consensus batching (dev/v4-consensus-batching)
+
+Set `RABIA_CONSENSUS_BATCH=1..32` (default 1) on every server. The proxy splits each client transport group into immutable batches of up to that size. A single client request remains a singleton; this version does not yet coalesce across sessions or wait on a batching timer. One nonempty consensus slot executes one batch in order with per-request deduplication. Full payloads are carried through STATE/VOTE; fixed inline padding is not sent on the wire. All replicas must use this branch (peer protocol RB04, incompatible with RB03); client protocol is unchanged.
+
+Set `RABIA_STATS=1` for cumulative per-replica counters emitted approximately once per second: installed/nonempty/empty slots, batch_entries, new_requests, local_decisions/local_fast/local_slow/local_phases, coin_requests, learned. Use one replica's installed counters (not their sum); phase statistics describe only actual local decisions, not learned ones.
+
+Exact batch equality and ordered sequence execution are checked by Verus. The batch builder, codec, batch-ledger wrapper and global SMR/Replica refinement remain unverified. Fixed-capacity inline storage is deliberate for this experiment and increases memory/copy costs even at batch size 1. No batching across consensus slots, no pipelining, no liveness proof. Benchmark against the same binary at consensus batch size 1 with the same client group size and concurrency.
