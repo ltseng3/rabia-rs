@@ -13,7 +13,7 @@ pub enum DecodeError {
     Trailing,
 }
 
-fn put_command(out: &mut Vec<u8>, c: Command) {
+fn put_command(out: &mut Vec<u8>, c: &Command) {
     out.extend(c.client.to_be_bytes());
     out.extend(c.sequence.to_be_bytes());
     out.extend(c.proxy_sequence.to_be_bytes());
@@ -22,10 +22,10 @@ fn put_command(out: &mut Vec<u8>, c: Command) {
     out.extend(c.key.to_be_bytes());
     out.extend(c.value.to_be_bytes());
 }
-fn put_batch(out: &mut Vec<u8>, c: Command) {
+fn put_batch(out: &mut Vec<u8>, c: &Command) {
     put_command(out, c);
-    out.push(crate::batch::len(&c) as u8);
-    for e in c.tail.into_iter().flatten() {
+    out.push(crate::batch::len(c) as u8);
+    for e in c.tail.iter().flatten() {
         out.extend(e.client.to_be_bytes());
         out.extend(e.sequence.to_be_bytes());
         out.push(e.operation);
@@ -33,7 +33,7 @@ fn put_batch(out: &mut Vec<u8>, c: Command) {
         out.extend(e.value.to_be_bytes());
     }
 }
-fn put_value(out: &mut Vec<u8>, v: Value) {
+fn put_value(out: &mut Vec<u8>, v: &Value) {
     match v {
         Value::Empty => out.push(0),
         Value::Command(c) => {
@@ -42,24 +42,23 @@ fn put_value(out: &mut Vec<u8>, v: Value) {
         }
     }
 }
-pub fn encode(m: PeerMessage) -> Vec<u8> {
-    let mut out = Vec::with_capacity(MAX_FRAME);
+fn encode_into(out: &mut Vec<u8>,m:&PeerMessage) {
     match m {
         PeerMessage::Request(c) => {
             out.push(0);
-            put_batch(&mut out, c);
+            put_batch(out, c);
         }
         PeerMessage::Consensus { slot, message } => match message {
             Message::Proposal(c) => {
                 out.push(1);
                 out.extend(slot.0.to_be_bytes());
-                put_batch(&mut out, c);
+                put_batch(out, c);
             }
             Message::State { phase, value } => {
                 out.push(2);
                 out.extend(slot.0.to_be_bytes());
                 out.extend(phase.0.to_be_bytes());
-                put_value(&mut out, value);
+                put_value(out, value);
             }
             Message::Vote { phase, vote } => {
                 out.push(3);
@@ -69,7 +68,7 @@ pub fn encode(m: PeerMessage) -> Vec<u8> {
                     Vote::Unknown => out.push(0),
                     Vote::Known(v) => {
                         out.push(1);
-                        put_value(&mut out, v);
+                        put_value(out, v);
                     }
                 }
             }
@@ -77,13 +76,26 @@ pub fn encode(m: PeerMessage) -> Vec<u8> {
         PeerMessage::Decision { slot, value } => {
             out.push(4);
             out.extend(slot.0.to_be_bytes());
-            put_value(&mut out, value);
+            put_value(out, value);
         }
         PeerMessage::CatchUp { from } => {
             out.push(5);
             out.extend(from.0.to_be_bytes());
         }
     }
+}
+pub fn encode(m:PeerMessage)->Vec<u8>{
+    let mut out=Vec::with_capacity(MAX_FRAME);
+    encode_into(&mut out,&m);
+    out
+}
+/// Encode directly into the framed buffer; no intermediate payload copy.
+pub(crate) fn encode_framed(m:&PeerMessage)->Vec<u8>{
+    let mut out=Vec::with_capacity(MAX_FRAME+2);
+    out.extend_from_slice(&[0,0]);
+    encode_into(&mut out,m);
+    let len=(out.len()-2) as u16;
+    out[..2].copy_from_slice(&len.to_be_bytes());
     out
 }
 struct Reader<'a> {
@@ -194,7 +206,7 @@ pub fn decode(bytes: &[u8]) -> Result<PeerMessage, DecodeError> {
 // body; only peer messages use the new batch encoding.
 pub fn encode_client(r: crate::request::Request) -> Vec<u8> {
     let mut out = vec![0];
-    put_command(&mut out, r.command(crate::PeerId(0), 0));
+    put_command(&mut out, &r.command(crate::PeerId(0), 0));
     out
 }
 pub fn decode_client(bytes: &[u8]) -> Result<crate::request::Request, DecodeError> {
@@ -229,5 +241,28 @@ pub fn decode_response(bytes: &[u8]) -> Result<crate::request::Response, DecodeE
             rest.try_into().map_err(|_| DecodeError::Invalid)?,
         )))),
         _ => Err(DecodeError::Invalid),
+    }
+}
+
+#[cfg(test)]
+mod framing_tests {
+    use super::*;
+    #[test]
+    fn direct_framing_matches_existing_codec() {
+        let c=Command::sample(17);
+        for m in [
+            PeerMessage::Request(c),
+            PeerMessage::Consensus{slot:Slot(5),message:Message::Proposal(c)},
+            PeerMessage::Consensus{slot:Slot(5),message:Message::State{phase:Phase(2),value:Value::Command(c)}},
+            PeerMessage::Consensus{slot:Slot(5),message:Message::Vote{phase:Phase(2),vote:Vote::Unknown}},
+            PeerMessage::Consensus{slot:Slot(5),message:Message::Vote{phase:Phase(2),vote:Vote::Known(Value::Command(c))}},
+            PeerMessage::Decision{slot:Slot(5),value:Value::Empty},
+            PeerMessage::CatchUp{from:Slot(5)},
+        ] {
+            let bytes=encode_framed(&m);
+            assert_eq!(u16::from_be_bytes([bytes[0],bytes[1]]) as usize,bytes.len()-2);
+            assert_eq!(&bytes[2..],encode(m));
+            assert_eq!(decode(&bytes[2..]),Ok(m));
+        }
     }
 }
