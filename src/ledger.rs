@@ -131,6 +131,7 @@ impl Ledger {
         ensures r==crate::kv::cached(self.snapshot().applied,req)
     {self.machine.completed(req)}
     pub fn has_completed(&self,id:RequestId)->(r:bool)
+        requires self.wf()
         ensures r==crate::kv::has_id(self.snapshot().applied,id)
     {self.machine.has_completed(id)}
 
