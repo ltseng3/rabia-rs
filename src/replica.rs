@@ -327,13 +327,11 @@ impl Replica {
 
     fn enabled_action(&self) -> Result<Option<Action>, Error> {
         let action = match &self.stage {
-            Stage::Proposals(r) if r.ready() => {
-                match uniform(r.entries(), self.config.quorum()) {
-                    Uniform::Unanimous(command) => Action::State(Value::Command(command)),
-                    Uniform::Mixed => Action::State(Value::Empty),
-                    Uniform::InvalidQuorum => return Err(Error::InvalidQuorum),
-                }
-            }
+            Stage::Proposals(r) if r.ready() => match uniform(r.entries(), self.config.quorum()) {
+                Uniform::Unanimous(command) => Action::State(Value::Command(command)),
+                Uniform::Mixed => Action::State(Value::Empty),
+                Uniform::InvalidQuorum => return Err(Error::InvalidQuorum),
+            },
             Stage::States(r) if r.ready() => {
                 match resolve_states(r.entries(), self.config.quorum()) {
                     StateResolution::Vote { vote, candidate } => Action::Vote { vote, candidate },
