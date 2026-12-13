@@ -1,12 +1,21 @@
 //! Trusted Tokio I/O adapter. Only the Engine owns consensus/application state.
 //! Connection identity is checked against static configuration; this is NOT
 //! cryptographic authentication. Use only a private trusted experiment LAN.
-use crate::request::{Request, RequestId, Response};
 use crate::batch_apply::OrderedMachine;
+use crate::request::{Request, RequestId, Response};
 use crate::smr::{Event, Limits, OrderEffect, Orderer, PeerMessage};
 use crate::wire::{self, MAX_FRAME};
 use crate::{Config, PeerId, Slot, Value};
-use std::{collections::BTreeMap, io, net::SocketAddr, sync::{Arc, atomic::{AtomicU64, Ordering}}, time::Duration};
+use std::{
+    collections::BTreeMap,
+    io,
+    net::SocketAddr,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Duration,
+};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
@@ -143,13 +152,19 @@ async fn peer_writer(
         for _ in 1..batch {
             match rx.try_recv() {
                 Ok(frame) => {
-                    if coalesced.is_empty() { coalesced.extend_from_slice(&first); }
+                    if coalesced.is_empty() {
+                        coalesced.extend_from_slice(&first);
+                    }
                     coalesced.extend_from_slice(&frame);
                 }
                 Err(_) => break,
             }
         }
-        let bytes = if coalesced.is_empty() { first.as_ref() } else { coalesced.as_slice() };
+        let bytes = if coalesced.is_empty() {
+            first.as_ref()
+        } else {
+            coalesced.as_slice()
+        };
         loop {
             if stream.is_none() {
                 match timeout(IO_TIMEOUT, outbound_connect(&c, own, peer)).await {
@@ -288,7 +303,10 @@ fn application_loop(mut rx: mpsc::Receiver<AppWork>, metrics: Arc<Metrics>) -> i
                     if let Some(result) = app.completed(request) {
                         let _ = reply.send(result);
                     } else if wait_count < MAX_WAITERS && !reply.is_closed() {
-                        waiting.entry(request.id).or_default().push((request, reply));
+                        waiting
+                            .entry(request.id)
+                            .or_default()
+                            .push((request, reply));
                         wait_count += 1;
                     }
                     // Overloaded client gets an unknown outcome, never false success.
@@ -297,16 +315,24 @@ fn application_loop(mut rx: mpsc::Receiver<AppWork>, metrics: Arc<Metrics>) -> i
             AppWork::Apply(slot, value) => {
                 let requests = match value {
                     Value::Empty => Vec::new(),
-                    Value::Command(c) => crate::batch::requests(c).ok_or(invalid("invalid decided batch"))?,
+                    Value::Command(c) => {
+                        crate::batch::requests(c).ok_or(invalid("invalid decided batch"))?
+                    }
                 };
-                let replies = app.apply(slot.0, &requests).ok_or(invalid("application slot out of order"))?;
+                let replies = app
+                    .apply(slot.0, &requests)
+                    .ok_or(invalid("application slot out of order"))?;
                 metrics.applied.store(app.next(), Ordering::Relaxed);
-                metrics.executed.store(app.completed_count() as u64, Ordering::Relaxed);
+                metrics
+                    .executed
+                    .store(app.completed_count() as u64, Ordering::Relaxed);
                 for (id, _) in replies {
                     if let Some(entries) = waiting.remove(&id) {
                         wait_count -= entries.len();
                         for (request, reply) in entries {
-                            let result = app.completed(request).ok_or(invalid("missing applied response"))?;
+                            let result = app
+                                .completed(request)
+                                .ok_or(invalid("missing applied response"))?;
                             let _ = reply.send(result);
                         }
                     }
@@ -341,21 +367,41 @@ fn ordering_loop(
             Input::ClientBatch(group) => {
                 let requests = group.iter().map(|(r, _)| *r).collect();
                 // FIFO: registration precedes all decisions caused by this event.
-                app.blocking_send(AppWork::Register(group)).map_err(io::Error::other)?;
+                app.blocking_send(AppWork::Register(group))
+                    .map_err(io::Error::other)?;
                 Event::ClientBatch(requests)
             }
             Input::Tick => {
                 app.blocking_send(AppWork::Tick).map_err(io::Error::other)?;
                 let dropped = metrics.dropped.load(Ordering::Relaxed);
                 if dropped != reported_dropped {
-                    eprintln!("replica {}: outbound queue drops (cumulative): {}", own.0, dropped);
+                    eprintln!(
+                        "replica {}: outbound queue drops (cumulative): {}",
+                        own.0, dropped
+                    );
                     reported_dropped = dropped;
                 }
                 if report_stats && last_stats.elapsed() >= Duration::from_secs(1) {
                     let s = orderer.stats();
                     let applied = metrics.applied.load(Ordering::Relaxed);
                     let executed = metrics.executed.load(Ordering::Relaxed);
-                    eprintln!("rabia_stats replica={} installed={} nonempty={} empty={} batch_entries={} new_requests={} local_decisions={} local_fast={} local_slow={} local_phases={} coin_requests={} learned={} applied={} executed={}",own.0,s.installed,s.nonempty,s.empty,s.batch_entries,s.new_requests,s.local_decisions,s.local_fast,s.local_slow,s.local_phases,s.coin_requests,s.learned,applied,executed);
+                    eprintln!(
+                        "rabia_stats replica={} installed={} nonempty={} empty={} batch_entries={} new_requests={} local_decisions={} local_fast={} local_slow={} local_phases={} coin_requests={} learned={} applied={} executed={}",
+                        own.0,
+                        s.installed,
+                        s.nonempty,
+                        s.empty,
+                        s.batch_entries,
+                        s.new_requests,
+                        s.local_decisions,
+                        s.local_fast,
+                        s.local_slow,
+                        s.local_phases,
+                        s.coin_requests,
+                        s.learned,
+                        applied,
+                        executed
+                    );
                     last_stats = std::time::Instant::now();
                 }
                 Event::Tick
@@ -363,9 +409,15 @@ fn ordering_loop(
         };
         for effect in orderer.step(event).map_err(io::Error::other)? {
             match effect {
-                OrderEffect::Apply(slot, value) => app.blocking_send(AppWork::Apply(slot, value)).map_err(io::Error::other)?,
-                OrderEffect::Send(peer, message) => net.blocking_send(NetWork::Send(peer, message)).map_err(io::Error::other)?,
-                OrderEffect::Broadcast(message) => net.blocking_send(NetWork::Broadcast(message)).map_err(io::Error::other)?,
+                OrderEffect::Apply(slot, value) => app
+                    .blocking_send(AppWork::Apply(slot, value))
+                    .map_err(io::Error::other)?,
+                OrderEffect::Send(peer, message) => net
+                    .blocking_send(NetWork::Send(peer, message))
+                    .map_err(io::Error::other)?,
+                OrderEffect::Broadcast(message) => net
+                    .blocking_send(NetWork::Broadcast(message))
+                    .map_err(io::Error::other)?,
                 // Registration already consults the application cache. Because
                 // all Apply/Register messages use the same FIFO producer,
                 // an ordered retry's prior Apply precedes its registration.
@@ -381,14 +433,18 @@ fn enqueue(
     frame: Arc<[u8]>,
     metrics: &Metrics,
 ) -> io::Result<()> {
-    let tx = writers.get(peer.0 as usize).ok_or(invalid("effect destination"))?;
+    let tx = writers
+        .get(peer.0 as usize)
+        .ok_or(invalid("effect destination"))?;
     if let Some(tx) = tx {
         match tx.try_send(frame) {
             Ok(()) => {}
             Err(mpsc::error::TrySendError::Full(_)) => {
                 metrics.dropped.fetch_add(1, Ordering::Relaxed);
             }
-            Err(mpsc::error::TrySendError::Closed(_)) => return Err(invalid("peer writer stopped")),
+            Err(mpsc::error::TrySendError::Closed(_)) => {
+                return Err(invalid("peer writer stopped"));
+            }
         }
     }
     Ok(())
@@ -404,12 +460,15 @@ async fn peer_service(
     let listener = TcpListener::bind(c.nodes[own.0 as usize].peer).await?;
     let mut writers = Vec::new();
     for i in 0..c.nodes.len() {
-        if i == own.0 as usize { writers.push(None); continue; }
+        if i == own.0 as usize {
+            writers.push(None);
+            continue;
+        }
         let (send, recv) = mpsc::channel(QUEUE);
         writers.push(Some(send));
         tokio::spawn(peer_writer(c.clone(), own, PeerId(i as u16), recv, batch));
     }
-    let slots = Arc::new(Semaphore::new(c.nodes.len()*2+8));
+    let slots = Arc::new(Semaphore::new(c.nodes.len() * 2 + 8));
     let mut tick = interval(Duration::from_millis(200));
     tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
     loop {
@@ -445,75 +504,108 @@ async fn peer_service(
     }
 }
 async fn client_service(addr: SocketAddr, tx: mpsc::Sender<Input>) -> io::Result<()> {
-    let listener=TcpListener::bind(addr).await?;
-    let slots=Arc::new(Semaphore::new(MAX_WAITERS));
+    let listener = TcpListener::bind(addr).await?;
+    let slots = Arc::new(Semaphore::new(MAX_WAITERS));
     loop {
-        let (s,_)=listener.accept().await?;
-        if let Ok(permit)=slots.clone().try_acquire_owned() {
-            let tx=tx.clone();
-            tokio::spawn(async move {let _permit=permit;let _=client_connection(s,tx).await;});
+        let (s, _) = listener.accept().await?;
+        if let Ok(permit) = slots.clone().try_acquire_owned() {
+            let tx = tx.clone();
+            tokio::spawn(async move {
+                let _permit = permit;
+                let _ = client_connection(s, tx).await;
+            });
         }
     }
 }
-fn setting(name:&str,default:usize,max:usize)->io::Result<usize> {
-    let value=match std::env::var(name) {
-        Ok(v)=>v.parse::<usize>().map_err(|_|invalid(name))?,
-        Err(std::env::VarError::NotPresent)=>default,
-        Err(_)=>return Err(invalid(name)),
+fn setting(name: &str, default: usize, max: usize) -> io::Result<usize> {
+    let value = match std::env::var(name) {
+        Ok(v) => v.parse::<usize>().map_err(|_| invalid(name))?,
+        Err(std::env::VarError::NotPresent) => default,
+        Err(_) => return Err(invalid(name)),
     };
-    if !(1..=max).contains(&value){return Err(invalid(name));}
+    if !(1..=max).contains(&value) {
+        return Err(invalid(name));
+    }
     Ok(value)
 }
 fn worker(
-    name:&str,
-    fault:mpsc::Sender<String>,
-    run:impl FnOnce()->io::Result<()>+Send+'static,
-)->io::Result<()> {
-    let label=name.to_owned();
-    std::thread::Builder::new().name(label.clone()).spawn(move || {
-        let failure=match std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)) {
-            Ok(Ok(()))=>"unexpected worker exit".to_owned(),
-            Ok(Err(e))=>e.to_string(),
-            Err(_)=>"worker panicked".to_owned(),
-        };
-        let _=fault.blocking_send(format!("{label}: {failure}"));
-    })?;
+    name: &str,
+    fault: mpsc::Sender<String>,
+    run: impl FnOnce() -> io::Result<()> + Send + 'static,
+) -> io::Result<()> {
+    let label = name.to_owned();
+    std::thread::Builder::new()
+        .name(label.clone())
+        .spawn(move || {
+            let failure = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)) {
+                Ok(Ok(())) => "unexpected worker exit".to_owned(),
+                Ok(Err(e)) => e.to_string(),
+                Err(_) => "worker panicked".to_owned(),
+            };
+            let _ = fault.blocking_send(format!("{label}: {failure}"));
+        })?;
     Ok(())
 }
-fn io_runtime(name:&str,threads:usize)->io::Result<tokio::runtime::Runtime> {
-    if threads==1 {
-        tokio::runtime::Builder::new_current_thread().enable_all().build()
+fn io_runtime(name: &str, threads: usize) -> io::Result<tokio::runtime::Runtime> {
+    if threads == 1 {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
     } else {
-        tokio::runtime::Builder::new_multi_thread().worker_threads(threads)
-            .thread_name(name).enable_all().build()
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(threads)
+            .thread_name(name)
+            .enable_all()
+            .build()
     }
 }
 /// Independent scheduling domains. The binary treats any owner failure as
 /// process-terminal; no worker is restarted with lost volatile state.
 pub async fn serve(c: Cluster, own: PeerId) -> io::Result<()> {
-    let node=c.nodes.get(own.0 as usize).ok_or(invalid("local ID"))?.clone();
-    let config=Config::new(c.nodes.len() as u16).map_err(io::Error::other)?;
-    let mut orderer=Orderer::new(config,own,c.seed,Limits::default()).map_err(io::Error::other)?;
-    orderer.set_batch_size(setting("RABIA_CONSENSUS_BATCH",1,crate::MAX_BATCH)?).map_err(io::Error::other)?;
-    let peer_batch=setting("RABIA_PEER_BATCH",1,64)?;
-    let client_workers=setting("RABIA_CLIENT_WORKERS",1,64)?;
-    let peer_workers=setting("RABIA_PEER_WORKERS",1,64)?;
-    let app_window=setting("RABIA_APP_WINDOW",64,4096)?;
-    let report_stats=std::env::var_os("RABIA_STATS").is_some_and(|v|v=="1");
-    let c=Arc::new(c);
-    let metrics=Arc::new(Metrics::default());
-    let (input_tx,input_rx)=mpsc::channel(QUEUE);
-    let (app_tx,app_rx)=mpsc::channel(app_window);
-    let (net_tx,net_rx)=mpsc::channel(QUEUE);
-    let (fault_tx,mut fault_rx)=mpsc::channel(4);
-    let m=metrics.clone();
-    worker("rabia-apply",fault_tx.clone(),move||application_loop(app_rx,m))?;
-    let m=metrics.clone();
-    worker("rabia-order",fault_tx.clone(),move||ordering_loop(orderer,input_rx,app_tx,net_tx,m,own,report_stats))?;
-    let tx=input_tx.clone();
-    worker("rabia-client",fault_tx.clone(),move||io_runtime("rabia-client-io",client_workers)?.block_on(client_service(node.client,tx)))?;
-    worker("rabia-peer",fault_tx,move||io_runtime("rabia-peer-io",peer_workers)?.block_on(peer_service(c,own,input_tx,net_rx,peer_batch,metrics)))?;
-    Err(io::Error::other(fault_rx.recv().await.unwrap_or_else(||"all workers stopped".to_owned())))
+    let node = c
+        .nodes
+        .get(own.0 as usize)
+        .ok_or(invalid("local ID"))?
+        .clone();
+    let config = Config::new(c.nodes.len() as u16).map_err(io::Error::other)?;
+    let mut orderer =
+        Orderer::new(config, own, c.seed, Limits::default()).map_err(io::Error::other)?;
+    orderer
+        .set_batch_size(setting("RABIA_CONSENSUS_BATCH", 1, crate::MAX_BATCH)?)
+        .map_err(io::Error::other)?;
+    let peer_batch = setting("RABIA_PEER_BATCH", 1, 64)?;
+    let client_workers = setting("RABIA_CLIENT_WORKERS", 1, 64)?;
+    let peer_workers = setting("RABIA_PEER_WORKERS", 1, 64)?;
+    let app_window = setting("RABIA_APP_WINDOW", 64, 4096)?;
+    let report_stats = std::env::var_os("RABIA_STATS").is_some_and(|v| v == "1");
+    let c = Arc::new(c);
+    let metrics = Arc::new(Metrics::default());
+    let (input_tx, input_rx) = mpsc::channel(QUEUE);
+    let (app_tx, app_rx) = mpsc::channel(app_window);
+    let (net_tx, net_rx) = mpsc::channel(QUEUE);
+    let (fault_tx, mut fault_rx) = mpsc::channel(4);
+    let m = metrics.clone();
+    worker("rabia-apply", fault_tx.clone(), move || {
+        application_loop(app_rx, m)
+    })?;
+    let m = metrics.clone();
+    worker("rabia-order", fault_tx.clone(), move || {
+        ordering_loop(orderer, input_rx, app_tx, net_tx, m, own, report_stats)
+    })?;
+    let tx = input_tx.clone();
+    worker("rabia-client", fault_tx.clone(), move || {
+        io_runtime("rabia-client-io", client_workers)?.block_on(client_service(node.client, tx))
+    })?;
+    worker("rabia-peer", fault_tx, move || {
+        io_runtime("rabia-peer-io", peer_workers)?
+            .block_on(peer_service(c, own, input_tx, net_rx, peer_batch, metrics))
+    })?;
+    Err(io::Error::other(
+        fault_rx
+            .recv()
+            .await
+            .unwrap_or_else(|| "all workers stopped".to_owned()),
+    ))
 }
 pub async fn call(addr: SocketAddr, request: Request) -> io::Result<Response> {
     let mut s = timeout(IO_TIMEOUT, TcpStream::connect(addr))
@@ -544,24 +636,37 @@ mod tests {
         let m = metrics.clone();
         let thread = std::thread::spawn(move || application_loop(rx, m));
         let put = Request {
-            id: RequestId { client: 1, sequence: 1 },
+            id: RequestId {
+                client: 1,
+                sequence: 1,
+            },
             operation: Operation::Put { key: 9, value: 42 },
         };
-        let conflict = Request { operation: Operation::Delete { key: 9 }, ..put };
+        let conflict = Request {
+            operation: Operation::Delete { key: 9 },
+            ..put
+        };
         let (early, mut early_rx) = oneshot::channel();
         let (other, other_rx) = oneshot::channel();
-        tx.blocking_send(AppWork::Register(vec![(put, early), (conflict, other)])).unwrap();
-        assert!(matches!(early_rx.try_recv(), Err(oneshot::error::TryRecvError::Empty)));
+        tx.blocking_send(AppWork::Register(vec![(put, early), (conflict, other)]))
+            .unwrap();
+        assert!(matches!(
+            early_rx.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
         let c = crate::batch::build(&[put], PeerId(0), 0).unwrap();
-        tx.blocking_send(AppWork::Apply(Slot(0), Value::Command(c))).unwrap();
+        tx.blocking_send(AppWork::Apply(Slot(0), Value::Command(c)))
+            .unwrap();
         assert_eq!(early_rx.blocking_recv().unwrap(), Response::Value(None));
         assert_eq!(other_rx.blocking_recv().unwrap(), Response::IdConflict);
         let (late, late_rx) = oneshot::channel();
-        tx.blocking_send(AppWork::Register(vec![(put, late)])).unwrap();
+        tx.blocking_send(AppWork::Register(vec![(put, late)]))
+            .unwrap();
         assert_eq!(late_rx.blocking_recv().unwrap(), Response::Value(None));
         assert_eq!(metrics.applied.load(Ordering::Relaxed), 1);
         assert_eq!(metrics.executed.load(Ordering::Relaxed), 1);
-        tx.blocking_send(AppWork::Apply(Slot(0), Value::Command(c))).unwrap();
+        tx.blocking_send(AppWork::Apply(Slot(0), Value::Command(c)))
+            .unwrap();
         assert!(thread.join().unwrap().is_err());
         assert_eq!(metrics.applied.load(Ordering::Relaxed), 1);
     }

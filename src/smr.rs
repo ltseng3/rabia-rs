@@ -281,11 +281,8 @@ impl Orderer {
                     PeerMessage::CatchUp { from } => {
                         // Bounded page; requester continues on ticks.
                         if let Ok(start) = usize::try_from(from.0) {
-                            for (i, &value) in self.log.as_slice()
-                                .iter()
-                                .enumerate()
-                                .skip(start)
-                                .take(256)
+                            for (i, &value) in
+                                self.log.as_slice().iter().enumerate().skip(start).take(256)
                             {
                                 out.push(OrderEffect::Send(
                                     sender,
@@ -305,7 +302,10 @@ impl Orderer {
                 }));
                 let slot = self.next_slot();
                 for &message in &self.sent {
-                    out.push(OrderEffect::Broadcast(PeerMessage::Consensus { slot, message }));
+                    out.push(OrderEffect::Broadcast(PeerMessage::Consensus {
+                        slot,
+                        message,
+                    }));
                 }
                 // Re-disseminate a bounded prefix of pending requests.
                 for &c in self.pending.values().take(32) {
@@ -315,7 +315,11 @@ impl Orderer {
         }
         Ok(())
     }
-    fn admit_group(&mut self, requests: Vec<Request>, out: &mut Vec<OrderEffect>) -> Result<(), Error> {
+    fn admit_group(
+        &mut self,
+        requests: Vec<Request>,
+        out: &mut Vec<OrderEffect>,
+    ) -> Result<(), Error> {
         if requests.is_empty() || requests.len() > 64 {
             return Err(Error::InvalidCommand);
         }
@@ -337,7 +341,11 @@ impl Orderer {
         }
         Ok(())
     }
-    fn start(&mut self, fallback: Option<Command>, out: &mut Vec<OrderEffect>) -> Result<(), Error> {
+    fn start(
+        &mut self,
+        fallback: Option<Command>,
+        out: &mut Vec<OrderEffect>,
+    ) -> Result<(), Error> {
         if self.active.is_some() {
             return Ok(());
         }
@@ -367,7 +375,10 @@ impl Orderer {
                         return Err(Error::Capacity);
                     }
                     self.sent.push(message);
-                    out.push(OrderEffect::Broadcast(PeerMessage::Consensus { slot, message }));
+                    out.push(OrderEffect::Broadcast(PeerMessage::Consensus {
+                        slot,
+                        message,
+                    }));
                 }
                 CoreEffect::RequestCoin(phase) => {
                     self.stats.coin_requests = self.stats.coin_requests.saturating_add(1);
@@ -393,7 +404,12 @@ impl Orderer {
         }
         Ok(())
     }
-    fn finish(&mut self, value: Value, announce: bool, out: &mut Vec<OrderEffect>) -> Result<(), Error> {
+    fn finish(
+        &mut self,
+        value: Value,
+        announce: bool,
+        out: &mut Vec<OrderEffect>,
+    ) -> Result<(), Error> {
         if self.log.len() >= self.limits.max_log {
             return Err(Error::Capacity);
         }
@@ -445,7 +461,10 @@ impl Orderer {
         self.active = None;
         self.sent.clear();
         self.deferred.retain(|(_, s, _)| s.0 > slot.0);
-        out.push(OrderEffect::Broadcast(PeerMessage::Decision { slot, value }));
+        out.push(OrderEffect::Broadcast(PeerMessage::Decision {
+            slot,
+            value,
+        }));
         Ok(())
     }
     fn pump(&mut self, out: &mut Vec<OrderEffect>) -> Result<(), Error> {
@@ -517,29 +536,50 @@ pub struct Engine {
 }
 impl Engine {
     pub fn new(config: Config, id: PeerId, seed: u64, limits: Limits) -> Result<Self, Error> {
-        Ok(Self { orderer: Orderer::new(config,id,seed,limits)?, ledger: BatchLedger::default() })
+        Ok(Self {
+            orderer: Orderer::new(config, id, seed, limits)?,
+            ledger: BatchLedger::default(),
+        })
     }
-    pub fn set_batch_size(&mut self,size:usize)->Result<(),Error>{self.orderer.set_batch_size(size)}
-    pub fn stats(&self)->Stats{self.orderer.stats()}
-    pub fn log(&self)->&[Value]{self.orderer.log()}
-    pub fn next_slot(&self)->Slot{self.orderer.next_slot()}
-    pub fn failed(&self)->bool{self.orderer.failed()}
-    pub fn local_value(&self,key:u32)->Option<u64>{self.ledger.get(key)}
-    pub fn completed(&self,r:Request)->Option<Response>{self.ledger.completed(r)}
-    pub fn step(&mut self,event:Event)->Result<Vec<Effect>,Error>{
-        let mut out=Vec::new();
+    pub fn set_batch_size(&mut self, size: usize) -> Result<(), Error> {
+        self.orderer.set_batch_size(size)
+    }
+    pub fn stats(&self) -> Stats {
+        self.orderer.stats()
+    }
+    pub fn log(&self) -> &[Value] {
+        self.orderer.log()
+    }
+    pub fn next_slot(&self) -> Slot {
+        self.orderer.next_slot()
+    }
+    pub fn failed(&self) -> bool {
+        self.orderer.failed()
+    }
+    pub fn local_value(&self, key: u32) -> Option<u64> {
+        self.ledger.get(key)
+    }
+    pub fn completed(&self, r: Request) -> Option<Response> {
+        self.ledger.completed(r)
+    }
+    pub fn step(&mut self, event: Event) -> Result<Vec<Effect>, Error> {
+        let mut out = Vec::new();
         for e in self.orderer.step(event)? {
             match e {
-                OrderEffect::Send(p,m)=>out.push(Effect::Send(p,m)),
-                OrderEffect::Broadcast(m)=>out.push(Effect::Broadcast(m)),
-                OrderEffect::Apply(slot,value)=>{
-                    for (id,result) in self.ledger.commit(slot.0,value).map_err(|_|Error::InvalidCommand)? {
-                        out.push(Effect::Reply(id,result));
+                OrderEffect::Send(p, m) => out.push(Effect::Send(p, m)),
+                OrderEffect::Broadcast(m) => out.push(Effect::Broadcast(m)),
+                OrderEffect::Apply(slot, value) => {
+                    for (id, result) in self
+                        .ledger
+                        .commit(slot.0, value)
+                        .map_err(|_| Error::InvalidCommand)?
+                    {
+                        out.push(Effect::Reply(id, result));
                     }
                 }
-                OrderEffect::Lookup(r)=>{
-                    let result=self.ledger.completed(r).ok_or(Error::Failed)?;
-                    out.push(Effect::Reply(r.id,result));
+                OrderEffect::Lookup(r) => {
+                    let result = self.ledger.completed(r).ok_or(Error::Failed)?;
+                    out.push(Effect::Reply(r.id, result));
                 }
             }
         }
