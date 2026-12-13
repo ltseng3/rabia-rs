@@ -106,7 +106,7 @@ pub open spec fn phase_ok(p: Phase, n: int) -> bool {
     p.states.len() == n && p.votes.len() == n && p.decisions.len() == n
     && p.state_seen.len() == n && p.vote_seen.len() == n
     && alphabet(p.states, 1) && alphabet(p.votes, 2) && alphabet(p.decisions, 1)
-    && (forall|i: int| 0 <= i < n && #[trigger] p.votes[i].is_some()
+    && (forall|i: int| 0 <= i < n && (#[trigger] p.votes[i]).is_some()
         ==> p.states[i].is_some() && quorum(p.state_seen[i], p.states, n)
             && p.votes[i] == Some(vote_rule(p.state_seen[i], n)))
     && (forall|i: int| 0 <= i < n && #[trigger] p.decisions[i].is_some()
@@ -264,17 +264,32 @@ proof fn quorum_arithmetic(n:int)
 
 // ---------- Protocol proof lemmas ----------
 
+// Eliminate the quantified round-one invariant at a concrete sender index.
+// The trigger on the indexed vote, rather than is_some(), also works when
+// the caller knows the entire Option value.
+proof fn state_vote_evidence(p:Phase,n:int,i:int)
+    requires phase_ok(p,n), 0 <= i < n, p.votes[i].is_some()
+    ensures p.states[i].is_some(),
+        quorum(p.state_seen[i],p.states,n),
+        p.votes[i] == Some(vote_rule(p.state_seen[i],n))
+{
+    reveal(phase_ok);
+    assert(p.votes.len() == n);
+    assert(p.state_seen.len() == n);
+    assert(0 <= i < p.votes.len());
+    assert(quorum(p.state_seen[i],p.states,n));
+}
+
 proof fn vote_support(p:Phase,n:int,i:int,v:int)
     requires config(n), phase_ok(p,n), 0 <= i < n,
         0 <= v <= 1, p.votes[i] == Some(v)
     ensures count(p.states,v) >= q(n)
 {
-    assert(p.votes[i].is_some());
-    assert(p.state_seen.len() == n);
-    assert(p.votes.len() == n);
-    assert(quorum(p.state_seen[i],p.states,n));
-    assert(p.votes[i] == Some(vote_rule(p.state_seen[i],n)));
-    mono(p.state_seen[i],p.states,v);
+    state_vote_evidence(p,n,i);
+    let r = p.state_seen[i];
+    assert(v == vote_rule(r,n));
+    assert(count(r,v) >= q(n));
+    mono(r,p.states,v);
 }
 
 proof fn no_two_votes(p:Phase,n:int)
