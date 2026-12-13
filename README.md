@@ -1,6 +1,6 @@
-# Rabia-RS — experimental partitioned pipeline (V5)
+# Rabia-RS — experimental indexed application and parallel I/O (V6)
 
-Research implementation of Rabia's value-carrying Weak-MVC and in-memory state-machine replication. The original SOSP 2021 Rabia paper and [2024 errata](https://cs.nyu.edu/~apanda/classes/sp26/papers/rabia-errata.pdf) are the protocol references. V1 and V2 remain on their respective review branches; V3–V5 are **not yet fully formally verified** or production-ready. This branch is the V5 partitioned-pipeline experiment; the earlier branches are retained as baselines.
+Research implementation of Rabia's value-carrying Weak-MVC and in-memory state-machine replication. The original SOSP 2021 Rabia paper and [2024 errata](https://cs.nyu.edu/~apanda/classes/sp26/papers/rabia-errata.pdf) are the protocol references. V1 and V2 remain on their respective review branches; V3–V6 are **not yet fully formally verified** or production-ready. This branch is the V6 indexed-application and direct-peer-I/O experiment; V5 and earlier branches remain as baselines.
 
 ## Scope
 
@@ -306,3 +306,40 @@ The combined ledger root adds 14 verified items relative to V4. Counts overlap. 
 All 27/27 proof mutation controls were rejected with substantive Verus errors. The four new V5 controls omit the proxy offset from partitioning, skip a gap, advance the merger cursor twice, and remove the window bound. See checks/check_verus_mutations.py. The original Coq reproduction passes; Ivy/Veil reruns remain outstanding.
 
 Open: global trace refinement of each actual Replica and lane Orderer; request origin and pending conservation; correct lane and slot routing, watermarks and bounded admission under asynchronous workers; authenticity and progress of demand-driven no-ops; agreement of the globally merged prefix; channel and response composition; full codec proof and client-visible linearizability. Current FIFO/atomic/channel and network contracts are trusted, and deterministic coin, loss/replay, slow head and resource limits mean no probabilistic progress claim. No independent autonomous review or CloudLab performance validation was performed here.
+
+## V6 indexed application and direct peer I/O
+
+Branch: dev/v6-indexed-io. Baseline: dev/v5-partitioned-pipeline. The user reported an ongoing V5 experiment plateau around 6,800 ops/s; no completed V5 table or definitive profiling evidence was supplied. V6 implements the requested engineering improvements independently of bottleneck attribution.
+
+- The actual sequential Machine retains its execution-order history, and now indexes it with HashMap<u128, usize>. The key packs both 64-bit ID fields exactly; no hash digest is used as the identity. Verus proves packing injectivity, bidirectional map/history correspondence, lookup soundness/completeness and preservation of the existing Machine contracts, including exact cached replies, conflicting-ID rejection and no repeat application. Standard vstd HashMap semantics for primitive keys and the default hasher are trusted library contracts. Expected constant-time request lookup (not a machine-checked complexity theorem); O(H) index memory, no eviction. The distinct-key Store still scans keys; this is separate from the removed executed-request-history scan.
+- Handshake-validated peer readers route decoded messages directly to the owning lane worker using the existing partition/slot mapping. They no longer send peer data through the client admission router. Bounded ingress drops retain the previous counted loss/replay semantics. Client admission and ticks retain the router.
+- One outbound dispatcher task and bounded queue per consensus worker, scheduled on the peer I/O runtime. Same-lane dispatch remains FIFO; cross-lane interleaving is allowed. Each broadcast is encoded/framed once and shared through immutable Arc byte buffers. Direct framing avoids the intermediate payload vector copy. Boxed lane events and outbound messages reduce channel entry size and large inline moves but add allocation; no claim of zero-copy. Fixed-capacity Copy values in Weak-MVC and the merger are unchanged.
+- Buffered receive paths (32 KiB peer, 8 KiB client), reusable per-connection frame buffers, and a reusable peer write coalescing buffer. The default RABIA_PEER_BATCH is now 16, still configurable 1–64, without deliberate batching delay. Client and RB05 peer wire formats are unchanged. The response group-completion barrier remains.
+
+Test on CloudLab:
+
+```bash
+git fetch origin
+git switch dev/v6-indexed-io
+git pull --ff-only
+REPLICAS=3 CORES_PER_REPLICA=4 PIPELINE_LANES="1 2 4 8 16 32" \
+CONSENSUS_WORKERS=1 CONSENSUS_BATCHES="1 4 8" BATCHES=32 CLIENTS=32 \
+TRIALS=5 ./bench-rabia-pipeline.sh
+```
+
+For a same-settings comparison against V5, set RABIA_PEER_BATCH=1 explicitly; use 16 for the new default. To exercise parallel outbound dispatch, set PIPELINE_LANES=8 CONSENSUS_WORKERS="1 2 4" and RABIA_PEER_WORKERS=2, controlling CPU allocation. The four-core setup oversubscribes multiple worker configurations. No V6 performance result has been measured here.
+
+### V6 verification checkpoint (2026-12-13)
+
+Exact checked code revision [1c9f3efc](https://github.com/ltseng3/rabia-rs/tree/1c9f3efcb139e3872f6357267aaf0e01e303594d): [Rust CI](https://github.com/ltseng3/rabia-rs/actions/runs/49178172097) and [formal proof CI](https://github.com/ltseng3/rabia-rs/actions/runs/49178172060) both passed. 30 Rust tests in debug and release, real TCP regressions (including four lanes and multiple workers, crash, retries and idle gap/quiescence), script syntax, rustfmt and Clippy all passed. New tests exercise 4,096 sparse/extreme IDs and replay/conflict results, and direct framed encoding with the existing codec. All 30 proof mutations were rejected, including wrong index position, omitted index insertion, and aliased packed request identity.
+
+| Proof target | Verified | Errors |
+|---|---:|---:|
+| Sequential indexed KV | 26 | 0 |
+| Combined ledger/pipeline | 86 | 0 |
+| Combined batch application | 33 | 0 |
+| Abstract original/operational/value-carrying roots | 31 / 51 / 63 | 0 |
+| Executable rules | 28 | 0 |
+| Sender row | 7 | 0 |
+
+Counts overlap. Verus runs with --no-cheating; original Coq reproduction passes. No custom proof assumptions introduced. The V5 abstract consensus proofs, Replica, round rules, Orderer, pipeline and batch application source are byte-identical. The I/O refactoring is tested, not formally verified; actual peer routing/channel/codec refinement and global decision provenance, lane progress, response composition and client linearizability remain open. No new liveness or performance claims. No independent review performed.
