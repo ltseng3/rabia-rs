@@ -1,0 +1,36 @@
+{
+  "name": "quick",
+  "pipeline_lanes": [
+    8,
+    32
+  ],
+  "consensus_workers": [
+    1
+  ],
+  "consensus_batches": [
+    4,
+    8,
+    16
+  ],
+  "transport_batches": [
+    32
+  ],
+  "total_clients": [
+    96
+  ],
+  "server_cores": 4,
+  "client_cores": 1,
+  "client_workers": 1,
+  "peer_workers": 1,
+  "peer_batch": 16,
+  "pipeline_rounds": 2,
+  "app_window": 64,
+  "keys": 64,
+  "write_pct": 50,
+  "warmup_seconds": 2,
+  "duration_seconds": 5,
+  "drain_gap_seconds": 2,
+  "request_timeout": 10,
+  "repetitions": 1,
+  "seed": 2026
+}

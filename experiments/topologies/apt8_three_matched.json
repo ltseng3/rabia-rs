@@ -1,0 +1,61 @@
+{
+  "name": "cloudlab-apt8-three-matched-clients",
+  "replicas": [
+    1,
+    2,
+    3
+  ],
+  "clients": [
+    6,
+    7,
+    8
+  ],
+  "nodes": [
+    {
+      "id": 1,
+      "ssh_host": "10.10.1.1",
+      "role": "replica",
+      "tcp_ip": "10.10.1.1"
+    },
+    {
+      "id": 2,
+      "ssh_host": "10.10.1.2",
+      "role": "replica",
+      "tcp_ip": "10.10.1.2"
+    },
+    {
+      "id": 3,
+      "ssh_host": "10.10.1.3",
+      "role": "replica",
+      "tcp_ip": "10.10.1.3"
+    },
+    {
+      "id": 4,
+      "ssh_host": "10.10.1.4",
+      "role": "controller",
+      "tcp_ip": "10.10.1.4"
+    },
+    {
+      "id": 6,
+      "ssh_host": "10.10.1.6",
+      "role": "client",
+      "tcp_ip": "10.10.1.6"
+    },
+    {
+      "id": 7,
+      "ssh_host": "10.10.1.7",
+      "role": "client",
+      "tcp_ip": "10.10.1.7"
+    },
+    {
+      "id": 8,
+      "ssh_host": "10.10.1.8",
+      "role": "client",
+      "tcp_ip": "10.10.1.8"
+    }
+  ],
+  "controller_node_id": 4,
+  "ssh_user": "tsengle",
+  "peer_port": 7000,
+  "client_port": 8000
+}
