@@ -33,12 +33,24 @@ jobs:
           git rev-parse HEAD
           rustc --version
           bash checks/run_verus.sh
+      - name: Verify operational bridge independently
+        if: always()
+        shell: bash
+        run: |
+          set -o pipefail
+          mkdir -p evidence/operational
+          git rev-parse HEAD | tee evidence/operational/commit.txt
+          "$VERUS_BIN" --version | tee evidence/operational/version.txt
+          sha256sum spec/weak_mvc.rs spec/operational.rs | tee evidence/operational/source.sha256
+          "$VERUS_BIN" --no-cheating spec/operational.rs 2>&1 | tee evidence/operational/verification.log
       - name: Save evidence
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: verus-evidence
-          path: evidence/verus-*/
+          path: |
+            evidence/verus-*/
+            evidence/operational/
           if-no-files-found: warn
   coq:
     runs-on: ubuntu-24.04
