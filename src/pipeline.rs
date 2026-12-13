@@ -18,8 +18,16 @@ pub fn split(slot:u64,lanes:u16)->(r:(u16,u64))
         r.1 as int==slot as int / lanes as int,
         slot as int==r.1 as int * lanes as int+r.0 as int
 {
-    proof {vstd::arithmetic::div_mod::lemma_fundamental_div_mod(slot as int,lanes as int);}
-    ((slot % lanes as u64) as u16,slot / lanes as u64)
+    let lane=(slot % lanes as u64) as u16;
+    let round=slot / lanes as u64;
+    proof {
+        vstd::arithmetic::div_mod::lemma_fundamental_div_mod(slot as int,lanes as int);
+        assert(lane as int==slot as int % lanes as int);
+        assert(round as int==slot as int / lanes as int);
+        assert(slot as int==lanes as int * round as int+lane as int);
+        assert(lanes as int * round as int==round as int * lanes as int) by(nonlinear_arith);
+    }
+    (lane,round)
 }
 pub fn join(lane:u16,round:u64,lanes:u16)->(r:Option<u64>)
     requires lanes>0,lane<lanes
