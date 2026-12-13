@@ -77,4 +77,49 @@ pub fn execute_requests(machine:&mut Machine,requests:&[Request])->(out:Vec<(Req
     }
     out
 }
+
+pub struct OrderedMachine {
+    machine:Machine,
+    next:u64,
+}
+impl OrderedMachine {
+    pub closed spec fn wf(&self)->bool {self.machine.wf()}
+    pub closed spec fn index(&self)->int {self.next as int}
+    pub closed spec fn snap(&self)->Snap {snapshot(&self.machine)}
+    pub fn new()->(r:Self)
+        ensures r.wf(),r.index()==0,r.snap().cells.len()==0,r.snap().applied.len()==0
+    {Self{machine:Machine::new(),next:0}}
+    pub fn next(&self)->(r:u64)
+        ensures r==self.index()
+    {self.next}
+    pub fn completed_count(&self)->(r:usize)
+        ensures r==self.snap().applied.len()
+    {self.machine.completed_count()}
+    pub fn completed(&self,request:Request)->(r:Option<Response>)
+        requires self.wf()
+        ensures r==crate::kv::cached(self.snap().applied,request)
+    {self.machine.completed(request)}
+    /// The actual application owner's only mutation entry point.
+    /// Empty request sequence represents an empty decided slot.
+    pub fn apply(&mut self,slot:u64,requests:&[Request])->(r:Option<Vec<(RequestId,Response)>>)
+        requires old(self).wf()
+        ensures final(self).wf(),
+            match r {
+                None=> (slot!=old(self).index() || slot==u64::MAX)
+                    && final(self).index()==old(self).index()
+                    && final(self).snap()==old(self).snap(),
+                Some(out)=>slot==old(self).index() && slot<u64::MAX
+                    && final(self).index()==old(self).index()+1
+                    && out@.len()==requests@.len()
+                    && exists|t:Seq<Snap>| #[trigger] sequence_ok(requests@,out@,t)
+                        && t[0]==old(self).snap() && t.last()==final(self).snap(),
+            }
+    {
+        if slot!=self.next || slot==u64::MAX {return None;}
+        let out=execute_requests(&mut self.machine,requests);
+        self.next+=1;
+        Some(out)
+    }
+}
+
 } // verus!

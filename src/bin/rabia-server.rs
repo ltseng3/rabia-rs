@@ -2,7 +2,7 @@ use rabia_rs::{
     PeerId,
     runtime::{Cluster, serve},
 };
-#[tokio::main]
+#[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<_> = std::env::args().collect();
     if args.len() != 3 {
