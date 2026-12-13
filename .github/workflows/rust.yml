@@ -8,6 +8,8 @@ on:
       - 'checks/tcp_smoke.py'
       - 'checks/persistent_smoke.py'
       - 'checks/pipeline_smoke.py'
+      - 'checks/cloudlab_smoke.py'
+      - 'experiments/**'
       - 'bench-rabia-*.sh'
       - 'rust-toolchain.toml'
       - '.github/workflows/rust.yml'
@@ -34,6 +36,11 @@ jobs:
           bash -n bench-rabia-parallel.sh
           bash -n bench-rabia-pipeline.sh
           python3 -c 'from pathlib import Path; s=Path("bench-rabia-parallel.sh").read_text(); compile(s.split("<<\x27PY\x27\n",1)[1].rsplit("\nPY",1)[0], "benchmark", "exec")'
+      - name: CloudLab harness unit tests and dry runs
+        run: |
+          python3 -m unittest discover -s tests/python -v
+          python3 experiments/run.py --dry-run --smoke
+          python3 experiments/run.py --dry-run --topology experiments/topologies/apt8_five.json --max-trials 1
       - name: Test debug
         run: cargo test --locked
       - name: Test release
@@ -47,6 +54,7 @@ jobs:
           RABIA_PIPELINE_LANES=4 RABIA_CONSENSUS_WORKERS=2 python3 checks/persistent_smoke.py
           RABIA_PIPELINE_LANES=4 RABIA_CONSENSUS_WORKERS=1 python3 checks/tcp_smoke.py
           python3 checks/pipeline_smoke.py
+          python3 checks/cloudlab_smoke.py
       - name: Formatting
         if: always()
         run: cargo fmt --all -- --check

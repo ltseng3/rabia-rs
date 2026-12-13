@@ -157,7 +157,7 @@ class Remote:
         if self.dry_run:
             print("DRY RUN:", shlex.join(cmd))
             return
-        subprocess.run(cmd, check=True)
+        subprocess.run(cmd, check=True, timeout=120)
 
     def parallel(self, nodes: tuple[Node, ...], fn) -> None:
         with ThreadPoolExecutor(max_workers=max(1, len(nodes))) as pool:

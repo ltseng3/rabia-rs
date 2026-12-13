@@ -98,14 +98,19 @@ def start_node(remote,node,folder,argv,watchdog):
 def stop_node(remote,node,folder):
     # No killall/pkill. The unique absolute trial path must occur in the
     # watchdog's command line; a recycled PID with different args is ignored.
-    script=("import pathlib,os,signal,sys\n"
+    script=("import pathlib,os,signal,sys,time\n"
             "p=pathlib.Path(sys.argv[1]); token=str(p).encode()+b'/'\n"
             "if (p/'pid').exists():\n"
             " pid=int((p/'pid').read_text()); c=pathlib.Path(f'/proc/{pid}/cmdline')\n"
-            " try:\n"
-            "  if any(token in a for a in c.read_bytes().split(b'\\0')): os.kill(pid,signal.SIGTERM)\n"
-            " except ProcessLookupError: pass\n"
-            " except FileNotFoundError: pass\n")
+            " def ours():\n"
+            "  try: return any(token in a for a in c.read_bytes().split(b'\\0'))\n"
+            "  except FileNotFoundError: return False\n"
+            " if ours():\n"
+            "  try: os.kill(pid,signal.SIGTERM)\n"
+            "  except ProcessLookupError: pass\n"
+            "  deadline=time.monotonic()+8\n"
+            "  while ours() and time.monotonic()<deadline: time.sleep(.05)\n"
+            "  if ours(): raise RuntimeError('trial watchdog did not exit')\n")
     remote.command(node,shlex.join(["python3","-c",script,folder]))
 
 def status(remote,node,folder):
@@ -164,9 +169,11 @@ def preflight(remote,topo,suite,output):
                         raise ValueError(f"node {node.id}: wrong source address for peer {other}")
             code=("import socket,sys\n"
                   "for port in sys.argv[2:]:\n"
-                  " with socket.socket() as s: s.bind((sys.argv[1],int(port)))")
+                  " with socket.socket() as s:\n"
+                  "  s.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1)\n"
+                  "  s.bind((sys.argv[1],int(port)))")
             remote.command(node,shlex.join(["python3","-c",code,node.tcp_ip,str(topo.peer_port),str(topo.client_port)]))
-            info["rust"]=remote.command(node,". \"$HOME/.cargo/env\" 2>/dev/null || true; rustc +1.99.1 --version; cargo +1.99.1 --version")
+            info["rust"]=remote.command(node,"\"$HOME/.cargo/bin/rustc\" +1.99.1 --version && \"$HOME/.cargo/bin/cargo\" +1.99.1 --version")
         return node.id,info
     inventory=dict(parallel(topo.nodes,check))
     if len({x["boot_id"] for x in inventory.values()})!=len(inventory):
@@ -274,6 +281,7 @@ def run_case(remote,topo,case,remote_dir,output,inventory,tolerance):
                 return f"node {node.id} cleanup: {exc}"
             return None
         manifest["errors"].extend(x for x in parallel(nodes,cleanup) if x)
+        # Cleanup is completed before copying the final logs or starting another trial.
         def collect(node):
             try:
                 remote.collect(node,folder+"/node.log",result_dir/f"node-{node.id}.log")
