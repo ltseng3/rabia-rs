@@ -18,7 +18,7 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt, BufReader, AsyncRead},
+    io::{AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader},
     net::{TcpListener, TcpStream},
     sync::{Semaphore, mpsc, oneshot},
     time::{MissedTickBehavior, interval, sleep, timeout},
@@ -90,16 +90,18 @@ enum Input {
     ClientBatch(Vec<(Request, oneshot::Sender<Response>)>),
     Tick,
 }
-async fn read_frame_into(s: &mut (impl AsyncRead+Unpin), b:&mut Vec<u8>) -> io::Result<()> {
+async fn read_frame_into(s: &mut (impl AsyncRead + Unpin), b: &mut Vec<u8>) -> io::Result<()> {
     let n = s.read_u16().await? as usize;
-    if n == 0 || n > MAX_FRAME {return Err(invalid("frame length"));}
-    b.resize(n,0);
+    if n == 0 || n > MAX_FRAME {
+        return Err(invalid("frame length"));
+    }
+    b.resize(n, 0);
     s.read_exact(b).await?;
     Ok(())
 }
 async fn read_frame(s: &mut TcpStream) -> io::Result<Vec<u8>> {
-    let mut b=Vec::new();
-    read_frame_into(s,&mut b).await?;
+    let mut b = Vec::new();
+    read_frame_into(s, &mut b).await?;
     Ok(b)
 }
 async fn write_frame(s: &mut TcpStream, b: &[u8]) -> io::Result<()> {
@@ -199,35 +201,52 @@ async fn peer_writer(
     }
 }
 async fn peer_reader(
-    c: Arc<Cluster>, own: PeerId, mut s: TcpStream,
-    workers: Arc<LaneSenders>, metrics: Arc<Metrics>,
+    c: Arc<Cluster>,
+    own: PeerId,
+    mut s: TcpStream,
+    workers: Arc<LaneSenders>,
+    metrics: Arc<Metrics>,
 ) -> io::Result<()> {
-    let sender=timeout(IO_TIMEOUT,inbound_hello(&c,own,&mut s)).await.map_err(io::Error::other)??;
+    let sender = timeout(IO_TIMEOUT, inbound_hello(&c, own, &mut s))
+        .await
+        .map_err(io::Error::other)??;
     // Keep prefetched bytes across frames; no allocation per frame.
-    let mut reader=BufReader::with_capacity(32*1024,s);
-    let mut bytes=Vec::with_capacity(MAX_FRAME);
+    let mut reader = BufReader::with_capacity(32 * 1024, s);
+    let mut bytes = Vec::with_capacity(MAX_FRAME);
     loop {
-        timeout(Duration::from_secs(30),read_frame_into(&mut reader,&mut bytes)).await.map_err(io::Error::other)??;
-        let m=wire::decode(&bytes).map_err(|_|invalid("peer frame"))?;
-        let (lane,message)=local_message(m,c.lanes);
+        timeout(
+            Duration::from_secs(30),
+            read_frame_into(&mut reader, &mut bytes),
+        )
+        .await
+        .map_err(io::Error::other)??;
+        let m = wire::decode(&bytes).map_err(|_| invalid("peer frame"))?;
+        let (lane, message) = local_message(m, c.lanes);
         // Same owner selection as client admission; sender identity is bound
         // by handshake. Bounded ingress drops remain explicitly counted.
-        match workers[lane as usize%workers.len()].try_send(LaneWork::Event(lane,Box::new(Event::Peer(sender,message)))) {
-            Ok(())=>{},
-            Err(mpsc::error::TrySendError::Full(_))=>{metrics.dropped.fetch_add(1,Ordering::Relaxed);},
-            Err(mpsc::error::TrySendError::Closed(_))=>return Err(invalid("lane worker stopped")),
+        match workers[lane as usize % workers.len()].try_send(LaneWork::Event(
+            lane,
+            Box::new(Event::Peer(sender, message)),
+        )) {
+            Ok(()) => {}
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                metrics.dropped.fetch_add(1, Ordering::Relaxed);
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => {
+                return Err(invalid("lane worker stopped"));
+            }
         }
     }
 }
-async fn client_connection(mut s: TcpStream, tx: mpsc::Sender<Input>) -> io::Result<()> {
+async fn client_connection(s: TcpStream, tx: mpsc::Sender<Input>) -> io::Result<()> {
     s.set_nodelay(true)?;
-    let mut s=BufReader::with_capacity(8192,s);
-    let mut bytes=Vec::with_capacity(MAX_FRAME);
+    let mut s = BufReader::with_capacity(8192, s);
+    let mut bytes = Vec::with_capacity(MAX_FRAME);
     loop {
         // Legacy single request frames remain valid. A batch header is a
         // three-byte payload: tag 6, big-endian u16 count. It is followed by
         // count ordinary request frames. Bound and validate before admission.
-        timeout(Duration::from_secs(30), read_frame_into(&mut s,&mut bytes))
+        timeout(Duration::from_secs(30), read_frame_into(&mut s, &mut bytes))
             .await
             .map_err(io::Error::other)??;
         let mut requests = Vec::new();
@@ -238,7 +257,7 @@ async fn client_connection(mut s: TcpStream, tx: mpsc::Sender<Input>) -> io::Res
             }
             timeout(IO_TIMEOUT, async {
                 for _ in 0..count {
-                    read_frame_into(&mut s,&mut bytes).await?;
+                    read_frame_into(&mut s, &mut bytes).await?;
                     requests
                         .push(wire::decode_client(&bytes).map_err(|_| invalid("client request"))?);
                 }
@@ -505,11 +524,16 @@ impl LaneWorker {
                 }
                 OrderEffect::Send(peer, m) => self
                     .net
-                    .blocking_send(NetWork::Send(peer, Box::new(global_message(m, lane, self.lanes)?)))
+                    .blocking_send(NetWork::Send(
+                        peer,
+                        Box::new(global_message(m, lane, self.lanes)?),
+                    ))
                     .map_err(io::Error::other)?,
                 OrderEffect::Broadcast(m) => self
                     .net
-                    .blocking_send(NetWork::Broadcast(Box::new(global_message(m, lane, self.lanes)?)))
+                    .blocking_send(NetWork::Broadcast(Box::new(global_message(
+                        m, lane, self.lanes,
+                    )?)))
                     .map_err(io::Error::other)?,
                 OrderEffect::Lookup(_) => {}
             }
@@ -686,40 +710,58 @@ fn enqueue(
     }
     Ok(())
 }
-type PeerWriters=Vec<Option<mpsc::Sender<Arc<[u8]>>>>;
-async fn dispatch(mut outgoing:mpsc::Receiver<NetWork>,writers:Arc<PeerWriters>,metrics:Arc<Metrics>)->io::Result<()> {
-    while let Some(work)=outgoing.recv().await {
-        let (destination,message)=match work {
-            NetWork::Send(peer,m)=>(Some(peer),m),
-            NetWork::Broadcast(m)=>(None,m),
+type PeerWriters = Vec<Option<mpsc::Sender<Arc<[u8]>>>>;
+async fn dispatch(
+    mut outgoing: mpsc::Receiver<NetWork>,
+    writers: Arc<PeerWriters>,
+    metrics: Arc<Metrics>,
+) -> io::Result<()> {
+    while let Some(work) = outgoing.recv().await {
+        let (destination, message) = match work {
+            NetWork::Send(peer, m) => (Some(peer), m),
+            NetWork::Broadcast(m) => (None, m),
         };
-        let bytes=wire::encode_framed(&message);
-        let frame:Arc<[u8]>=bytes.into();
-        if let Some(peer)=destination {enqueue(&writers,peer,frame,&metrics)?;}
-        else {for i in 0..writers.len(){enqueue(&writers,PeerId(i as u16),frame.clone(),&metrics)?;}}
+        let bytes = wire::encode_framed(&message);
+        let frame: Arc<[u8]> = bytes.into();
+        if let Some(peer) = destination {
+            enqueue(&writers, peer, frame, &metrics)?;
+        } else {
+            for i in 0..writers.len() {
+                enqueue(&writers, PeerId(i as u16), frame.clone(), &metrics)?;
+            }
+        }
     }
     Err(invalid("network channel closed"))
 }
 async fn peer_service(
-    c:Arc<Cluster>,own:PeerId,tx:mpsc::Sender<Input>,
-    outgoing:Vec<mpsc::Receiver<NetWork>>,workers:Arc<LaneSenders>,
-    batch:usize,metrics:Arc<Metrics>,
-)->io::Result<()> {
-    let listener=TcpListener::bind(c.nodes[own.0 as usize].peer).await?;
-    let mut writers=Vec::new();
+    c: Arc<Cluster>,
+    own: PeerId,
+    tx: mpsc::Sender<Input>,
+    outgoing: Vec<mpsc::Receiver<NetWork>>,
+    workers: Arc<LaneSenders>,
+    batch: usize,
+    metrics: Arc<Metrics>,
+) -> io::Result<()> {
+    let listener = TcpListener::bind(c.nodes[own.0 as usize].peer).await?;
+    let mut writers = Vec::new();
     for i in 0..c.nodes.len() {
-        if i==own.0 as usize {writers.push(None);continue;}
-        let (send,recv)=mpsc::channel(QUEUE);
+        if i == own.0 as usize {
+            writers.push(None);
+            continue;
+        }
+        let (send, recv) = mpsc::channel(QUEUE);
         writers.push(Some(send));
-        tokio::spawn(peer_writer(c.clone(),own,PeerId(i as u16),recv,batch));
+        tokio::spawn(peer_writer(c.clone(), own, PeerId(i as u16), recv, batch));
     }
-    let writers=Arc::new(writers);
+    let writers = Arc::new(writers);
     // Each consensus worker has its own dispatch task/queue. Tasks may
     // execute concurrently on the peer runtime; per-lane order is preserved.
-    let mut dispatchers=tokio::task::JoinSet::new();
-    for rx in outgoing {dispatchers.spawn(dispatch(rx,writers.clone(),metrics.clone()));}
-    let slots=Arc::new(Semaphore::new(c.nodes.len()*2+8));
-    let mut tick=interval(Duration::from_millis(200));
+    let mut dispatchers = tokio::task::JoinSet::new();
+    for rx in outgoing {
+        dispatchers.spawn(dispatch(rx, writers.clone(), metrics.clone()));
+    }
+    let slots = Arc::new(Semaphore::new(c.nodes.len() * 2 + 8));
+    let mut tick = interval(Duration::from_millis(200));
     tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
     loop {
         tokio::select! {
@@ -827,7 +869,7 @@ pub async fn serve(mut c: Cluster, own: PeerId) -> io::Result<()> {
     let progress = Arc::new(Progress::default());
     let (input_tx, input_rx) = mpsc::channel(QUEUE);
     let (app_tx, app_rx) = mpsc::channel(app_window);
-    let mut outgoing=Vec::with_capacity(worker_count);
+    let mut outgoing = Vec::with_capacity(worker_count);
     let (merge_tx, merge_rx) = mpsc::channel(window + lanes as usize);
     let (fault_tx, mut fault_rx) = mpsc::channel(worker_count + 5);
     let mut workers = Vec::new();
@@ -840,7 +882,7 @@ pub async fn serve(mut c: Cluster, own: PeerId) -> io::Result<()> {
             owned.insert(lane as u16, o);
         }
         let (tx, rx) = mpsc::channel(QUEUE);
-        let (net_tx,net_rx)=mpsc::channel(QUEUE);
+        let (net_tx, net_rx) = mpsc::channel(QUEUE);
         outgoing.push(net_rx);
         workers.push(tx);
         let owner = LaneWorker {
@@ -874,7 +916,7 @@ pub async fn serve(mut c: Cluster, own: PeerId) -> io::Result<()> {
     worker("rabia-merge", fault_tx.clone(), move || {
         merger.run(merge_rx)
     })?;
-    let peer_routes=Arc::new(workers.clone());
+    let peer_routes = Arc::new(workers.clone());
     worker("rabia-router", fault_tx.clone(), move || {
         router_loop(input_rx, workers, app_tx, own, lanes, batch_size)
     })?;
@@ -883,8 +925,15 @@ pub async fn serve(mut c: Cluster, own: PeerId) -> io::Result<()> {
         io_runtime("rabia-client-io", client_workers)?.block_on(client_service(node.client, tx))
     })?;
     worker("rabia-peer", fault_tx, move || {
-        io_runtime("rabia-peer-io", peer_workers)?
-            .block_on(peer_service(c, own, input_tx, outgoing, peer_routes, peer_batch, metrics))
+        io_runtime("rabia-peer-io", peer_workers)?.block_on(peer_service(
+            c,
+            own,
+            input_tx,
+            outgoing,
+            peer_routes,
+            peer_batch,
+            metrics,
+        ))
     })?;
     Err(io::Error::other(
         fault_rx

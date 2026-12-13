@@ -42,7 +42,7 @@ fn put_value(out: &mut Vec<u8>, v: &Value) {
         }
     }
 }
-fn encode_into(out: &mut Vec<u8>,m:&PeerMessage) {
+fn encode_into(out: &mut Vec<u8>, m: &PeerMessage) {
     match m {
         PeerMessage::Request(c) => {
             out.push(0);
@@ -84,17 +84,17 @@ fn encode_into(out: &mut Vec<u8>,m:&PeerMessage) {
         }
     }
 }
-pub fn encode(m:PeerMessage)->Vec<u8>{
-    let mut out=Vec::with_capacity(MAX_FRAME);
-    encode_into(&mut out,&m);
+pub fn encode(m: PeerMessage) -> Vec<u8> {
+    let mut out = Vec::with_capacity(MAX_FRAME);
+    encode_into(&mut out, &m);
     out
 }
 /// Encode directly into the framed buffer; no intermediate payload copy.
-pub(crate) fn encode_framed(m:&PeerMessage)->Vec<u8>{
-    let mut out=Vec::with_capacity(MAX_FRAME+2);
-    out.extend_from_slice(&[0,0]);
-    encode_into(&mut out,m);
-    let len=(out.len()-2) as u16;
+pub(crate) fn encode_framed(m: &PeerMessage) -> Vec<u8> {
+    let mut out = Vec::with_capacity(MAX_FRAME + 2);
+    out.extend_from_slice(&[0, 0]);
+    encode_into(&mut out, m);
+    let len = (out.len() - 2) as u16;
     out[..2].copy_from_slice(&len.to_be_bytes());
     out
 }
@@ -249,20 +249,47 @@ mod framing_tests {
     use super::*;
     #[test]
     fn direct_framing_matches_existing_codec() {
-        let c=Command::sample(17);
+        let c = Command::sample(17);
         for m in [
             PeerMessage::Request(c),
-            PeerMessage::Consensus{slot:Slot(5),message:Message::Proposal(c)},
-            PeerMessage::Consensus{slot:Slot(5),message:Message::State{phase:Phase(2),value:Value::Command(c)}},
-            PeerMessage::Consensus{slot:Slot(5),message:Message::Vote{phase:Phase(2),vote:Vote::Unknown}},
-            PeerMessage::Consensus{slot:Slot(5),message:Message::Vote{phase:Phase(2),vote:Vote::Known(Value::Command(c))}},
-            PeerMessage::Decision{slot:Slot(5),value:Value::Empty},
-            PeerMessage::CatchUp{from:Slot(5)},
+            PeerMessage::Consensus {
+                slot: Slot(5),
+                message: Message::Proposal(c),
+            },
+            PeerMessage::Consensus {
+                slot: Slot(5),
+                message: Message::State {
+                    phase: Phase(2),
+                    value: Value::Command(c),
+                },
+            },
+            PeerMessage::Consensus {
+                slot: Slot(5),
+                message: Message::Vote {
+                    phase: Phase(2),
+                    vote: Vote::Unknown,
+                },
+            },
+            PeerMessage::Consensus {
+                slot: Slot(5),
+                message: Message::Vote {
+                    phase: Phase(2),
+                    vote: Vote::Known(Value::Command(c)),
+                },
+            },
+            PeerMessage::Decision {
+                slot: Slot(5),
+                value: Value::Empty,
+            },
+            PeerMessage::CatchUp { from: Slot(5) },
         ] {
-            let bytes=encode_framed(&m);
-            assert_eq!(u16::from_be_bytes([bytes[0],bytes[1]]) as usize,bytes.len()-2);
-            assert_eq!(&bytes[2..],encode(m));
-            assert_eq!(decode(&bytes[2..]),Ok(m));
+            let bytes = encode_framed(&m);
+            assert_eq!(
+                u16::from_be_bytes([bytes[0], bytes[1]]) as usize,
+                bytes.len() - 2
+            );
+            assert_eq!(&bytes[2..], encode(m));
+            assert_eq!(decode(&bytes[2..]), Ok(m));
         }
     }
 }

@@ -1,8 +1,8 @@
 //! Verified sequential KV storage and indexed request deduplication.
 //! The request index uses standard vstd HashMap specifications.
 //! Tombstones preserve key uniqueness; space is O(distinct keys).
-use vstd::prelude::*;
 use std::collections::HashMap;
+use vstd::prelude::*;
 
 verus! {
 
