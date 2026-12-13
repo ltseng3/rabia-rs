@@ -1,8 +1,14 @@
 //! Single-owner, sans-I/O, one-active-slot SMR prototype.
 //! This module is tested but NOT yet mechanically refined to the V2 theorem.
 //! Peer messages must have authentic origin; process restart is forbidden.
+use crate::batch::{self, BatchLedger};
+use crate::request::{Request, RequestId, Response};
+use crate::{
     Command, Config, Effect as CoreEffect, Envelope, MAX_BATCH, Message, PeerId, Phase, Replica,
     Slot, Status, Value,
+};
+use std::collections::BTreeMap;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PeerMessage {
     Request(Command),
@@ -104,9 +110,15 @@ impl Engine {
         if !(1..=MAX_BATCH).contains(&size) || !self.ledger.is_empty() || self.active.is_some() {
             return Err(Error::InvalidCommand);
         }
+        self.batch_size = size;
+        Ok(())
+    }
     pub fn stats(&self) -> Stats {
         self.stats
     }
+
+    pub fn new(config: Config, id: PeerId, seed: u64, limits: Limits) -> Result<Self, Error> {
+        if id.0 >= config.replicas() {
             return Err(Error::InvalidPeer);
         }
         if limits.max_log == 0 || limits.max_pending == 0 || limits.max_deferred == 0 {
@@ -179,9 +191,15 @@ impl Engine {
             let cap = self.limits.max_log.saturating_add(self.limits.max_pending);
             if self.known.len() >= cap {
                 return Err(Error::Capacity);
+            }
+            self.known.insert(key, c);
+        }
         if requests.iter().any(|r| !self.ledger.has_completed(r.id))
             && !self.pending.contains_key(&key)
         {
+            if self.pending.len() >= self.limits.max_pending {
+                return Err(Error::Capacity);
+            }
             self.pending.insert(key, c);
         }
         Ok(())
@@ -293,9 +311,15 @@ impl Engine {
                 }
             }
         }
+        Ok(())
+    }
+    fn admit_group(&mut self, requests: Vec<Request>, out: &mut Vec<Effect>) -> Result<(), Error> {
         if requests.is_empty() || requests.len() > 64 {
             return Err(Error::InvalidCommand);
         }
+        let mut fresh = Vec::new();
+        for r in requests {
+            if let Some(result) = self.ledger.completed(r) {
                 out.push(Effect::Reply(r.id, result));
             } else {
                 // Do not mutate a previously disseminated batch. Retries
@@ -349,6 +373,9 @@ impl Engine {
                     let r = self.active.as_mut().ok_or(Error::Failed)?;
                     work.extend(r.coin(phase, bit)?.effects);
                 }
+                CoreEffect::Decide(value) => {
+                    let phase = self.active.as_ref().ok_or(Error::Failed)?.phase().0;
+                    self.stats.local_decisions = self.stats.local_decisions.saturating_add(1);
                     self.stats.local_phases = self
                         .stats
                         .local_phases
@@ -358,7 +385,11 @@ impl Engine {
                     } else {
                         self.stats.local_slow = self.stats.local_slow.saturating_add(1);
                     }
+                    self.finish(value, false, out)?;
                 }
+            }
+        }
+        Ok(())
     }
     fn finish(&mut self, value: Value, announce: bool, out: &mut Vec<Effect>) -> Result<(), Error> {
         if self.ledger.len() >= self.limits.max_log {
@@ -378,18 +409,39 @@ impl Engine {
         }
         if let Value::Command(c) = value {
             self.remember(c)?;
+            let reqs = self.validate(c)?;
+            self.stats.nonempty = self.stats.nonempty.saturating_add(1);
+            self.stats.batch_entries = self.stats.batch_entries.saturating_add(reqs.len() as u64);
+        } else {
+            self.stats.empty = self.stats.empty.saturating_add(1);
+        }
+        let before = self.ledger.completed_count();
         let replies = self
             .ledger
             .commit(slot.0, value)
             .map_err(|_| Error::InvalidCommand)?;
+        let added = self.ledger.completed_count() - before;
+        self.stats.new_requests = self.stats.new_requests.saturating_add(added as u64);
+        self.stats.installed = self.stats.installed.saturating_add(1);
         if announce {
             self.stats.learned = self.stats.learned.saturating_add(1);
         }
+        if !replies.is_empty() {
+            // Drop a batch only when ALL its request IDs are completed.
+            // Partial overlap must not discard outstanding operations.
+            let ids: std::collections::BTreeSet<_> = replies.iter().map(|(id, _)| *id).collect();
+            self.pending.retain(|_, c| {
+                let rs = batch::requests(*c).expect("validated pending batch");
                 !rs.iter().any(|r| ids.contains(&r.id))
                     || !rs.iter().all(|r| self.ledger.has_completed(r.id))
+            });
+        }
         for (id, result) in replies {
             out.push(Effect::Reply(id, result));
         }
+        self.active = None;
+        self.sent.clear();
+        self.deferred.retain(|(_, s, _)| s.0 > slot.0);
         out.push(Effect::Broadcast(PeerMessage::Decision { slot, value }));
         Ok(())
     }

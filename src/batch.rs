@@ -82,11 +82,17 @@ impl BatchLedger {
     pub fn completed_count(&self) -> usize {
         self.machine.completed_count()
     }
+    pub fn has_completed(&self, id: RequestId) -> bool {
+        self.machine.has_completed(id)
+    }
     pub fn commit(
         &mut self,
         slot: u64,
         value: Value,
     ) -> Result<Vec<(RequestId, Response)>, BatchError> {
+        if slot != self.log.len() as u64 {
+            return Err(BatchError::WrongSlot);
+        }
         let mut replies = Vec::new();
         if let Value::Command(c) = value {
             let requests = requests(c).ok_or(BatchError::Invalid)?;

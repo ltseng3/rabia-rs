@@ -320,12 +320,21 @@ pub async fn serve(c: Cluster, own: PeerId) -> io::Result<()> {
         .ok_or(invalid("local ID"))?
         .clone();
     let config = Config::new(c.nodes.len() as u16).map_err(io::Error::other)?;
+    let mut engine =
+        Engine::new(config, own, c.seed, Limits::default()).map_err(io::Error::other)?;
+    let batch_size = match std::env::var("RABIA_CONSENSUS_BATCH") {
         Ok(v) => v
             .parse::<usize>()
             .map_err(|_| invalid("RABIA_CONSENSUS_BATCH"))?,
+        Err(std::env::VarError::NotPresent) => 1,
+        Err(_) => return Err(invalid("RABIA_CONSENSUS_BATCH")),
+    };
     engine
         .set_batch_size(batch_size)
         .map_err(io::Error::other)?;
+    let report_stats = std::env::var_os("RABIA_STATS").is_some_and(|v| v == "1");
+    let mut last_stats = std::time::Instant::now();
+    let c = Arc::new(c);
     let peer_listener = TcpListener::bind(node.peer).await?;
     let client_listener = TcpListener::bind(node.client).await?;
     let (tx, mut rx) = mpsc::channel(QUEUE);

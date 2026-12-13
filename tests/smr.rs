@@ -202,9 +202,15 @@ fn delayed_replica_catches_up_without_restarting() {
     c.assert_prefix();
 }
 
+#[test]
+fn batch_is_one_slot_and_replay_is_per_request() {
+    let mut c = Cluster::new();
     for node in &mut c.nodes {
         node.set_batch_size(32).unwrap();
     }
+    let put = request(1, Operation::Put { key: 7, value: 10 });
+    let get = request(2, Operation::Get { key: 7 });
+    let del = request(3, Operation::Delete { key: 7 });
     c.event(0, Event::ClientBatch(vec![put, get, del, put]));
     c.run();
     c.assert_prefix();
@@ -221,6 +227,9 @@ fn delayed_replica_catches_up_without_restarting() {
     assert!(c.nodes.iter().all(|n| n.log().len() == 1));
     assert!(c.replies.contains(&(1, get.id, Response::Value(Some(10)))));
 }
+
+#[test]
+fn full_batch_codec_rejects_truncation_and_preserves_tail() {
     let reqs: Vec<_> = (0..32)
         .map(|i| {
             request(
@@ -232,8 +241,13 @@ fn delayed_replica_catches_up_without_restarting() {
             )
         })
         .collect();
+    let c = rabia_rs::batch::build(&reqs, PeerId(1), 0).unwrap();
     let msg = PeerMessage::Decision {
         slot: Slot(1),
         value: Value::Command(c),
     };
+    let bytes = encode(msg);
+    assert_eq!(decode(&bytes), Ok(msg));
+    assert_eq!(rabia_rs::batch::requests(c), Some(reqs));
     assert!(decode(&bytes[..bytes.len() - 1]).is_err());
+}
