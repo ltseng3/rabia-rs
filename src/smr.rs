@@ -207,7 +207,7 @@ impl Orderer {
         }
         Ok(())
     }
-    fn handle(&mut self, event: Event, out: &mut Vec<Effect>) -> Result<(), Error> {
+    fn handle(&mut self, event: Event, out: &mut Vec<OrderEffect>) -> Result<(), Error> {
         match event {
             Event::Client(r) => self.admit_group(vec![r], out)?,
             Event::ClientBatch(requests) => self.admit_group(requests, out)?,
@@ -314,7 +314,7 @@ impl Orderer {
         }
         Ok(())
     }
-    fn admit_group(&mut self, requests: Vec<Request>, out: &mut Vec<Effect>) -> Result<(), Error> {
+    fn admit_group(&mut self, requests: Vec<Request>, out: &mut Vec<OrderEffect>) -> Result<(), Error> {
         if requests.is_empty() || requests.len() > 64 {
             return Err(Error::InvalidCommand);
         }
@@ -336,7 +336,7 @@ impl Orderer {
         }
         Ok(())
     }
-    fn start(&mut self, fallback: Option<Command>, out: &mut Vec<Effect>) -> Result<(), Error> {
+    fn start(&mut self, fallback: Option<Command>, out: &mut Vec<OrderEffect>) -> Result<(), Error> {
         if self.active.is_some() {
             return Ok(());
         }
@@ -355,7 +355,7 @@ impl Orderer {
         &mut self,
         slot: Slot,
         effects: Vec<CoreEffect>,
-        out: &mut Vec<Effect>,
+        out: &mut Vec<OrderEffect>,
     ) -> Result<(), Error> {
         // A one-node instance may emit several effects in one call.
         let mut work: std::collections::VecDeque<_> = effects.into();
@@ -392,7 +392,7 @@ impl Orderer {
         }
         Ok(())
     }
-    fn finish(&mut self, value: Value, announce: bool, out: &mut Vec<Effect>) -> Result<(), Error> {
+    fn finish(&mut self, value: Value, announce: bool, out: &mut Vec<OrderEffect>) -> Result<(), Error> {
         if self.log.len() >= self.limits.max_log {
             return Err(Error::Capacity);
         }
@@ -445,7 +445,7 @@ impl Orderer {
         out.push(OrderEffect::Broadcast(PeerMessage::Decision { slot, value }));
         Ok(())
     }
-    fn pump(&mut self, out: &mut Vec<Effect>) -> Result<(), Error> {
+    fn pump(&mut self, out: &mut Vec<OrderEffect>) -> Result<(), Error> {
         // Iterate while progress is made; never spin on a future-phase event.
         loop {
             if let Some(v) = self.future.remove(&self.next_slot().0) {
