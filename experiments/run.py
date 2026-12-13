@@ -312,6 +312,15 @@ def run_case(remote,topo,case,remote_dir,output,inventory,tolerance):
                     w=csv.DictWriter(f,fieldnames=fields);w.writeheader();w.writerows(protocol)
             summary=summarize(case,records,{n:c for n,(_,c) in plan.items()},trial_id)
             summary["reported_drops"]=sum(drops.values())
+            r0=[s for s in protocol if s["node"]==topo.replicas[0]]
+            if r0 and all(k in r0[-1] for k in ("installed","empty","batch_entries","nonempty","local_fast","local_decisions","peak_buffered","merged","applied")):
+                s=r0[-1]
+                summary.update(sampled_r0_slots=s.get("installed",0),
+                    sampled_r0_empty_pct=100*s.get("empty",0)/max(1,s.get("installed",0)),
+                    sampled_r0_mean_batch=s.get("batch_entries",0)/max(1,s.get("nonempty",0)),
+                    sampled_r0_local_fast_pct=100*s.get("local_fast",0)/max(1,s.get("local_decisions",0)),
+                    sampled_r0_peak_buffered=s.get("peak_buffered",0),
+                    sampled_r0_merged=s.get("merged",0),sampled_r0_applied=s.get("applied",0))
             manifest["reported_drops_by_node"]=drops
             manifest["summary"]=summary
         except Exception as exc:
@@ -393,7 +402,9 @@ def main():
     hashes=dict(parallel(tuple(topo.by_id(n) for n in topo.replicas),build))
     (output/"binary-hashes.json").write_text(json.dumps(hashes,indent=2)+"\n")
     fields=list(plan[0])+["status","completed","ops_per_second","p50_ms","p95_ms","p99_ms","late","reads","writes",
-                         "min_client_ops_s","max_client_ops_s","max_client_cpu_seconds","max_start_late_ms","max_drain_ms","reported_drops","error"]
+                         "min_client_ops_s","max_client_ops_s","max_client_cpu_seconds","max_start_late_ms","max_drain_ms","reported_drops","sampled_r0_slots","sampled_r0_empty_pct",
+                         "sampled_r0_mean_batch","sampled_r0_local_fast_pct","sampled_r0_peak_buffered",
+                         "sampled_r0_merged","sampled_r0_applied","error"]
     failures=0
     with (output/"summary.csv").open("w",newline="") as f:
         w=csv.DictWriter(f,fieldnames=fields);w.writeheader();f.flush()
