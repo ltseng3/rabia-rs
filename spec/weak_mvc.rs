@@ -36,7 +36,7 @@ pub open spec fn sub(received: Row, sent: Row) -> bool {
 }
 
 pub open spec fn locked(r: Row, v: int) -> bool {
-    forall|i: int| 0 <= i < r.len() && #[trigger] r[i].is_some()
+    forall|i: int| 0 <= i < r.len() && (#[trigger] r[i]).is_some()
         ==> r[i] == Some(v)
 }
 
@@ -249,6 +249,13 @@ proof fn locked_count(r: Row, v: int)
     } else { reveal(count); reveal(present); }
 }
 
+proof fn locked_at(r: Row, i: int, v: int)
+    requires locked(r,v), 0 <= i < r.len(), r[i].is_some()
+    ensures r[i] == Some(v)
+{
+    reveal(locked);
+}
+
 proof fn locked_sub(a: Row,b: Row,v: int)
     requires sub(a,b), locked(b,v)
     ensures locked(a,v)
@@ -359,8 +366,8 @@ proof fn locked_votes(p:Phase,n:int,v:int)
         if count(r,1-v)>0 {
             count_witness(r,1-v);
             let j=choose|j:int|0 <= j < r.len() && #[trigger] r[j]==Some(1-v);
-            assert(r[j].is_some());
-            assert(r[j]==Some(v)); assert(false);
+            locked_at(r,j,v);
+            assert(false);
         }
         count_bounds(r,1-v);
         assert(p.votes[i]==Some(vote_rule(r,n)));
@@ -379,8 +386,8 @@ proof fn locked_decisions(p:Phase,n:int,v:int)
         if count(r,1-v)>0 {
             count_witness(r,1-v);
             let j=choose|j:int|0 <= j < r.len() && #[trigger] r[j]==Some(1-v);
-            assert(r[j].is_some());
-            assert(r[j]==Some(v)); assert(false);
+            locked_at(r,j,v);
+            assert(false);
         }
         count_bounds(r,1-v);
         assert(p.decisions[i]==decide_rule(r,n));
@@ -478,8 +485,8 @@ pub proof fn binary_validity(h:History,p:int,i:int,v:int)
         }
         propagate_lock(h,0,p,1-v);
         assert(phase_ok(h.phases[p],h.n)); locked_decisions(h.phases[p],h.n,1-v);
-        assert(h.phases[p].decisions[i].is_some());
-        assert(h.phases[p].decisions[i]==Some(1-v));
+        assert(h.phases[p].decisions.len() == h.n);
+        locked_at(h.phases[p].decisions,i,1-v);
         assert(false);
     }
 }
@@ -500,8 +507,8 @@ pub proof fn accept_has_majority(h:History,p:int,i:int)
         }
         propagate_lock(h,0,p,0);
         assert(phase_ok(h.phases[p],h.n)); locked_decisions(h.phases[p],h.n,0);
-        assert(h.phases[p].decisions[i].is_some());
-        assert(h.phases[p].decisions[i]==Some(0));
+        assert(h.phases[p].decisions.len() == h.n);
+        locked_at(h.phases[p].decisions,i,0);
         assert(false);
     }
 }
