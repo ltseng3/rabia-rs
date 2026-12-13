@@ -141,9 +141,184 @@ impl Store {
         result
     }
 }
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub struct RequestId {
+    pub client:u64,
+    pub sequence:u64,
+}
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Operation {
+    Get{key:u32},
+    Put{key:u32,value:u64},
+    Delete{key:u32},
+}
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Request {
+    pub id:RequestId,
+    pub operation:Operation,
+}
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Response {
+    Value(Option<u64>),
+    IdConflict,
+}
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Applied {
+    pub request:Request,
+    pub response:Response,
+}
+pub open spec fn response_for(s:Seq<Cell>,op:Operation)->Response {
+    match op {
+        Operation::Get{key}|Operation::Put{key,..}|Operation::Delete{key}=>Response::Value(lookup(s,key)),
+    }
+}
+pub open spec fn next_value(s:Seq<Cell>,op:Operation,key:u32)->Option<u64> {
+    match op {
+        Operation::Put{key:k,value} if key==k=>Some(value),
+        Operation::Delete{key:k} if key==k=>None,
+        _=>lookup(s,key),
+    }
+}
+pub open spec fn same_request_id(a:RequestId,b:RequestId)->bool {a==b}
+fn id_eq(a:RequestId,b:RequestId)->(r:bool)
+    ensures r==(a==b)
+{a.client==b.client && a.sequence==b.sequence}
+fn op_eq(a:Operation,b:Operation)->(r:bool)
+    ensures r==(a==b)
+{
+    match (a,b) {
+        (Operation::Get{key:a},Operation::Get{key:b})=>a==b,
+        (Operation::Put{key:a,value:x},Operation::Put{key:b,value:y})=>a==b && x==y,
+        (Operation::Delete{key:a},Operation::Delete{key:b})=>a==b,
+        _=>false,
+    }
+}
+pub open spec fn unique_ids(s:Seq<Applied>)->bool {
+    forall|i:int,j:int|0<=i<s.len() && 0<=j<s.len()
+        && (#[trigger] s[i]).request.id==(#[trigger] s[j]).request.id ==> i==j
+}
+pub open spec fn has_id(s:Seq<Applied>,id:RequestId)->bool {
+    exists|i:int|0<=i<s.len() && (#[trigger] s[i]).request.id==id
+}
+pub open spec fn cached(s:Seq<Applied>,req:Request)->Option<Response> {
+    if has_id(s,req.id) {
+        let i=choose|i:int|0<=i<s.len() && (#[trigger] s[i]).request.id==req.id;
+        Some(if s[i].request.operation==req.operation {s[i].response} else {Response::IdConflict})
+    } else {None}
+}
+proof fn cached_at(s:Seq<Applied>,r:Request,i:int)
+    requires unique_ids(s),0<=i<s.len(),s[i].request.id==r.id
+    ensures cached(s,r)==Some(if s[i].request.operation==r.operation {s[i].response} else {Response::IdConflict})
+{
+    assert(has_id(s,r.id));
+    let j=choose|j:int|0<=j<s.len() && (#[trigger] s[j]).request.id==r.id;
+    assert(i==j);
+}
+
+/// Actual sequential application and deduplication kernel. Cache entries
+/// persist for the lifetime of this in-memory cluster. No cache GC yet.
+pub struct Machine {
+    store:Store,
+    applied:Vec<Applied>,
+}
+impl Machine {
+    pub closed spec fn state(&self)->Seq<Cell> {self.store.view()}
+    pub closed spec fn history(&self)->Seq<Applied> {self.applied@}
+    pub closed spec fn wf(&self)->bool {self.store.wf() && unique_ids(self.history())}
+    pub fn new()->(r:Self)
+        ensures r.wf(),r.state().len()==0,r.history().len()==0
+    {Self{store:Store::new(),applied:Vec::new()}}
+    fn find(&self,id:RequestId)->(r:Option<usize>)
+        ensures match r {
+            Some(i)=>i<self.history().len() && self.history()[i as int].request.id==id,
+            None=>!has_id(self.history(),id),
+        }
+    {
+        let mut i=0usize;
+        while i<self.applied.len()
+            invariant i<=self.applied.len(),
+                forall|j:int|0<=j<i ==> (#[trigger] self.history()[j]).request.id!=id
+            decreases self.applied.len()-i
+        {
+            if id_eq(self.applied[i].request.id,id) {return Some(i);}
+            i+=1;
+        }
+        None
+    }
+    pub fn completed(&self,req:Request)->(r:Option<Response>)
+        requires self.wf()
+        ensures r==cached(self.history(),req)
+    {
+        match self.find(req.id) {
+            Some(i)=>{
+                proof {cached_at(self.history(),req,i as int);}
+                let e=self.applied[i];
+                Some(if op_eq(e.request.operation,req.operation) {e.response}else{Response::IdConflict})
+            },
+            None=>None,
+        }
+    }
+    pub fn has_completed(&self,id:RequestId)->(r:bool)
+        ensures r==has_id(self.history(),id)
+    {self.find(id).is_some()}
+    pub fn get(&self,k:u32)->(r:Option<u64>)
+        requires self.wf()
+        ensures r==lookup(self.state(),k)
+    {self.store.get(k)}
+
+    pub fn execute(&mut self,req:Request)->(r:Response)
+        requires old(self).wf()
+        ensures final(self).wf(),
+            if has_id(old(self).history(),req.id) {
+                Some(r)==cached(old(self).history(),req)
+                && final(self).state()==old(self).state()
+                && final(self).history()==old(self).history()
+            } else {
+                r==response_for(old(self).state(),req.operation)
+                && final(self).history()==old(self).history().push(Applied{request:req,response:r})
+                && forall|k:u32| #[trigger] lookup(final(self).state(),k)==next_value(old(self).state(),req.operation,k)
+            }
+    {
+        if let Some(r)=self.completed(req) {return r;}
+        let result=Response::Value(match req.operation {
+            Operation::Get{key}=>self.store.get(key),
+            Operation::Put{key,value}=>self.store.write(key,Some(value)),
+            Operation::Delete{key}=>self.store.write(key,None),
+        });
+        let ghost old_history=self.history();
+        self.applied.push(Applied{request:req,response:result});
+        proof {
+            assert(!has_id(old_history,req.id));
+            let h=self.history();
+            assert forall|i:int,j:int|0<=i<h.len() && 0<=j<h.len()
+                && (#[trigger] h[i]).request.id==(#[trigger] h[j]).request.id implies i==j by {
+                if i==old_history.len() && j<old_history.len() {
+                    assert(old_history[j].request.id==req.id);
+                    assert(has_id(old_history,req.id));
+                    assert(false);
+                } else if j==old_history.len() && i<old_history.len() {
+                    assert(old_history[i].request.id==req.id);
+                    assert(has_id(old_history,req.id));
+                    assert(false);
+                } else if i<old_history.len() && j<old_history.len() {
+                    assert(old_history[i].request.id==old_history[j].request.id);
+                }
+            }
+        }
+        result
+    }
+}
+
 } // verus!
 
 impl Default for Store {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Default for Machine {
     fn default() -> Self {
         Self::new()
     }

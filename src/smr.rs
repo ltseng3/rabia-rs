@@ -1,8 +1,8 @@
 //! Single-owner, sans-I/O, one-active-slot SMR prototype.
 //! This module is tested but NOT yet mechanically refined to the V2 theorem.
 //! Peer messages must have authentic origin; process restart is forbidden.
-use crate::kv::Store;
-use crate::request::{Request, RequestId, Response, Operation, request_of};
+use crate::kv::Machine;
+use crate::request::{Request, RequestId, Response, request_of};
 use crate::{Command, Config, Effect as CoreEffect, Envelope, Message, PeerId, Phase, Replica, Slot, Status, Value};
 use std::collections::BTreeMap;
 
@@ -64,8 +64,7 @@ pub struct Engine {
     proxy_seq: u64,
     pending: BTreeMap<(u64,u16),Command>,
     known: BTreeMap<(u64,u16),Command>,
-    applied: BTreeMap<RequestId,(Operation,Response)>,
-    store: Store,
+    machine: Machine,
     log: Vec<Value>,
     active: Option<Replica>,
     deferred: Vec<(PeerId,Slot,Message)>,
@@ -78,13 +77,14 @@ impl Engine {
         if id.0>=config.replicas() {return Err(Error::InvalidPeer);}
         if limits.max_log==0 || limits.max_pending==0 || limits.max_deferred==0 {return Err(Error::Capacity);}
         Ok(Self{config,id,seed,limits,proxy_seq:0,pending:BTreeMap::new(),known:BTreeMap::new(),
-            applied:BTreeMap::new(),store:Store::new(),log:Vec::new(),active:None,deferred:Vec::new(),
+            machine:Machine::new(),log:Vec::new(),active:None,deferred:Vec::new(),
             future:BTreeMap::new(),failed:false})
     }
     pub fn log(&self)->&[Value] {&self.log}
     pub fn next_slot(&self)->Slot {Slot(self.log.len() as u64)}
-    pub fn local_value(&self,key:u32)->Option<u64> {self.store.get(key)}
+    pub fn local_value(&self,key:u32)->Option<u64> {self.machine.get(key)}
     pub fn failed(&self)->bool {self.failed}
+    pub fn completed(&self,r:Request)->Option<Response> {self.machine.completed(r)}
 
     /// Errors fail closed: do not dispatch partial output or restart this ID.
     pub fn step(&mut self,event:Event)->Result<Vec<Effect>,Error> {
@@ -111,7 +111,7 @@ impl Engine {
             if self.known.len()>=cap {return Err(Error::Capacity);}
             self.known.insert(key,c);
         }
-        if !self.applied.contains_key(&r.id) && !self.pending.contains_key(&key) {
+        if !self.machine.has_completed(r.id) && !self.pending.contains_key(&key) {
             if self.pending.len()>=self.limits.max_pending {return Err(Error::Capacity);}
             self.pending.insert(key,c);
         }
@@ -120,8 +120,8 @@ impl Engine {
     fn handle(&mut self,event:Event,out:&mut Vec<Effect>)->Result<(),Error> {
         match event {
             Event::Client(r)=>{
-                if let Some(&(op,result))=self.applied.get(&r.id) {
-                    out.push(Effect::Reply(r.id,if op==r.operation {result}else{Response::IdConflict}));
+                if let Some(result)=self.machine.completed(r) {
+                    out.push(Effect::Reply(r.id,result));
                 } else if let Some(c)=self.pending.values().find(|c|c.client==r.id.client && c.sequence==r.id.sequence).copied() {
                     // A conflicting outstanding ID is not acknowledged as
                     // executed. Let the agreed operation determine the result.
@@ -229,17 +229,7 @@ impl Engine {
         if let Value::Command(c)=value {
             let r=self.validate(c)?;
             self.remember(c)?;
-            let result=if let Some(&(op,result))=self.applied.get(&r.id) {
-                if op==r.operation {result}else{Response::IdConflict}
-            } else {
-                let result=Response::Value(match r.operation {
-                    Operation::Get{key}=>self.store.get(key),
-                    Operation::Put{key,value}=>self.store.write(key,Some(value)),
-                    Operation::Delete{key}=>self.store.write(key,None),
-                });
-                self.applied.insert(r.id,(r.operation,result));
-                result
-            };
+            let result=self.machine.execute(r);
             self.pending.retain(|_,p|p.client!=r.id.client || p.sequence!=r.id.sequence);
             out.push(Effect::Reply(r.id,result));
         }
