@@ -79,3 +79,30 @@ pub fn decode(bytes:&[u8])->Result<PeerMessage,DecodeError>{
     if !r.bytes.is_empty(){return Err(DecodeError::Trailing);}
     Ok(m)
 }
+
+pub fn encode_client(r:crate::request::Request)->Vec<u8>{
+    encode(PeerMessage::Request(r.command(crate::PeerId(0),0)))
+}
+pub fn decode_client(bytes:&[u8])->Result<crate::request::Request,DecodeError>{
+    match decode(bytes)? {
+        PeerMessage::Request(c) if c.proxy==0 && c.proxy_sequence==0=>request_of(c).ok_or(DecodeError::Invalid),
+        _=>Err(DecodeError::Invalid),
+    }
+}
+pub fn encode_response(r:crate::request::Response)->Vec<u8>{
+    use crate::request::Response;
+    match r {
+        Response::Value(None)=>vec![0],
+        Response::Value(Some(v))=>{let mut b=vec![1];b.extend(v.to_be_bytes());b},
+        Response::IdConflict=>vec![2],
+    }
+}
+pub fn decode_response(bytes:&[u8])->Result<crate::request::Response,DecodeError>{
+    use crate::request::Response;
+    match bytes {
+        [0]=>Ok(Response::Value(None)),
+        [2]=>Ok(Response::IdConflict),
+        [1, rest @ ..] if rest.len()==8=>Ok(Response::Value(Some(u64::from_be_bytes(rest.try_into().map_err(|_|DecodeError::Invalid)?)))),
+        _=>Err(DecodeError::Invalid),
+    }
+}

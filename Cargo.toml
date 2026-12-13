@@ -12,6 +12,8 @@ path = "src/lib.rs"
 [dependencies]
 vstd = { git = "https://github.com/verus-lang/verus.git", rev = "7d829946231d6413a398f6e4160cdfe951261dad" }
 
+tokio = { version = "=1.48.0", features = ["rt-multi-thread", "net", "io-util", "sync", "time", "macros"] }
+
 [lints.rust]
 unsafe_code = "forbid"
 

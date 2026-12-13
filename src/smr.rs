@@ -67,6 +67,7 @@ pub struct Engine {
     machine: Machine,
     log: Vec<Value>,
     active: Option<Replica>,
+    sent: Vec<Message>,
     deferred: Vec<(PeerId,Slot,Message)>,
     future: BTreeMap<u64,Value>,
     failed: bool,
@@ -77,7 +78,7 @@ impl Engine {
         if id.0>=config.replicas() {return Err(Error::InvalidPeer);}
         if limits.max_log==0 || limits.max_pending==0 || limits.max_deferred==0 {return Err(Error::Capacity);}
         Ok(Self{config,id,seed,limits,proxy_seq:0,pending:BTreeMap::new(),known:BTreeMap::new(),
-            machine:Machine::new(),log:Vec::new(),active:None,deferred:Vec::new(),
+            machine:Machine::new(),log:Vec::new(),active:None,sent:Vec::new(),deferred:Vec::new(),
             future:BTreeMap::new(),failed:false})
     }
     pub fn log(&self)->&[Value] {&self.log}
@@ -142,15 +143,16 @@ impl Engine {
                             out.push(Effect::Send(sender,PeerMessage::Decision{slot,value:self.log[slot.0 as usize]}));
                         } else {
                             if let Message::Proposal(c)=message {self.remember(c)?;}
-                            if slot==self.next_slot() && self.active.is_none() {
-                                if let Message::Proposal(c)=message {
+                            if slot==self.next_slot() && self.active.is_none()
+                                && let Message::Proposal(c)=message {
                                     // Idle join: a real peer proposal can supply the
                                     // command even if already executed (dedup no-op).
                                     self.start(Some(c),out)?;
-                                }
                             }
-                            if self.deferred.len()>=self.limits.max_deferred {return Err(Error::Capacity);}
-                            if !self.deferred.contains(&(sender,slot,message)) {self.deferred.push((sender,slot,message));}
+                            if !self.deferred.contains(&(sender,slot,message)) {
+                                if self.deferred.len()>=self.limits.max_deferred {return Err(Error::Capacity);}
+                                self.deferred.push((sender,slot,message));
+                            }
                         }
                     }
                     PeerMessage::Decision{slot,value}=>{
@@ -179,6 +181,8 @@ impl Engine {
             }
             Event::Tick=>{
                 out.push(Effect::Broadcast(PeerMessage::CatchUp{from:self.next_slot()}));
+                let slot=self.next_slot();
+                for &message in &self.sent {out.push(Effect::Broadcast(PeerMessage::Consensus{slot,message}));}
                 // Re-disseminate a bounded prefix of pending requests.
                 for &c in self.pending.values().take(32) {out.push(Effect::Broadcast(PeerMessage::Request(c)));}
             }
@@ -208,7 +212,11 @@ impl Engine {
         let mut work:std::collections::VecDeque<_>=effects.into();
         while let Some(e)=work.pop_front() {
             match e {
-                CoreEffect::Broadcast(message)=>out.push(Effect::Broadcast(PeerMessage::Consensus{slot,message})),
+                CoreEffect::Broadcast(message)=>{
+                    if self.sent.len()>=self.limits.max_deferred {return Err(Error::Capacity);}
+                    self.sent.push(message);
+                    out.push(Effect::Broadcast(PeerMessage::Consensus{slot,message}));
+                },
                 CoreEffect::RequestCoin(phase)=>{
                     let bit=coin(self.seed,slot,phase);
                     let r=self.active.as_mut().ok_or(Error::Failed)?;
@@ -222,8 +230,8 @@ impl Engine {
     fn finish(&mut self,value:Value,announce:bool,out:&mut Vec<Effect>)->Result<(),Error> {
         if self.log.len()>=self.limits.max_log {return Err(Error::Capacity);}
         let slot=self.next_slot();
-        if let Some(r)=&self.active {
-            if let Some(d)=r.decision() && d!=value {return Err(Error::ConflictingDecision);}
+        if let Some(r)=&self.active && let Some(d)=r.decision() && d!=value {
+            return Err(Error::ConflictingDecision);
         }
         if let Some(v)=self.future.remove(&slot.0) && v!=value {return Err(Error::ConflictingDecision);}
         if let Value::Command(c)=value {
@@ -235,6 +243,7 @@ impl Engine {
         }
         self.log.push(value);
         self.active=None;
+        self.sent.clear();
         self.deferred.retain(|(_,s,_)|s.0>slot.0);
         if announce {out.push(Effect::Broadcast(PeerMessage::Decision{slot,value}));}
         Ok(())
