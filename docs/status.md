@@ -14,6 +14,8 @@
 - Third CI run: same result. [Run 49150673551](https://github.com/ltseng3/rabia-rs/actions/runs/49150673551).
 - Fourth attempt: isolate state_vote_evidence and adjust only the quantifier trigger. [Run 49150986726](https://github.com/ltseng3/rabia-rs/actions/runs/49150986726). 28 verified, 1 error; vote_support fixed; remaining error is locked_decisions (opposite-vote witness).
 
-- Fifth attempt: explicit Option reasoning at the locked_decisions witness. [Run 49151072872](https://github.com/ltseng3/rabia-rs/actions/runs/49151072872), commit 61981fb1a1ff4ae4d687dbc631fd54c39840efed; result pending at time of this entry.
+- Fifth attempt: explicit Option reasoning at the locked_decisions witness. [Run 49151072872](https://github.com/ltseng3/rabia-rs/actions/runs/49151072872), commit 61981fb1a1ff4ae4d687dbc631fd54c39840efed; 28 verified, 1 error in binary_validity. locked_decisions passed.
+
+- Sixth attempt: use a proved locked_at accessor for locked-row quantifier instantiation, adjust the trigger on locked (no logical change). [Run 49151159241](https://github.com/ltseng3/rabia-rs/actions/runs/49151159241), commit 346c9dca42fd18c7d189468060ac88181765c1e7; result pending at time of this entry.
 
 Neither V0 nor V1 is accepted. A successful history proof alone does not establish reachability or executable refinement. Full historical generated SMT queries/models remain in the original checkpoint archive and can be regenerated with checks/run_smt.sh. CI logs are evidence only after inspecting their results.
