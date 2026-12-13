@@ -32,7 +32,8 @@ fn emit(
                         });
                         pending.push((dst, event));
                         // Duplicated deliveries must not affect a quorum.
-                        if (seed.wrapping_add(dst as u64).wrapping_add(id as u64)).is_multiple_of(7) {
+                        if (seed.wrapping_add(dst as u64).wrapping_add(id as u64)).is_multiple_of(7)
+                        {
                             pending.push((dst, event));
                         }
                     }
@@ -79,7 +80,11 @@ fn asynchronous_schedules_preserve_decision_agreement_and_majority_provenance() 
                 .collect();
             // Some executions deliberately stop delivering messages to a node.
             // Already-emitted messages remain deliverable after a crash.
-            let crashed = if seed.is_multiple_of(4) { Some(n - 1) } else { None };
+            let crashed = if seed.is_multiple_of(4) {
+                Some(n - 1)
+            } else {
+                None
+            };
             let mut stalled = 0;
             for _ in 0..5000 {
                 if pending.is_empty() || stalled > pending.len() * 8 + 8 {

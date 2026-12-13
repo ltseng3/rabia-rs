@@ -207,10 +207,10 @@ pub proof fn coin_candidate_available(h:ValueHistory,p:int,i:int)
         h.binary.phases[p].vote_seen[i][i]==h.binary.phases[p].votes[i],
         count(h.binary.phases[p].vote_seen[i],0)==0,
         count(h.binary.phases[p].vote_seen[i],1)==0
-    ensures exists|j:int,v:int|0<=j<h.binary.n
+    ensures exists|j:int|0<=j<h.binary.n
         && #[trigger] h.binary.phases[p].state_seen[i][j]==Some(1)
-        && #[trigger] h.payload[p].states[j]==Some(v)
-        && count(h.binary.proposals,v)>=q(h.binary.n)
+        && h.payload[p].states[j].is_some()
+        && count(h.binary.proposals,h.payload[p].states[j].unwrap())>=q(h.binary.n)
 {
     let b=h.binary;
     let phase=b.phases[p];
