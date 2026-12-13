@@ -522,4 +522,80 @@ mod tests {
         }
         assert_eq!(cases, 26_365);
     }
+
+    #[test]
+    fn exhaustive_state_rows() {
+        let alphabet = [
+            None,
+            Some(Value::Empty),
+            Some(Value::Command(Command(0))),
+            Some(Value::Command(Command(1))),
+        ];
+        let mut cases = 0usize;
+        for n in 1..=5usize {
+            for mut code in 0..alphabet.len().pow(n as u32) {
+                let mut row = Vec::with_capacity(n);
+                for _ in 0..n {
+                    row.push(alphabet[code % alphabet.len()]);
+                    code /= alphabet.len();
+                }
+                let present: Vec<_> = row.iter().flatten().copied().collect();
+                let commands: Vec<_> = present
+                    .iter()
+                    .filter_map(|value| match value {
+                        Value::Command(c) => Some(*c),
+                        Value::Empty => None,
+                    })
+                    .collect();
+                for q in 0..=n + 1 {
+                    let expected = if q == 0 || present.len() != q {
+                        StateResolution::InvalidQuorum
+                    } else if commands.windows(2).any(|pair| pair[0] != pair[1]) {
+                        StateResolution::Conflict
+                    } else {
+                        let vote = if present.windows(2).all(|pair| pair[0] == pair[1]) {
+                            Vote::Known(present[0])
+                        } else {
+                            Vote::Unknown
+                        };
+                        StateResolution::Vote {
+                            vote,
+                            candidate: commands.first().copied(),
+                        }
+                    };
+                    assert_eq!(resolve_states(&row, q), expected, "{row:?}, q={q}");
+                    cases += 1;
+                }
+            }
+        }
+        assert_eq!(cases, 9_100);
+    }
+
+    #[test]
+    fn exhaustive_proposal_rows() {
+        let alphabet = [None, Some(Command(0)), Some(Command(1))];
+        let mut cases = 0usize;
+        for n in 1..=5usize {
+            for mut code in 0..alphabet.len().pow(n as u32) {
+                let mut row = Vec::with_capacity(n);
+                for _ in 0..n {
+                    row.push(alphabet[code % alphabet.len()]);
+                    code /= alphabet.len();
+                }
+                let present: Vec<_> = row.iter().flatten().copied().collect();
+                for q in 0..=n + 1 {
+                    let expected = if q == 0 || present.len() != q {
+                        Uniform::InvalidQuorum
+                    } else if present.windows(2).all(|pair| pair[0] == pair[1]) {
+                        Uniform::Unanimous(present[0])
+                    } else {
+                        Uniform::Mixed
+                    };
+                    assert_eq!(uniform(&row, q), expected, "{row:?}, q={q}");
+                    cases += 1;
+                }
+            }
+        }
+        assert_eq!(cases, 2_367);
+    }
 }

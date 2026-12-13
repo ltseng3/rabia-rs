@@ -49,6 +49,9 @@ CASES=[
     ("overfill_quorum","sender_row.rs",
      "if self.filled==self.q {",
      "if false {"),
+    ("discard_candidate_on_unknown","rules.rs",
+     "StateResolution::Vote { vote:Vote::Unknown,candidate }",
+     "StateResolution::Vote { vote:Vote::Unknown,candidate:None }"),
 ]
 
 def main():

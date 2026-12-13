@@ -30,11 +30,12 @@ VERUS_BIN=/absolute/path/to/verus bash checks/run_verus.sh
 "$VERUS_BIN" --no-cheating spec/operational.rs
 "$VERUS_BIN" --no-cheating spec/value_carrying.rs
 "$VERUS_BIN" --no-cheating --crate-type=lib src/rules.rs
+"$VERUS_BIN" --no-cheating --crate-type=lib src/sender_row.rs
 VERUS_BIN="$VERUS_BIN" python3 checks/check_verus_mutations.py
 bash checks/run_smt.sh
 ```
 
-The V1 proofs establish abstract safety for the original binary-state history and trace model; that is **not** yet an executable proof of the value-carrying implementation. The relational value-carrying proof establishes payload provenance, candidate uniqueness and local coin availability. The actual round-two resolver is also verified from the same source Cargo compiles. Full concrete-state-to-model refinement remains open. Original Coq reproduction passed; Ivy and Veil reruns remain open. See [V0 audit](docs/v0-audit.md) and [original proof argument](docs/proof.md).
+The V1 proofs establish abstract safety for the original binary-state history and trace model; that is **not** yet an executable proof of the value-carrying implementation. The relational value-carrying proof establishes payload provenance, candidate uniqueness and local coin availability. The actual sender-indexed quorum storage and round rules are being verified from the same source Cargo compiles. Full concrete-state-to-model refinement remains open. See the V2 report for the exact checked revision and evidence. Original Coq reproduction passed; Ivy and Veil reruns remain open. See [V0 audit](docs/v0-audit.md) and [original proof argument](docs/proof.md).
 
 ## Public-release discipline
 

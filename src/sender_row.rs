@@ -155,3 +155,41 @@ impl<T: Copy> SenderRow<T> {
 }
 
 } // verus!
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn first_receipt_is_immutable_and_quorum_is_frozen() {
+        for n in 1..=5 {
+            for q in 1..=n {
+                for own in 0..n {
+                    let mut row = SenderRow::new(n, q, own, 42u64).unwrap();
+                    let mut expected = vec![None; n];
+                    expected[own] = Some(42);
+                    for sender in 0..n {
+                        let before = expected[sender];
+                        let ready = expected.iter().flatten().count() == q;
+                        match row.record(sender, sender as u64) {
+                            Record::Existing(v) => assert_eq!(Some(v), before),
+                            Record::Full => assert!(ready && before.is_none()),
+                            Record::Inserted => {
+                                assert!(!ready && before.is_none());
+                                expected[sender] = Some(sender as u64);
+                            }
+                            Record::OutOfBounds => panic!("valid sender rejected"),
+                        }
+                        assert_eq!(row.entries(), expected);
+                        assert_eq!(row.ready(), expected.iter().flatten().count() == q);
+                    }
+                    assert!(matches!(row.record(n, 0), Record::OutOfBounds));
+                    assert_eq!(row.entries(), expected);
+                }
+            }
+        }
+        assert!(SenderRow::new(0, 0, 0, 0u64).is_none());
+        assert!(SenderRow::new(3, 4, 0, 0u64).is_none());
+        assert!(SenderRow::new(3, 2, 3, 0u64).is_none());
+    }
+}
