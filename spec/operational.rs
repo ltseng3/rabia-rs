@@ -390,5 +390,180 @@ pub proof fn theorem_trace_safety(t:Seq<History>,k:int)
     theorem_history_safety(t[k]);
 }
 
+
+// ---------- Constructive nonvacuity: 3 replicas, one inactive ----------
+// Both live replicas count their own message. The same raw transition
+// relation must admit a nonempty accept and an empty (forfeit) execution.
+pub open spec fn witness_proposals(accept:bool) -> Row {
+    seq![Some(42int), Some(if accept {42int} else {43int}), None]
+}
+pub open spec fn witness_bits(accept:bool) -> Row {
+    let v=if accept {1int} else {0int};
+    seq![Some(v), Some(v), None]
+}
+pub open spec fn witness_seen(r:Row) -> Seq<Row> {
+    seq![r,r,empty_row(3)]
+}
+pub open spec fn witness_return(accept:bool,i:int) -> ReturnRecord {
+    ReturnRecord { replica:i,phase:0,
+        value:if accept {Some(42int)} else {None},
+        proposal_evidence:if accept {witness_proposals(accept)} else {empty_row(3)}
+    }
+}
+pub open spec fn witness_history(accept:bool,stage:int) -> History {
+    let p=witness_proposals(accept);
+    let r=witness_bits(accept);
+    let e=empty_row(3);
+    let es=empty_seen(3);
+    let phase=Phase {
+        states:if stage>=2 {r} else {e},
+        votes:if stage>=3 {r} else {e},
+        decisions:if stage>=4 {r} else {e},
+        state_seen:if stage>=3 {witness_seen(r)} else {es},
+        vote_seen:if stage>=4 {witness_seen(r)} else {es},
+        coin:false,
+    };
+    History {
+        n:3, proposals:if stage>=1 {p} else {e},
+        proposal_seen:if stage>=2 {witness_seen(p)} else {es},
+        phases:seq![phase],
+        returns:if stage<5 {Seq::empty()} else if stage==5 {
+            seq![witness_return(accept,0)]
+        } else {seq![witness_return(accept,0),witness_return(accept,1)]},
+    }
+}
+pub open spec fn witness_trace(accept:bool) -> Seq<History> {
+    Seq::new(7, |k:int| witness_history(accept,k))
+}
+proof fn empty_sub(r:Row)
+    ensures sub(empty_row(r.len() as int),r)
+{
+    assert forall|i:int|0<=i<r.len() implies #[trigger] empty_row(r.len() as int)[i]==None by {};
+}
+proof fn self_sub(r:Row)
+    ensures sub(r,r)
+{}
+proof fn witness_row_facts(accept:bool)
+    ensures
+        witness_proposals(accept).len()==3,
+        witness_bits(accept).len()==3,
+        present(witness_proposals(accept))==2,
+        present(witness_bits(accept))==2,
+        quorum(witness_proposals(accept),witness_proposals(accept),3),
+        quorum(witness_bits(accept),witness_bits(accept),3),
+        majority(witness_proposals(accept),3)==accept,
+        vote_rule(witness_bits(accept),3)==if accept {1int} else {0int},
+        decide_rule(witness_bits(accept),3)==Some(if accept {1int} else {0int}),
+        typed(Phase { states:witness_bits(accept),votes:witness_bits(accept),
+            decisions:witness_bits(accept),state_seen:empty_seen(3),
+            vote_seen:empty_seen(3),coin:false }),
+{
+    let p=witness_proposals(accept);
+    let r=witness_bits(accept);
+    assert(p.len()==3 && r.len()==3);
+    self_sub(p); self_sub(r);
+    assert(present(p)==2 && present(r)==2) by { reveal_with_fuel(present,5); }
+    if accept {
+        assert(count(p,42)==2) by { reveal_with_fuel(count,5); }
+        assert(majority(p,3));
+        assert(count(r,0)==0 && count(r,1)==2) by { reveal_with_fuel(count,5); }
+    } else {
+        assert forall|v:int| #[trigger] count(p,v)<2 by {
+            reveal_with_fuel(count,5);
+        }
+        assert(!majority(p,3));
+        assert(count(r,0)==2 && count(r,1)==0) by { reveal_with_fuel(count,5); }
+    }
+    assert forall|i:int|0<=i<3 && #[trigger] r[i].is_some()
+        implies 0<=r[i].unwrap()<=1 by {
+        assert(i==0 || i==1 || i==2);
+    }
+    assert(alphabet(r,1) && alphabet(r,2));
+}
+proof fn witness_step(accept:bool,k:int)
+    requires 0<=k<6
+    ensures next(witness_history(accept,k),witness_history(accept,k+1))
+{
+    let a=witness_history(accept,k);
+    let b=witness_history(accept,k+1);
+    let p=witness_proposals(accept);
+    let r=witness_bits(accept);
+    let e=empty_row(3);
+    witness_row_facts(accept);
+    empty_sub(p); empty_sub(r); self_sub(p); self_sub(r); self_sub(e);
+    assert(e.len()==3);
+    let old=a.phases[0];
+    let post=b.phases[0];
+    assert(shape(old,3) && shape(post,3));
+    assert(typed(post));
+    assert(sub(a.proposals,b.proposals));
+    assert(sub(old.states,post.states) && sub(old.votes,post.votes) && sub(old.decisions,post.decisions));
+    assert forall|i:int|0<=i<3 && (#[trigger] post.votes[i]).is_some()
+        implies if old.votes[i].is_some() {
+            post.state_seen[i]==old.state_seen[i]
+        } else {
+            old.states[i].is_some() && quorum(post.state_seen[i],old.states,3)
+            && post.votes[i]==Some(vote_rule(post.state_seen[i],3))
+        } by {
+        assert(i==0 || i==1 || i==2);
+        assert(i!=2);
+    }
+    assert forall|i:int|0<=i<3 && (#[trigger] post.decisions[i]).is_some()
+        implies if old.decisions[i].is_some() {
+            post.vote_seen[i]==old.vote_seen[i]
+        } else {
+            old.votes[i].is_some() && quorum(post.vote_seen[i],old.votes,3)
+            && post.decisions[i]==decide_rule(post.vote_seen[i],3)
+        } by {
+        assert(i==0 || i==1 || i==2);
+        assert(i!=2);
+    }
+    assert(phase_delta(old,post,3));
+    assert forall|i:int|0<=i<3 && (#[trigger] post.states[i]).is_some()
+        implies if old.states[i].is_some() {
+            b.proposal_seen[i]==a.proposal_seen[i]
+        } else {
+            a.proposals[i].is_some() && quorum(b.proposal_seen[i],a.proposals,3)
+            && post.states[i]==Some(if majority(b.proposal_seen[i],3) {1} else {0})
+        } by {
+        assert(i==0 || i==1 || i==2);
+        assert(i!=2);
+    }
+    assert(start_delta(a,b));
+    if k==4 || k==5 {
+        let i=k-4;
+        let rec=witness_return(accept,i);
+        assert(b.returns[a.returns.len() as int]==rec);
+        assert(old.decisions[i]==Some(if accept {1int} else {0int}));
+        assert(return_ok(a,rec)) by {
+            if accept {
+                reveal_with_fuel(count,5);
+                assert(count(p,42)==2);
+            }
+        }
+        assert forall|j:int|0<=j<a.returns.len() implies (#[trigger] a.returns[j]).replica!=rec.replica by {
+            assert(k==5 && j==0);
+        }
+    }
+    assert(return_delta(a,b));
+    assert forall|j:int|0<=j<a.phases.len() implies #[trigger] phase_delta(a.phases[j],b.phases[j],a.n) by {
+        assert(j==0);
+    }
+    assert(batch_next(a,b));
+}
+pub proof fn theorem_nonvacuity(accept:bool)
+    ensures trace_ok(witness_trace(accept)),
+        witness_trace(accept)[6].returns.len()==2,
+        witness_trace(accept)[6].returns[0].value==if accept {Some(42int)} else {None},
+        witness_trace(accept)[6].returns[1].value==if accept {Some(42int)} else {None},
+{
+    let t=witness_trace(accept);
+    assert(init(t[0]));
+    assert forall|k:int|0<=k && k+1<t.len() implies #[trigger] next(t[k],t[k+1]) by {
+        witness_step(accept,k);
+    }
+    assert(trace_ok(t));
+}
+
 } // verus!
 fn main() {}
