@@ -13,7 +13,11 @@ impl<T: Copy + Eq> Collector<T> {
     pub(crate) fn new(n: usize, q: usize, own: PeerId, value: T) -> Self {
         let mut entries = vec![None; n];
         entries[usize::from(own.0)] = Some(value);
-        Self { entries, count: 1, q }
+        Self {
+            entries,
+            count: 1,
+            q,
+        }
     }
 
     pub(crate) fn insert(&mut self, sender: PeerId, value: T) -> Result<bool, Error> {
@@ -38,21 +42,11 @@ impl<T: Copy + Eq> Collector<T> {
         self.entries.iter().filter_map(|entry| *entry)
     }
 
-    /// Boyer-Moore candidate selection followed by an exact count.
-    /// O(n) time and O(1) scratch; no hashing or payload collision assumptions.
+    /// For exactly q frozen distinct receipts, majority >= q is unanimity.
+    /// No general majority algorithm or hash table is needed.
     pub(crate) fn majority(&self) -> Option<T> {
-        let mut candidate = None;
-        let mut balance = 0usize;
-        for value in self.values() {
-            if balance == 0 {
-                candidate = Some(value);
-                balance = 1;
-            } else if candidate == Some(value) {
-                balance += 1;
-            } else {
-                balance -= 1;
-            }
-        }
-        candidate.filter(|value| self.values().filter(|v| v == value).count() >= self.q)
+        debug_assert!(self.ready());
+        let first = self.values().next()?;
+        self.values().all(|value| value == first).then_some(first)
     }
 }

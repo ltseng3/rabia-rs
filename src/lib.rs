@@ -9,6 +9,6 @@ mod quorum;
 mod replica;
 
 pub use replica::{
-    Command, Config, Effect, Envelope, Error, Message, PeerId, Phase, Replica, Slot,
-    Status, Step, Value, Vote,
+    Command, Config, Effect, Envelope, Error, Message, PeerId, Phase, Replica, Slot, Status, Step,
+    Value, Vote,
 };
