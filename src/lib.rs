@@ -8,6 +8,7 @@
 mod quorum;
 mod replica;
 mod rules;
+mod sender_row;
 
 pub use replica::{
     Config, Effect, Envelope, Error, Message, PeerId, Phase, Replica, Slot, Status, Step,

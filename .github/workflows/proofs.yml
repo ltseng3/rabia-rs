@@ -57,6 +57,13 @@ jobs:
           mkdir -p evidence/executable-rules
           sha256sum src/rules.rs | tee evidence/executable-rules/source.sha256
           "$VERUS_BIN" --no-cheating --crate-type=lib src/rules.rs 2>&1 | tee evidence/executable-rules/verification.log
+      - name: Verify shared executable sender row
+        shell: bash
+        run: |
+          set -o pipefail
+          mkdir -p evidence/sender-row
+          sha256sum src/sender_row.rs | tee evidence/sender-row/source.sha256
+          "$VERUS_BIN" --no-cheating --crate-type=lib src/sender_row.rs 2>&1 | tee evidence/sender-row/verification.log
       - name: Reject intentionally broken proof models
         shell: bash
         run: python3 checks/check_verus_mutations.py
@@ -71,6 +78,7 @@ jobs:
             evidence/verus-mutations/
             evidence/value-carrying/
             evidence/executable-rules/
+            evidence/sender-row/
           if-no-files-found: warn
   coq:
     runs-on: ubuntu-24.04

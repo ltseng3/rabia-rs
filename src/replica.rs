@@ -95,7 +95,7 @@ impl Config {
     fn contains(self, peer: PeerId) -> bool {
         peer.0 < self.n
     }
-    fn collector<T: Copy + Eq>(self, id: PeerId, own: T) -> Collector<T> {
+    fn collector<T: Copy + Eq>(self, id: PeerId, own: T) -> Result<Collector<T>, Error> {
         Collector::new(usize::from(self.n), self.quorum(), id, own)
     }
 }
@@ -152,7 +152,7 @@ impl Replica {
             id,
             slot,
             phase: Phase(0),
-            stage: Stage::Proposals(config.collector(id, proposal)),
+            stage: Stage::Proposals(config.collector(id, proposal)?),
         };
         let mut step = Step::new(Status::Accepted);
         step.effects
@@ -261,12 +261,16 @@ impl Replica {
         Ok(step)
     }
 
-    fn start_state(&mut self, value: Value, step: &mut Step) {
-        self.stage = Stage::States(self.config.collector(self.id, value));
+    fn start_state(&mut self, value: Value, step: &mut Step) -> Result<(), Error> {
+        let received = self.config.collector(self.id, value).inspect_err(|_| {
+            self.stage = Stage::Failed;
+        })?;
+        self.stage = Stage::States(received);
         step.effects.push(Effect::Broadcast(Message::State {
             phase: self.phase,
             value,
         }));
+        Ok(())
     }
 
     fn advance(&mut self, value: Value, step: &mut Step) -> Result<(), Error> {
@@ -275,8 +279,7 @@ impl Replica {
             return Err(Error::PhaseExhausted);
         };
         self.phase = Phase(next);
-        self.start_state(value, step);
-        Ok(())
+        self.start_state(value, step)
     }
 
     /// Drain immediately enabled local actions. A one-node deployment can
@@ -292,10 +295,12 @@ impl Replica {
                 }
             };
             match action {
-                Action::State(value) => self.start_state(value, step),
+                Action::State(value) => self.start_state(value, step)?,
                 Action::Vote { vote, candidate } => {
                     self.stage = Stage::Votes {
-                        received: self.config.collector(self.id, vote),
+                        received: self.config.collector(self.id, vote).inspect_err(|_| {
+                            self.stage = Stage::Failed;
+                        })?,
                         candidate,
                     };
                     step.effects.push(Effect::Broadcast(Message::Vote {
