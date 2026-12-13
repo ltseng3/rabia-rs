@@ -4,6 +4,7 @@
 #[path = "weak_mvc.rs"]
 mod weak_mvc;
 use weak_mvc::*;
+use weak_mvc::sub;
 use vstd::prelude::*;
 
 verus! {
