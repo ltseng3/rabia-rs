@@ -1,10 +1,12 @@
 //! Verified ordered log application. Historical snapshots are ghost-only.
 //! Decision authenticity is an obligation of the surrounding SMR engine.
-use crate::kv::{Machine,Cell,Applied,Request,RequestId,Operation,Response,has_id,cached,response_for,lookup,next_value};
+use crate::kv::{Applied, Cell, Machine, Operation, Request, RequestId, Response};
 use crate::rules::{Command,Value};
 use vstd::prelude::*;
 
 verus! {
+
+use crate::kv::{has_id,cached,response_for,lookup,next_value};
 
 pub open spec fn request_spec(c:Command)->Option<Request> {
     let op=match c.operation {
