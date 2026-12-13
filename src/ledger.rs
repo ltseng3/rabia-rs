@@ -6,7 +6,6 @@ use vstd::prelude::*;
 
 verus! {
 
-use crate::kv::{has_id,cached,response_for,lookup,next_value};
 
 pub open spec fn request_spec(c:Command)->Option<Request> {
     let op=match c.operation {
@@ -51,11 +50,11 @@ pub open spec fn apply_ok(a:Snapshot,b:Snapshot,v:Value)->bool {
         Value::Empty=>a==b,
         Value::Command(c)=>match request_spec(c) {
             None=>false,
-            Some(req)=>if has_id(a.applied,req.id) {
+            Some(req)=>if crate::kv::has_id(a.applied,req.id) {
                 a==b
             } else {
-                b.applied==a.applied.push(Applied{request:req,response:response_for(a.state,req.operation)})
-                && forall|k:u32| #[trigger] lookup(b.state,k)==next_value(a.state,req.operation,k)
+                b.applied==a.applied.push(Applied{request:req,response:crate::kv::response_for(a.state,req.operation)})
+                && forall|k:u32| #[trigger] crate::kv::lookup(b.state,k)==crate::kv::next_value(a.state,req.operation,k)
             },
         },
     }
@@ -105,14 +104,14 @@ impl Ledger {
     {self.log.len()==0}
     pub fn get(&self,key:u32)->(r:Option<u64>)
         requires self.wf()
-        ensures r==lookup(self.snapshot().state,key)
+        ensures r==crate::kv::lookup(self.snapshot().state,key)
     {self.machine.get(key)}
     pub fn completed(&self,req:Request)->(r:Option<Response>)
         requires self.wf()
-        ensures r==cached(self.snapshot().applied,req)
+        ensures r==crate::kv::cached(self.snapshot().applied,req)
     {self.machine.completed(req)}
     pub fn has_completed(&self,id:RequestId)->(r:bool)
-        ensures r==has_id(self.snapshot().applied,id)
+        ensures r==crate::kv::has_id(self.snapshot().applied,id)
     {self.machine.has_completed(id)}
 
     /// Append only at the next index. Invalid command/index has no effect.
@@ -132,9 +131,9 @@ impl Ledger {
                         Value::Empty=>reply.is_none(),
                         Value::Command(c)=>request_spec(c).is_some() && {
                             let req=request_spec(c).unwrap();
-                            let response=if has_id(old(self).snapshot().applied,req.id) {
-                                cached(old(self).snapshot().applied,req).unwrap()
-                            } else {response_for(old(self).snapshot().state,req.operation)};
+                            let response=if crate::kv::has_id(old(self).snapshot().applied,req.id) {
+                                crate::kv::cached(old(self).snapshot().applied,req).unwrap()
+                            } else {crate::kv::response_for(old(self).snapshot().state,req.operation)};
                             reply==Some((req.id,response))
                         },
                     },
