@@ -204,7 +204,9 @@ fn enqueue(
     m: PeerMessage,
     dropped: &mut u64,
 ) -> io::Result<()> {
-    let tx = writers.get(peer.0 as usize).ok_or(invalid("effect destination"))?;
+    let tx = writers
+        .get(peer.0 as usize)
+        .ok_or(invalid("effect destination"))?;
     if let Some(tx) = tx {
         // Never block the owner on a crashed peer. Tick replays active
         // consensus and pending messages; catch-up replays decided history.
