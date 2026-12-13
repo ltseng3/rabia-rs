@@ -34,6 +34,10 @@ impl<T: Copy + Eq> Collector<T> {
         }
     }
 
+    pub(crate) fn entries(&self) -> &[Option<T>] {
+        &self.entries
+    }
+
     pub(crate) fn ready(&self) -> bool {
         self.count == self.q
     }

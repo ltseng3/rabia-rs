@@ -24,6 +24,10 @@ jobs:
           rustup default 1.99.1
           rustc --version
           cargo --version
+      - name: Bootstrap Cargo lockfile for proof-library integration
+        run: |
+          cargo generate-lockfile
+          cat Cargo.lock
       - name: Test debug
         run: cargo test --locked
       - name: Test release

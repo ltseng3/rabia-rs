@@ -1,4 +1,5 @@
 use crate::quorum::Collector;
+use crate::rules::{Command, Resolution, Value, Vote, resolve_votes};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub struct PeerId(pub u16);
@@ -7,20 +8,6 @@ pub struct Slot(pub u64);
 /// Zero-based phase, matching the V1 specification (paper starts at one).
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub struct Phase(pub u64);
-/// An actual opaque 8-byte command, not an unverified hash of a payload.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
-pub struct Command(pub u64);
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Value {
-    Empty,
-    Command(Command),
-}
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Vote {
-    Known(Value),
-    Unknown,
-}
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Message {
     Proposal(Command),
@@ -75,6 +62,7 @@ pub enum Error {
     ConflictingDuplicate { sender: PeerId },
     ConflictingCandidates,
     ConflictingKnownVotes,
+    InvalidQuorum,
     MissingCoinCandidate,
     PhaseExhausted,
 }
@@ -352,21 +340,14 @@ impl Replica {
                 received,
                 candidate,
             } if received.ready() => {
-                let mut known = None;
-                let mut count = 0;
-                for vote in received.values() {
-                    if let Vote::Known(value) = vote {
-                        if known.is_some_and(|old| old != value) {
-                            return Err(Error::ConflictingKnownVotes);
-                        }
-                        known = Some(value);
-                        count += 1;
+                match resolve_votes(received.entries(), self.config.quorum()) {
+                    Resolution::Decide(value) => Action::Decide(value),
+                    Resolution::Advance(value) => Action::Advance(value),
+                    Resolution::AllUnknown => {
+                        Action::Coin(candidate.ok_or(Error::MissingCoinCandidate)?)
                     }
-                }
-                match known {
-                    Some(value) if count == self.config.quorum() => Action::Decide(value),
-                    Some(value) => Action::Advance(value),
-                    None => Action::Coin(candidate.ok_or(Error::MissingCoinCandidate)?),
+                    Resolution::Conflict => return Err(Error::ConflictingKnownVotes),
+                    Resolution::InvalidQuorum => return Err(Error::InvalidQuorum),
                 }
             }
             _ => return Ok(None),

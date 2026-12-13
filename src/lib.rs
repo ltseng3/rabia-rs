@@ -7,8 +7,7 @@
 
 mod quorum;
 mod replica;
+mod rules;
 
-pub use replica::{
-    Command, Config, Effect, Envelope, Error, Message, PeerId, Phase, Replica, Slot, Status, Step,
-    Value, Vote,
-};
+pub use replica::{Config, Effect, Envelope, Error, Message, PeerId, Phase, Replica, Slot, Status, Step};
+pub use rules::{Command, Value, Vote};
