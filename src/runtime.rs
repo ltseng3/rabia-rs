@@ -736,7 +736,8 @@ impl Router {
             match input.ok_or(invalid("router channel closed"))? {
                 Input::ClientBatch(mut group) => {
                     self.metrics.observe(Handoff::Ingress, group.queued);
-                    let requests: Vec<_> = group.entries.iter().map(|entry| entry.request).collect();
+                    let requests: Vec<_> =
+                        group.entries.iter().map(|entry| entry.request).collect();
                     group.queued = self.metrics.stamp();
                     self.app
                         .send(AppWork::Register(group))
@@ -1555,7 +1556,10 @@ mod tests {
         assert_eq!(early_rx.blocking_recv().unwrap(), Response::Value(None));
         assert_eq!(other_rx.blocking_recv().unwrap(), Response::IdConflict);
         assert_eq!(late_rx.blocking_recv().unwrap(), Response::Value(None));
-        assert_eq!(late_conflict_rx.blocking_recv().unwrap(), Response::IdConflict);
+        assert_eq!(
+            late_conflict_rx.blocking_recv().unwrap(),
+            Response::IdConflict
+        );
         assert_eq!(credits.available_permits(), 4);
     }
 }
