@@ -127,6 +127,12 @@ class TestOpenLoop(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(summary["rejected_ops_s"], 6)
         with self.assertRaisesRegex(ValueError, "operation accounting"):
             summarize(case, [record, dict(other, unknown=2)], {0: 2, 1: 1}, "trial")
+        grouped = [dict(row, sent_groups=1) for row in (record, other)]
+        summary = summarize(dict(case, transport_batch=64), grouped, {0: 2, 1: 1}, "trial")
+        self.assertEqual(summary["sent_groups_s"], 2)
+        self.assertEqual(summary["sent_ops_s"], 6)
+        with self.assertRaisesRegex(ValueError, "operation accounting"):
+            summarize(case, grouped, {0: 2, 1: 1}, "trial")
 
 
 class TestEncodingAndShards(unittest.TestCase):

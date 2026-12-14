@@ -58,7 +58,8 @@ def main(replicas, *, lanes, workers, batch, group, rate=0, wait_us=0, client_co
                 out,err=d.communicate(timeout=20)
                 assert d.returncode==0,(out,err)
                 records.append(json.loads(next(l[7:] for l in out.splitlines() if l.startswith("RESULT "))))
-            result=summarize(dict(duration_seconds=1, offered_ops_s=rate, total_clients=6),
+            result=summarize(dict(duration_seconds=1, offered_ops_s=rate, total_clients=6,
+                                  transport_batch=group),
                              records, {6:3,7:3}, "smoke")
             assert result["completed"]>0
             if client_cores > 1:
