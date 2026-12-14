@@ -81,6 +81,16 @@ The runtime timestamps five handoffs. Admission to router and router to response
 
 The controller prints thread CPU, runnable wait, mean handoff delay, and backlog with the normal client metrics. It includes `profile.txt`, the thread, coverage and queue CSVs, and raw per-replica JSONL in the usual results archive and prints the local download command. Timing and sampling add measurement overhead. Use the profiled throughput to check for perturbation and the ordinary benchmark for throughput comparisons.
 
+### Request-ID index growth
+
+CloudLab profiles showed synchronized apply stalls around 1.835 million and 3.670 million executed requests, consistent with growth of the request-ID hash table. The application now indexes the same packed 128-bit IDs with a `BTreeMap<u128, usize>`. Insertions split or allocate nodes along a tree path and avoid rehashing the full index. Lookups and inserts take logarithmic time. The execution history and cached responses remain in the existing append-only vector, which can still reallocate as it grows.
+
+The same `Machine` source is compiled by Cargo and checked by Verus. Its map-to-history invariant and exact retry and conflict semantics continue to use the standard Verus collection contracts. A targeted release test applies four million distinct requests in groups of 64, checks retries and conflicts across both former hash-table growth points, and prints elapsed and slowest-group times without a timing cutoff.
+
+```bash
+cargo test --locked --release --test kv request_index_across_observed_growth_points -- --ignored --nocapture
+```
+
 ## Scope
 
 - Static odd n=2f+1, q=f+1, crash-stop, one active Weak-MVC instance per lane, immutable batches of 1–64 requests per nonempty proposal, all reads ordered.

@@ -54,6 +54,8 @@ jobs:
       - name: Test release
         if: always()
         run: cargo test --locked --release
+      - name: Exercise request index past observed growth points
+        run: cargo test --locked --release --test kv request_index_across_observed_growth_points -- --ignored --nocapture
       - name: TCP process smoke test
         run: |
           cargo build --locked --bins

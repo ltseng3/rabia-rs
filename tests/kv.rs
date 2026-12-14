@@ -80,3 +80,61 @@ fn indexed_history_accepts_sparse_and_extreme_ids_in_any_order() {
     assert_eq!(m.completed_count(), 4096);
     assert_eq!(m.get(0), Some(4095));
 }
+
+#[test]
+#[ignore = "run in release mode to exercise multi-million-request index growth"]
+fn request_index_across_observed_growth_points() {
+    use std::time::{Duration, Instant};
+
+    const GROUP: u64 = 64;
+    const CLIENTS: u64 = 384;
+    let request = |i| Request {
+        id: RequestId {
+            client: i % CLIENTS,
+            sequence: i / CLIENTS,
+        },
+        operation: Operation::Put { key: 7, value: i },
+    };
+    let mut machine = Machine::new();
+    let mut previous = None;
+    let mut next = 0;
+    // Each interval includes the first group after the corresponding former
+    // hash-table growth point. Timings are diagnostic and have no pass cutoff.
+    for end in [1_835_008 + GROUP, 3_670_016 + GROUP, 4_000_000] {
+        let mut slowest = Duration::ZERO;
+        let mut slowest_at = next;
+        let started = Instant::now();
+        while next < end {
+            let start = Instant::now();
+            for i in next..next + GROUP {
+                assert_eq!(machine.execute(request(i)), Response::Value(previous));
+                previous = Some(i);
+            }
+            let elapsed = start.elapsed();
+            if elapsed > slowest {
+                slowest = elapsed;
+                slowest_at = next;
+            }
+            next += GROUP;
+        }
+        eprintln!(
+            "index entries={end} elapsed={:?} slowest_group={slowest:?} preceding_entries={slowest_at}",
+            started.elapsed()
+        );
+    }
+    for i in [0, 1_835_008, 3_670_016, next - 1] {
+        let put = request(i);
+        let expected = Response::Value(i.checked_sub(1));
+        assert_eq!(machine.completed(put), Some(expected));
+        assert_eq!(machine.execute(put), expected);
+        assert_eq!(
+            machine.execute(Request {
+                operation: Operation::Delete { key: 7 },
+                ..put
+            }),
+            Response::IdConflict
+        );
+    }
+    assert_eq!(machine.completed_count(), next as usize);
+    assert_eq!(machine.get(7), Some(next - 1));
+}

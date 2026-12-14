@@ -1,7 +1,7 @@
 //! Verified sequential KV storage and indexed request deduplication.
-//! The request index uses standard vstd HashMap specifications.
+//! The request index uses standard vstd BTreeMap specifications.
 //! Tombstones preserve key uniqueness; space is O(distinct keys).
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use vstd::prelude::*;
 
 verus! {
@@ -244,7 +244,9 @@ proof fn cached_at(s:Seq<Applied>,r:Request,i:int)
 pub struct Machine {
     store:Store,
     applied:Vec<Applied>,
-    index:HashMap<u128,usize>,
+    // A node split keeps insertion work local to a tree path. All replicas
+    // would otherwise rebuild a growing hash index at the same request count.
+    index:BTreeMap<u128,usize>,
 }
 impl Machine {
     pub closed spec fn state(&self)->Seq<Cell> {self.store.view()}
@@ -261,7 +263,7 @@ impl Machine {
     }
     pub fn new()->(r:Self)
         ensures r.wf(),r.state().len()==0,r.history().len()==0
-    {Self{store:Store::new(),applied:Vec::new(),index:HashMap::new()}}
+    {Self{store:Store::new(),applied:Vec::new(),index:BTreeMap::new()}}
     fn find(&self,id:RequestId)->(r:Option<usize>)
         requires self.wf()
         ensures match r {
