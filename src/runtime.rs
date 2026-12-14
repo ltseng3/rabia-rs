@@ -24,7 +24,8 @@ use tokio::{
     time::{MissedTickBehavior, interval, sleep, timeout},
 };
 
-const QUEUE: usize = 4096;
+const DEFAULT_QUEUE: usize = 65_536;
+const MAX_QUEUE: usize = 262_144;
 const MAX_WAITERS: usize = 4096;
 const MAX_CLIENT_BATCH: usize = 64;
 const CLIENT_BATCH_TAG: u8 = 6;
@@ -222,15 +223,16 @@ async fn peer_reader(
         .map_err(io::Error::other)??;
         let m = wire::decode(&bytes).map_err(|_| invalid("peer frame"))?;
         let (lane, message) = local_message(m, c.lanes);
-        // Same owner selection as client admission; sender identity is bound
-        // by handshake. Bounded ingress drops remain explicitly counted.
-        match workers[lane as usize % workers.len()].try_send(LaneWork::Event(
-            lane,
-            Box::new(Event::Peer(sender, message)),
-        )) {
+        // Await space on ingress instead of discarding TCP-delivered frames.
+        // This stalls only the corresponding reader; Tokio keeps writers and
+        // other readers runnable. Outbound queues remain independent.
+        let tx = &workers[lane as usize % workers.len()];
+        let work = LaneWork::Event(lane, Box::new(Event::Peer(sender, message)));
+        match tx.try_send(work) {
             Ok(()) => {}
-            Err(mpsc::error::TrySendError::Full(_)) => {
-                metrics.dropped.fetch_add(1, Ordering::Relaxed);
+            Err(mpsc::error::TrySendError::Full(work)) => {
+                metrics.ingress_waits.fetch_add(1, Ordering::Relaxed);
+                tx.send(work).await.map_err(io::Error::other)?;
             }
             Err(mpsc::error::TrySendError::Closed(_)) => {
                 return Err(invalid("lane worker stopped"));
@@ -325,6 +327,7 @@ struct Metrics {
     applied: AtomicU64,
     executed: AtomicU64,
     dropped: AtomicU64,
+    ingress_waits: AtomicU64,
 }
 fn application_loop(mut rx: mpsc::Receiver<AppWork>, metrics: Arc<Metrics>) -> io::Result<()> {
     let mut app = OrderedMachine::new();
@@ -658,7 +661,7 @@ impl Merger {
                         let merged = self.progress.merged.load(Ordering::Relaxed);
                         let applied = self.metrics.applied.load(Ordering::Relaxed);
                         eprintln!(
-                            "rabia_stats replica={} installed={} nonempty={} empty={} batch_entries={} new_requests={} local_decisions={} local_fast={} local_slow={} local_phases={} coin_requests={} learned={} applied={} executed={} merged={} buffered={} peak_buffered={} out_of_order={} idle={} lanes={}",
+                            "rabia_stats replica={} installed={} nonempty={} empty={} batch_entries={} new_requests={} local_decisions={} local_fast={} local_slow={} local_phases={} coin_requests={} learned={} applied={} executed={} merged={} buffered={} peak_buffered={} out_of_order={} idle={} lanes={} future_buffered={} catchup_requests={} catchup_decisions={} ingress_waits={} outbound_drops={}",
                             self.own.0,
                             sum(|s| s.installed),
                             sum(|s| s.nonempty),
@@ -678,7 +681,12 @@ impl Merger {
                             peak,
                             out_of_order,
                             idle,
-                            self.lanes
+                            self.lanes,
+                            sum(|s| s.future_buffered),
+                            sum(|s| s.catchup_requests),
+                            sum(|s| s.catchup_decisions),
+                            self.metrics.ingress_waits.load(Ordering::Relaxed),
+                            dropped
                         );
                         last = std::time::Instant::now();
                     }
@@ -743,13 +751,14 @@ async fn peer_service(
     metrics: Arc<Metrics>,
 ) -> io::Result<()> {
     let listener = TcpListener::bind(c.nodes[own.0 as usize].peer).await?;
+    let queue = setting("RABIA_QUEUE_CAPACITY", DEFAULT_QUEUE, MAX_QUEUE)?;
     let mut writers = Vec::new();
     for i in 0..c.nodes.len() {
         if i == own.0 as usize {
             writers.push(None);
             continue;
         }
-        let (send, recv) = mpsc::channel(QUEUE);
+        let (send, recv) = mpsc::channel(queue);
         writers.push(Some(send));
         tokio::spawn(peer_writer(c.clone(), own, PeerId(i as u16), recv, batch));
     }
@@ -862,12 +871,13 @@ pub async fn serve(mut c: Cluster, own: PeerId) -> io::Result<()> {
     let client_workers = setting("RABIA_CLIENT_WORKERS", 1, 64)?;
     let peer_workers = setting("RABIA_PEER_WORKERS", 1, 64)?;
     let app_window = setting("RABIA_APP_WINDOW", 64, 4096)?;
+    let queue = setting("RABIA_QUEUE_CAPACITY", DEFAULT_QUEUE, MAX_QUEUE)?;
     let report = std::env::var_os("RABIA_STATS").is_some_and(|v| v == "1");
     c.lanes = lanes;
     let c = Arc::new(c);
     let metrics = Arc::new(Metrics::default());
     let progress = Arc::new(Progress::default());
-    let (input_tx, input_rx) = mpsc::channel(QUEUE);
+    let (input_tx, input_rx) = mpsc::channel(queue);
     let (app_tx, app_rx) = mpsc::channel(app_window);
     let mut outgoing = Vec::with_capacity(worker_count);
     let (merge_tx, merge_rx) = mpsc::channel(window + lanes as usize);
@@ -876,13 +886,16 @@ pub async fn serve(mut c: Cluster, own: PeerId) -> io::Result<()> {
     for w in 0..worker_count {
         let mut owned = BTreeMap::new();
         for lane in (w..lanes as usize).step_by(worker_count) {
-            let mut o =
-                Orderer::new(config, own, c.seed, Limits::default()).map_err(io::Error::other)?;
+            let limits = Limits {
+                max_log: lane_count_before(GLOBAL_LOG_LIMIT, lane as u16, lanes) as usize,
+                ..Limits::default()
+            };
+            let mut o = Orderer::new(config, own, c.seed, limits).map_err(io::Error::other)?;
             o.configure_lane(lane as u16, lanes);
             owned.insert(lane as u16, o);
         }
-        let (tx, rx) = mpsc::channel(QUEUE);
-        let (net_tx, net_rx) = mpsc::channel(QUEUE);
+        let (tx, rx) = mpsc::channel(queue);
+        let (net_tx, net_rx) = mpsc::channel(queue);
         outgoing.push(net_rx);
         workers.push(tx);
         let owner = LaneWorker {

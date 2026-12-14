@@ -8,4 +8,6 @@ pub mod ledger;
 pub mod decided_log;
 #[path="../src/pipeline.rs"]
 pub mod pipeline;
+#[path="../src/sparse_decisions.rs"]
+pub mod sparse_decisions;
 fn main() {}

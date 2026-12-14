@@ -18,6 +18,7 @@ pub use rules::{BatchItem, Command, MAX_BATCH, Value, Vote};
 pub mod batch;
 mod batch_apply;
 mod decided_log;
+mod sparse_decisions;
 pub mod kv;
 pub mod ledger;
 pub mod pipeline;

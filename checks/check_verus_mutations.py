@@ -69,6 +69,9 @@ CASES=[
     ("dedup_wrong_index","kv.rs","self.index.insert(key,pos)","self.index.insert(key,0)"),
     ("dedup_missing_index","kv.rs","let _previous=self.index.insert(key,pos);","let _previous:Option<usize>=None;"),
     ("dedup_key_alias","kv.rs","id.client as u128 * 18446744073709551616u128 + id.sequence as u128","id.sequence as u128"),
+    ("sparse_discard_far_future","sparse_decisions.rs","if slot>=self.capacity {return Learn::Outside;}","if slot>=self.capacity || slot>2 {return Learn::Outside;}"),
+    ("sparse_accept_conflict","sparse_decisions.rs","return Learn::Conflict;","return Learn::Duplicate;"),
+    ("sparse_remove_wrong_slot","sparse_decisions.rs","let r=self.entries.remove(&slot);","let r=self.entries.remove(&0u64);"),
 ]
 
 def main():
@@ -79,7 +82,7 @@ def main():
             p=pathlib.Path(td)
             for src in ("weak_mvc.rs","operational.rs","value_carrying.rs"):
                 shutil.copyfile(ROOT/"spec"/src,p/src)
-            for src in ("rules.rs","sender_row.rs","kv.rs","ledger.rs","batch_apply.rs","decided_log.rs","pipeline.rs"):
+            for src in ("rules.rs","sender_row.rs","kv.rs","ledger.rs","batch_apply.rs","decided_log.rs","pipeline.rs","sparse_decisions.rs"):
                 shutil.copyfile(ROOT/"src"/src,p/src)
             target=p/file
             s=target.read_text()
@@ -96,6 +99,9 @@ def main():
             if file=="pipeline.rs":
                 entry="pipeline_entry.rs"
                 (p/entry).write_text('pub mod rules;\npub mod pipeline;\nfn main() {}\n')
+            if file=="sparse_decisions.rs":
+                entry="sparse_entry.rs"
+                (p/entry).write_text('pub mod rules;\npub mod sparse_decisions;\nfn main() {}\n')
             if file=="decided_log.rs":
                 entry="decided_log_entry.rs"
                 (p/entry).write_text('pub mod rules;\npub mod decided_log;\nfn main() {}\n')
