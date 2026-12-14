@@ -24,6 +24,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 from cluster import Remote, Topology, discover_ipoib
 from bootstrap import TOOLCHAIN, bootstrap
+from clock_sync import ClockCheckError, require_tolerance
 from metrics import summarize, protocol_samples, queue_drops
 from client import FMT, frame
 
@@ -254,21 +255,13 @@ def preflight(remote,topologies,suite,output):
     return inventory
 
 def clock_check(remote,nodes,tolerance_ms):
-    # The remote timestamp was obtained somewhere inside the measured RPC.
-    # Keep the narrowest interval; require the entire offset interval within
-    # tolerance, not merely its midpoint.
     def sample(node):
-        best=None
-        for _ in range(3):
-            t0=time.time_ns()
-            remote_ns=int(remote.command(node,"date +%s%N").strip())
-            t1=time.time_ns()
-            lo,hi=remote_ns-t1,remote_ns-t0
-            if best is None or hi-lo<best[1]-best[0]:
-                best=(lo,hi)
-        if max(abs(best[0]),abs(best[1]))>tolerance_ms*1e6:
-            raise ValueError(f"node {node.id}: clock/RPC offset interval {best} ns exceeds {tolerance_ms} ms; check time sync")
-        return node.id,list(best)
+        try:
+            bounds=remote.clock_bounds(node)
+            require_tolerance(bounds,tolerance_ms)
+        except (ClockCheckError,OSError) as exc:
+            raise ClockCheckError(f"node {node.id} ({node.ssh_host}): {exc}") from exc
+        return node.id,list(bounds)
     return dict(parallel(nodes,sample))
 
 async def probe_all(topo):
@@ -350,6 +343,8 @@ def run_case(remote,topo,case,remote_dir,output,inventory,tolerance):
         manifest["execution_complete"]=True
     except Exception as exc:
         manifest["errors"].append(f"{type(exc).__name__}: {exc}")
+        if isinstance(exc,ClockCheckError):
+            manifest["abort_sweep"]=True
     finally:
         def cleanup(entry):
             node,role=entry
@@ -434,6 +429,7 @@ def summarize_case(topo,result_dir,manifest,output,collection_errors):
 
 def execute_sweep(remote,topologies,plans,nodes,remote_dir,output,inventory,tolerance,fields):
     attempts=[]
+    timing_failure=False
     for t,cs in zip(topologies,plans):
         for case in cs:
             print("RUN",json.dumps(case),flush=True)
@@ -445,6 +441,12 @@ def execute_sweep(remote,topologies,plans,nodes,remote_dir,output,inventory,tole
                 # still write. The watchdogs and remote raw files remain.
                 print("ERROR cleanup uncertain; remote logs retained at",remote_dir,flush=True)
                 return 1
+            if manifest.get("abort_sweep"):
+                print("ERROR timing prerequisite failed; stopping sweep after safe cleanup",flush=True)
+                timing_failure=True
+                break
+        if timing_failure:
+            break
     # Barrier across every selected case and every selected replica count.
     # No data transfer before reaching this point. A Ctrl-C leaves the raw
     # logs on the hosts rather than collecting a partial sweep as complete.
@@ -458,7 +460,7 @@ def execute_sweep(remote,topologies,plans,nodes,remote_dir,output,inventory,tole
             w.writerow(row);f.flush()
             print("METRICS",json.dumps(row),flush=True)
             failures+=row["status"]!="OK"
-    return failures
+    return max(failures,int(timing_failure))
 
 def main():
     p=argparse.ArgumentParser(description=__doc__)
@@ -545,6 +547,11 @@ def main():
     replica_nodes=tuple({i:t.by_id(i) for t in topologies for i in t.replicas}.values())
     print("DATA NETWORK",json.dumps({n.id:{"ip":n.tcp_ip,"interface":inventory[n.id]["data_interface"],
         "link_type":inventory[n.id]["data_link_type"]} for n in nodes}),flush=True)
+    client_nodes=tuple({i:t.by_id(i) for t in topologies for i in t.clients}.values())
+    # Fail before expensive deployment/build on a sweep-wide prerequisite.
+    initial_bounds=clock_check(remote,client_nodes,a.clock_tolerance_ms)
+    (output/"clock-preflight.json").write_text(json.dumps(initial_bounds,indent=2)+"\n")
+    print("CLOCK OFFSET BOUNDS NS",json.dumps(initial_bounds),flush=True)
     if a.preflight_only or a.setup:
         print("OUTPUT",output,flush=True)
         return 0

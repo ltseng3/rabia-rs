@@ -141,6 +141,15 @@ class Remote:
             raise RuntimeError(f"{location}: {proc.stderr.strip()} {proc.stdout.strip()}")
         return proc.stdout
 
+    def clock_bounds(self,node: Node):
+        # Same wall clock on the local controller. No subprocess needed.
+        if self._is_local(node):
+            return (0,0)
+        from clock_sync import PROBE, probe_bounds
+        argv=["ssh","-T",*self._ssh_options(),self._target(node),
+              shlex.join(["python3","-u","-c",PROBE])]
+        return probe_bounds(argv)
+
     def deploy(self, node: Node, source: pathlib.Path, remote_dir: str) -> None:
         self.command(node, f"mkdir -p {shlex.quote(remote_dir)}")
         cmd = ["rsync", "-az", "--exclude=.git", "--exclude=target",
