@@ -1,10 +1,44 @@
-# Rabia-RS — experimental 64-operation consensus batches (V8)
+# Rabia-RS — server-side batching and open-loop load (V9)
 
 Research implementation of Rabia's value-carrying Weak-MVC and in-memory state-machine replication. The original SOSP 2021 Rabia paper and [2024 errata](https://cs.nyu.edu/~apanda/classes/sp26/papers/rabia-errata.pdf) are the protocol references. V7 builds on V6 indexed application and parallel peer I/O. It retains out-of-window decisions and installs them in order as gaps close. Earlier branches remain available as baselines. **End-to-end verification and independent review remain open.**
 
 For a distributed run, follow the [CloudLab guide](docs/cloudlab.md). After collection, `python3 experiments/run.py` prints client and recovery metrics, packages the results in a `.tar.gz` archive, and prints its SHA-256 digest and an `scp` command to run on your local machine.
 
 V8 raises the consensus batch cap to 64 and uses peer protocol RB06. The [batching comparison](docs/cloudlab.md#compare-consensus-batches-of-32-and-64) pairs batches of 32 and 64 at each supported test lane count on the same build.
+
+
+## V9 request admission and batching
+
+- **Admission precedes consensus.** After decoding a complete client group, the receiving replica reserves one bounded ingress queue entry and operation credits for the entire group. If either resource is full, it returns one group-level overload frame (payload byte `0x03`) and submits none of that attempt's operations. The connection stays usable. Existing success and ID-conflict frames keep their encoding. Older clients need an update to recognize overload. The Rust CLI reports it as a retryable I/O error.
+- **Work and replies have separate lifetimes.** The application dynamically registers reply state before a batch is submitted. Each admitted group holds its credits until all its operation IDs have local applied results, including cached results. On response timeout or socket failure, the pending reply senders are detached during application maintenance. Operations already admitted can still apply. A TCP write-half close still allows replies. Retry unknown outcomes with the same operation IDs and payloads. The result cache remains in memory across requests and provides the existing crash-stop retry behavior.
+- **The router forms batches across connections.** With a positive wait, the router gathers requests up to the configured consensus batch size and flushes when full or when the first request in the buffer reaches its wait deadline. The timer runs on a monotonic clock. The deadline covers time in the router's batch buffer. Ingress queueing, OS scheduling, Tokio timer granularity, and downstream backpressure can add delay. With a wait of zero the router splits and submits each incoming group immediately, providing a baseline for the experiment. Consensus sees the same RB06 immutable commands, each with up to 64 operations. A transport group can span multiple decisions, and replies still follow the group's original request order.
+- **The server bounds connections and outstanding work independently.** Each TCP connection processes one group at a time, with at most 64 operations and one group of buffered replies. Decided operations are applied even if nobody is waiting for a reply. Client socket writes run on the client I/O runtime. The existing bounded lane, peer and apply queues still govern their respective stages.
+
+| Server setting | Range and default | Meaning |
+|---|---|---|
+| `RABIA_ADMISSION_OPERATIONS` | 1–262,144, default 32,768 | Per-replica operation credits. A group reserves all its credits at once. |
+| `RABIA_CLIENT_CONNECTIONS` | 1–262,144, default 4,096 | Per-replica concurrent TCP connection limit. Excess connections close before request processing. |
+| `RABIA_BATCH_WAIT_US` | 0–100,000, default 0 | Target wait in microseconds for the oldest buffered request. Zero preserves immediate flush. |
+| `RABIA_CONSENSUS_BATCH` | 1–64, default 1 | Maximum operations per consensus slot. |
+
+### V9 open-loop batching experiment
+
+Run from the checkout on node4.
+
+```bash
+git fetch origin
+git switch dev/v9-admission-batching
+git pull --ff-only
+python3 experiments/run.py --replicas 3 --suite experiments/suites/open-batching.json
+```
+
+The suite sends single operations on 384 connections with four consensus workers and 32 lanes. It runs each of 10k, 40k, 100k and 300k scheduled operations per second once at immediate flush and once at a 1 ms batching deadline. Compare the two wait settings at the same scheduled and achieved send rates. A configured rate is a workload target. The Python event loop, OS timers and available connections determine how many operations reach the socket.
+
+The scheduler assigns operations to replica destinations independently of replies. It skips scheduled sends when that destination has no idle connection. There is at most one RPC per connection and no unbounded client queue or automatic retry. `Sent` counts writes offered to the local TCP stack during the window. `Unsent` includes missed opportunities and connection errors before a write. `Rejected` counts explicit pre-admission replies. `Unknown` counts sent operations without a confirmed result after timeout or transport failure. On-time successful replies determine throughput, and later successful replies are counted as late. For open-loop runs, latency starts at the scheduled send time. Closed-loop runs still measure from actual send time.
+
+The harness prints client accounting and sampled batch occupancy, full batch share, oldest-request delay, reserved operation credits and merge-to-apply lag. Server samples include startup and drain. The controller writes the CSV and raw logs, packages the archive, and prints a local download command. The previous 4,096-operation harness precheck was removed so experiments can measure overload directly. Use the suite's `admission_operations` and `client_connections` settings to change the server limits.
+
+Verification covers whole-group rejection, cancellation, partial batches at a deadline, batching across groups, retry results after failure, and fixed-rate TCP load. Formal checks cover the existing consensus, equality and application contracts. Admission, timer scheduling and TCP behavior have runtime tests.
 
 ## Scope
 

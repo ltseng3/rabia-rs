@@ -22,7 +22,7 @@ from concurrent.futures import ThreadPoolExecutor
 from cluster import Remote, Topology, discover_ipoib
 from bootstrap import TOOLCHAIN, bootstrap
 from clock_sync import ClockCheckError, require_tolerance
-from metrics import summarize, protocol_samples, queue_drops, replica_summary
+from metrics import host_offer_rate, summarize, protocol_samples, queue_drops, replica_summary
 from reporting import archive_path, archive_results, case_label, print_summary
 from client import FMT, frame
 
@@ -41,36 +41,43 @@ def integer(suite, key, lo, hi):
 
 def cases(suite, topo):
     suite=dict(suite)
-    suite.setdefault('queue_capacity',65536)
+    suite.setdefault("queue_capacity", 65536)
+    suite.setdefault("admission_operations", 32768)
+    suite.setdefault("client_connections", 4096)
+    suite.setdefault("batch_wait_us", [0])
+    suite.setdefault("offered_ops_s", [0])
     for key, lo, hi in [
         ("server_cores",1,256), ("client_cores",1,1), ("client_workers",1,64),
         ("peer_workers",1,64), ("peer_batch",1,64), ("pipeline_rounds",1,64),
+        ("admission_operations",1,262144), ("client_connections",1,262144),
         ("app_window",1,4096), ("queue_capacity",1,262144), ("keys",1,2**32), ("write_pct",0,100),
         ("warmup_seconds",0,60), ("duration_seconds",1,60),
         ("drain_gap_seconds",1,20), ("request_timeout",1,30),
         ("repetitions",1,100), ("seed",0,2**63),
     ]:
         integer(suite,key,lo,hi)
-    keys = ("pipeline_lanes","consensus_workers","consensus_batches","transport_batches","total_clients")
-    for key, lo, hi in zip(keys, (1,1,1,0,len(topo.clients)), (64,64,64,64,4096)):
+    keys = ("pipeline_lanes","consensus_workers","consensus_batches","transport_batches",
+            "total_clients","batch_wait_us","offered_ops_s")
+    for key, lo, hi in zip(keys, (1,1,1,0,len(topo.clients),0,0), (64,64,64,64,4096,100000,1000000)):
         values = suite[key]
         if not isinstance(values,list) or not values or any(type(v) is not int or not lo<=v<=hi for v in values) or len(set(values))!=len(values):
             raise ValueError(f"{key} must be a nonempty distinct integer list in {lo}..{hi}")
+    if any(suite["offered_ops_s"]) and suite["transport_batches"] != [1]:
+        raise ValueError("open-loop runs require transport_batches=[1]")
     out=[]
-    for lanes,workers,cb,batch,clients,repeat in itertools.product(
+    for lanes,workers,cb,batch,clients,wait,rate,repeat in itertools.product(
         *(suite[k] for k in keys), range(suite["repetitions"])):
-        if workers>lanes or cb>max(1,batch):
+        if workers>lanes:
             continue
         targets=target_plan(topo,clients)
         loads=[sum(t.count(i) for t in targets.values()) for i in range(len(topo.replicas))]
-        if max(loads)*max(1,batch)>4096:
-            raise ValueError("maximum in-flight requests per replica exceeds 4096 waiters")
         out.append(dict(replicas=len(topo.replicas),client_hosts=len(topo.clients),
             pipeline_lanes=lanes,consensus_workers=workers,consensus_batch=cb,
             transport_batch=batch,total_clients=clients,inflight=clients*max(1,batch),
-            repeat=repeat,max_inflight_per_replica=max(loads)*max(1,batch),**{k:suite[k] for k in (
+            batch_wait_us=wait,offered_ops_s=rate,repeat=repeat,max_inflight_per_replica=max(loads)*max(1,batch),**{k:suite[k] for k in (
                 "server_cores","client_cores","client_workers","peer_workers","peer_batch",
-                "pipeline_rounds","app_window","queue_capacity","keys","write_pct","warmup_seconds",
+                "pipeline_rounds","app_window","queue_capacity","admission_operations","client_connections",
+                "keys","write_pct","warmup_seconds",
                 "duration_seconds","drain_gap_seconds","request_timeout","seed")}))
     if not out:
         raise ValueError("no compatible cases")
@@ -106,7 +113,9 @@ def server_env(case):
         ("PIPELINE_LANES","pipeline_lanes"),("CONSENSUS_WORKERS","consensus_workers"),
         ("CONSENSUS_BATCH","consensus_batch"),("PIPELINE_ROUNDS","pipeline_rounds"),
         ("CLIENT_WORKERS","client_workers"),("PEER_WORKERS","peer_workers"),
-        ("PEER_BATCH","peer_batch"),("APP_WINDOW","app_window"),("QUEUE_CAPACITY","queue_capacity"))} | {"RABIA_STATS":"1"}
+        ("PEER_BATCH","peer_batch"),("APP_WINDOW","app_window"),("QUEUE_CAPACITY","queue_capacity"),
+        ("ADMISSION_OPERATIONS","admission_operations"),("CLIENT_CONNECTIONS","client_connections"),
+        ("BATCH_WAIT_US","batch_wait_us"))} | {"RABIA_STATS":"1"}
 
 def put(remote,node,path,content):
     remote.command(node,f"printf %s {Q(content)} > {Q(path+'.tmp')} && mv {Q(path+'.tmp')} {Q(path)}")
@@ -291,7 +300,8 @@ def run_case(remote,topo,case,remote_dir,output,inventory,tolerance):
     """Run and drain one trial. Do NOT pull any result data here."""
     trial_id=uuid.uuid4().hex
     name=(f"n{case['replicas']}-p{case['pipeline_lanes']}-w{case['consensus_workers']}-cb{case['consensus_batch']}"
-          f"-b{case['transport_batch']}-c{case['total_clients']}-r{case['repeat']}")
+          f"-b{case['transport_batch']}-c{case['total_clients']}-wait{case['batch_wait_us']}"
+          f"-offer{case['offered_ops_s']}-r{case['repeat']}")
     result_dir=output/name
     result_dir.mkdir()
     folder=remote_dir+"/runs/"+trial_id
@@ -324,6 +334,7 @@ def run_case(remote,topo,case,remote_dir,output,inventory,tolerance):
             path=folder+"/client"
             offset,count=plan[node.id]
             cfg=dict(case,node=node.id,trial_id=trial_id,offset=offset,clients=count,targets=targets[node.id],
+                     host_offer_rate=host_offer_rate(case, offset, count),
                      addresses=[[topo.by_id(n).tcp_ip,topo.client_port] for n in topo.replicas],
                      seed=case["seed"]+case["repeat"]*1000003)
             remote.command(node,"mkdir -p "+Q(path))
@@ -512,7 +523,7 @@ def main():
     if a.smoke:
         suite.update(pipeline_lanes=[4],consensus_workers=[1],consensus_batches=[4],
                      transport_batches=[4],total_clients=[len(topo.clients)*2],
-                     repetitions=1,warmup_seconds=1,duration_seconds=3)
+                     repetitions=1,warmup_seconds=1,duration_seconds=3,batch_wait_us=[0],offered_ops_s=[0])
     if a.max_trials is not None and a.max_trials<1:
         raise ValueError("max-trials must be positive")
     plans=[cases(suite,t)[:a.max_trials] for t in topologies]
@@ -593,6 +604,9 @@ def main():
     fields=list(plan[0])+["status","completed","ops_per_second","p50_ms","p95_ms","p99_ms","late","reads","writes",
                          "min_client_ops_s","max_client_ops_s","max_client_cpu_seconds","max_start_late_ms","max_drain_ms","reported_drops","sampled_r0_slots","sampled_r0_empty_pct",
                          "sampled_r0_mean_batch","sampled_r0_local_fast_pct","sampled_r0_peak_buffered",
+                         "scheduled_ops_s","sent_ops_s","rejected_ops_s","unsent","unknown",
+                         "max_dispatch_lag_ms","rejected","sampled_batch_size","sampled_batch_oldest_ms",
+                         "sampled_full_batch_pct","sampled_reserved_ops","sampled_apply_lag",
                          "sampled_r0_merged","sampled_r0_applied","sampled_ingress_waits","sampled_outbound_drops","sampled_catchup_requests","sampled_catchup_decisions","sampled_max_future","sampled_applied_spread","error"]
     failures=execute_sweep(remote,topologies,plans,nodes,remote_dir,output,inventory,a.clock_tolerance_ms,fields)
     print("OUTPUT",output,flush=True)

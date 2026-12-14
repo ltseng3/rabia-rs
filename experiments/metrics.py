@@ -19,6 +19,12 @@ def percentile(hist, q, bin_ns):
             return (bucket + 1) * bin_ns / 1e6
     raise AssertionError("histogram accounting")
 
+def host_offer_rate(case, offset, count):
+    rate = case.get("offered_ops_s", 0)
+    total = case.get("total_clients", 1)
+    return rate * (offset + count) // total - rate * offset // total
+
+
 def summarize(case, records, expected, trial_id):
     for r in records:
         if any(type(r.get(k)) is not int or r[k] < 0 for k in _COUNTS):
@@ -30,11 +36,28 @@ def summarize(case, records, expected, trial_id):
         raise ValueError("missing or duplicate client result")
     hist = collections.Counter()
     rates = []
+    offered = case.get("offered_ops_s", 0)
+    offset = 0
+    for node, clients in expected.items():
+        # Assign load in the same order as the controller's client plan.
+        row = next(r for r in records if r["node"] == node)
+        rejected = row.get("rejected", 0)
+        if type(rejected) is not int or rejected < 0:
+            raise ValueError(f"invalid rejection count: node {node}")
+        if offered:
+            fields = ("scheduled", "sent", "unsent", "unknown", "rejected", "max_dispatch_lag_ns")
+            if any(type(row.get(k)) is not int or row[k] < 0 for k in fields):
+                raise ValueError(f"invalid open-loop counters: node {node}")
+            if (row["scheduled"] != host_offer_rate(case, offset, clients) * case["duration_seconds"]
+                    or row["sent"] + row["unsent"] != row["scheduled"]
+                    or row["completed"] + row["late"] + row["rejected"] + row["unknown"] != row["sent"]):
+                raise ValueError(f"open-loop operation accounting: node {node}")
+        offset += clients
     for r in records:
         if (r["trial_id"] != trial_id or r["clients"] != expected[r["node"]]
                 or r["measurement_seconds"] != case["duration_seconds"]
                 or r["errors"] != 0 or r["bin_ns"] != 10000
-                or r["completed"] <= 0 or r["completed"] != r["reads"] + r["writes"]
+                or r["completed"] != r["reads"] + r["writes"]
                 or not 0 <= r["start_late_ns"] <= 100_000_000):
             raise ValueError(f"invalid client result: node {r['node']}")
         h = {}
@@ -49,14 +72,24 @@ def summarize(case, records, expected, trial_id):
         rates.append(r["completed"] / r["measurement_seconds"])
     if len({r["scheduled_measurement_ns"] for r in records}) != 1:
         raise ValueError("different scheduled measurement windows")
-    return dict(**case, status="OK", completed=sum(hist.values()), ops_per_second=sum(rates),
-                p50_ms=percentile(hist,.50,10000), p95_ms=percentile(hist,.95,10000),
-                p99_ms=percentile(hist,.99,10000), late=sum(r["late"] for r in records),
+    summary = dict(**case, status="OK", completed=sum(hist.values()), ops_per_second=sum(rates),
+                p50_ms=percentile(hist,.50,10000) if hist else None,
+                p95_ms=percentile(hist,.95,10000) if hist else None,
+                p99_ms=percentile(hist,.99,10000) if hist else None, late=sum(r["late"] for r in records),
                 reads=sum(r["reads"] for r in records), writes=sum(r["writes"] for r in records),
                 min_client_ops_s=min(rates), max_client_ops_s=max(rates),
                 max_client_cpu_seconds=max(r["process_cpu_seconds"] for r in records),
                 max_start_late_ms=max(r["start_late_ns"] for r in records)/1e6,
                 max_drain_ms=max(r["drain_ns"] for r in records)/1e6)
+    summary["rejected"] = sum(r.get("rejected", 0) for r in records)
+    if offered:
+        duration = case["duration_seconds"]
+        for field in ("scheduled", "sent", "rejected"):
+            summary[field + "_ops_s"] = sum(r[field] for r in records) / duration
+        for field in ("unsent", "unknown"):
+            summary[field] = sum(r[field] for r in records)
+        summary["max_dispatch_lag_ms"] = max(r["max_dispatch_lag_ns"] for r in records) / 1e6
+    return summary
 
 def protocol_samples(log):
     return [{k:int(v) for k,v in re.findall(r"(\w+)=(\d+)", line)}
@@ -83,6 +116,18 @@ def replica_summary(replicas, samples, drops):
         if all(field in last.get(n, {}) for n in replicas):
             name = {"future_buffered": "max_future", "applied": "applied_spread"}.get(field, field)
             summary["sampled_" + name] = aggregate([last[n][field] for n in replicas])
+
+    if all("reserved_ops" in last.get(n, {}) for n in replicas):
+        summary["sampled_reserved_ops"] = max(last[n]["reserved_ops"] for n in replicas)
+    if all({"merged", "applied"} <= last.get(n, {}).keys() for n in replicas):
+        summary["sampled_apply_lag"] = max(max(0, last[n]["merged"] - last[n]["applied"]) for n in replicas)
+    batch_fields = {"submitted_batches", "submitted_ops", "full_batches", "batch_oldest_ns"}
+    if all(batch_fields <= last.get(n, {}).keys() for n in replicas):
+        batches = sum(last[n]["submitted_batches"] for n in replicas)
+        if batches:
+            summary["sampled_batch_size"] = sum(last[n]["submitted_ops"] for n in replicas) / batches
+            summary["sampled_batch_oldest_ms"] = sum(last[n]["batch_oldest_ns"] for n in replicas) / batches / 1e6
+            summary["sampled_full_batch_pct"] = 100 * sum(last[n]["full_batches"] for n in replicas) / batches
 
     # Replicated work is counted once. Leave undefined ratios blank.
     r0 = last.get(replicas[0], {})

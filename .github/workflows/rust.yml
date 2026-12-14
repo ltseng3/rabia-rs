@@ -10,6 +10,7 @@ on:
       - 'checks/pipeline_smoke.py'
       - 'checks/recovery_smoke.py'
       - 'checks/cloudlab_smoke.py'
+      - 'checks/admission_smoke.py'
       - 'experiments/**'
       - 'bench-rabia-*.sh'
       - 'rust-toolchain.toml'
@@ -44,6 +45,7 @@ jobs:
           python3 experiments/run.py --dry-run --smoke
           python3 experiments/run.py --dry-run --replicas 3 5 --max-trials 1
           python3 experiments/run.py --dry-run --replicas 3 5 --suite experiments/suites/batch64.json
+          python3 experiments/run.py --dry-run --replicas 3 --suite experiments/suites/open-batching.json
           python3 experiments/run.py --dry-run --topology experiments/topologies/apt8_five.json --max-trials 1
       - name: Test debug
         run: cargo test --locked
@@ -62,6 +64,8 @@ jobs:
           python3 checks/recovery_smoke.py
           python3 checks/cloudlab_smoke.py
           python3 checks/cloudlab_smoke.py --batch64
+          python3 checks/cloudlab_smoke.py --open-loop
+          python3 checks/admission_smoke.py
       - name: Formatting
         if: always()
         run: cargo fmt --all -- --check

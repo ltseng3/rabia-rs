@@ -1,0 +1,44 @@
+{
+  "name": "open-batching",
+  "pipeline_lanes": [
+    32
+  ],
+  "consensus_workers": [
+    4
+  ],
+  "consensus_batches": [
+    64
+  ],
+  "transport_batches": [
+    1
+  ],
+  "total_clients": [
+    384
+  ],
+  "server_cores": 4,
+  "client_cores": 1,
+  "client_workers": 1,
+  "peer_workers": 1,
+  "peer_batch": 16,
+  "pipeline_rounds": 2,
+  "app_window": 64,
+  "keys": 64,
+  "write_pct": 50,
+  "warmup_seconds": 2,
+  "duration_seconds": 5,
+  "drain_gap_seconds": 2,
+  "request_timeout": 10,
+  "repetitions": 1,
+  "seed": 2026,
+  "batch_wait_us": [
+    0,
+    1000
+  ],
+  "offered_ops_s": [
+    10000,
+    40000,
+    100000,
+    300000
+  ],
+  "admission_operations": 32768
+}

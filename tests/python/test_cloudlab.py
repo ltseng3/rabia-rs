@@ -39,11 +39,11 @@ class TestExperiments(unittest.TestCase):
 
     def test_reject_excess_and_bad_config(self):
         with self.assertRaises(ValueError):
-            cases(dict(self.suite,total_clients=[4096]),self.topo)
+            cases(dict(self.suite,total_clients=[4097]),self.topo)
         with self.assertRaises(ValueError):
             cases(dict(self.suite,pipeline_lanes=[0]),self.topo)
         with self.assertRaises(ValueError):
-            cases(dict(self.suite,transport_batches=[1]),self.topo)
+            cases(dict(self.suite,transport_batches=[1],consensus_workers=[64]),self.topo)
         with tempfile.TemporaryDirectory() as d:
             p=pathlib.Path(d)/"topo.json"
             obj=json.loads((ROOT/"experiments/topologies/apt8_five.json").read_text())
@@ -120,8 +120,8 @@ class TestFiveHost(unittest.TestCase):
                     self.assertLessEqual(case["max_inflight_per_replica"], 4096)
                     self.assertEqual(server_env(case)["RABIA_CONSENSUS_BATCH"],
                                      str(case["consensus_batch"]))
-        with self.assertRaisesRegex(ValueError, "4096 waiters"):
-            cases(dict(suite, total_clients=[193]), self.three)
+        self.assertEqual(cases(dict(suite, total_clients=[193]), self.three)[0]
+                         ["max_inflight_per_replica"], 4160)
         with self.assertRaisesRegex(ValueError, "consensus_batches"):
             cases(dict(suite, consensus_batches=[65]), self.three)
 

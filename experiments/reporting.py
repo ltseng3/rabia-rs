@@ -13,7 +13,7 @@ def case_label(case):
     return " ".join(f"{label}={case.get(key, '?')}" for label, key in (
         ("replicas", "replicas"), ("lanes", "pipeline_lanes"), ("workers", "consensus_workers"),
         ("batch", "consensus_batch"), ("group", "transport_batch"), ("clients", "total_clients"),
-        ("repeat", "repeat"),
+        ("batch_wait_us", "batch_wait_us"), ("offered_ops_s", "offered_ops_s"), ("repeat", "repeat"),
     ))
 
 
@@ -33,7 +33,7 @@ def print_summary(rows, selected):
     # Lift fixed settings out of the table, but never hide a sweep dimension.
     fixed = []
     columns = [("Replicas", "replicas"), ("Lanes", "pipeline_lanes"), ("Batch", "consensus_batch")]
-    for label, field in (("Clients", "total_clients"), ("Group", "transport_batch"),
+    for label, field in (("Wait µs", "batch_wait_us"), ("Clients", "total_clients"), ("Group", "transport_batch"),
                          ("Workers", "consensus_workers"), ("Queue", "queue_capacity"),
                          ("Repeat", "repeat")):
         values = {row.get(field) for row in rows}
@@ -60,6 +60,17 @@ def print_summary(rows, selected):
           number(row, "p99_ms", 2), number(row, "max_drain_ms", 1), number(row, "late")]
          for i, row in enumerate(rows, 1)),
     )
+    if any(row.get("offered_ops_s", 0) or row.get("rejected", 0) for row in rows):
+        lines += ["", "Load delivery   |   Offered, sent and rejected rates in ops/s"]
+        lines += _table(
+            ["Run", "Offered", "Sent", "Rejected", "Unsent", "Unknown", "Max send lag ms"],
+            ([str(i), number(row, "offered_ops_s"), number(row, "sent_ops_s", 1),
+              number(row, "rejected_ops_s", 1), number(row, "unsent"), number(row, "unknown"),
+              number(row, "max_dispatch_lag_ms", 2)]
+             for i, row in enumerate(rows, 1)),
+        )
+        lines.append("Retries are disabled. Unknown outcomes include timed-out sent requests.")
+        lines.append("Closed-loop rejection totals are recorded in summary.csv.")
     lines += ["", "Replica diagnostics   |   Last available samples"]
     lines += _table(
         ["Run", "Drops", "Ingress waits", "Catch-up reqs", "Catch-up slots", "Buffered", "Spread"],
@@ -74,6 +85,14 @@ def print_summary(rows, selected):
         "Spread is the difference between highest and lowest applied slot counts.",
         "Samples are asynchronous. A dash means unavailable.",
     ]
+    if any("sampled_reserved_ops" in row for row in rows):
+        lines += ["", "Admission and batch formation   |   Last available samples"]
+        lines += _table(
+            ["Run", "Reserved ops", "Apply lag slots", "Mean batch", "Full %", "Mean oldest ms"],
+            ([str(i), number(row, "sampled_reserved_ops"), number(row, "sampled_apply_lag"),
+              number(row, "sampled_batch_size", 2), number(row, "sampled_full_batch_pct", 1),
+              number(row, "sampled_batch_oldest_ms", 3)] for i, row in enumerate(rows, 1)),
+        )
     for i, row in enumerate(rows, 1):
         if row["status"] != "OK":
             reason = " ".join((row.get("error") or "unknown error").split())

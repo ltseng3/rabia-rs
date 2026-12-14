@@ -14,7 +14,7 @@ ROOT=pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(ROOT/"experiments"))
 from metrics import summarize
 
-def main(replicas, *, lanes, workers, batch, group):
+def main(replicas, *, lanes, workers, batch, group, rate=0, wait_us=0):
     socks=[socket.socket() for _ in range(2*replicas)]
     for s in socks: s.bind(("127.0.0.1",0))
     ports=[s.getsockname()[1] for s in socks]
@@ -24,7 +24,8 @@ def main(replicas, *, lanes, workers, batch, group):
         conf=p/"cluster.conf"
         conf.write_text("903128\n123\n"+"".join(f"127.0.0.1:{ports[2*i]} 127.0.0.1:{ports[2*i+1]}\n" for i in range(replicas)))
         env=dict(os.environ, RABIA_PIPELINE_LANES=str(lanes), RABIA_CONSENSUS_WORKERS=str(workers),
-                 RABIA_CONSENSUS_BATCH=str(batch), RABIA_PEER_BATCH="16")
+                 RABIA_CONSENSUS_BATCH=str(batch), RABIA_PEER_BATCH="16",
+                 RABIA_BATCH_WAIT_US=str(wait_us))
         files=[(p/f"r{i}.log").open("w") for i in range(replicas)]
         procs=[]; drivers=[]
         try:
@@ -44,7 +45,8 @@ def main(replicas, *, lanes, workers, batch, group):
                 cfg=dict(node=node,trial_id="smoke",offset=offset,clients=3,
                          addresses=[["127.0.0.1",port] for port in ports[1::2]],
                          seed=10,keys=64,write_pct=50,transport_batch=group,
-                         warmup_seconds=1,duration_seconds=1,drain_gap_seconds=1,request_timeout=5)
+                         warmup_seconds=1,duration_seconds=1,drain_gap_seconds=1,request_timeout=5,
+                         offered_ops_s=rate,host_offer_rate=rate//2)
                 path=p/f"client{node}.json"
                 path.write_text(json.dumps(cfg))
                 drivers.append(subprocess.Popen([sys.executable,ROOT/"experiments/client.py",path,gate],
@@ -56,11 +58,12 @@ def main(replicas, *, lanes, workers, batch, group):
                 out,err=d.communicate(timeout=20)
                 assert d.returncode==0,(out,err)
                 records.append(json.loads(next(l[7:] for l in out.splitlines() if l.startswith("RESULT "))))
-            result=summarize(dict(duration_seconds=1),records,{6:3,7:3},"smoke")
+            result=summarize(dict(duration_seconds=1, offered_ops_s=rate, total_clients=6),
+                             records, {6:3,7:3}, "smoke")
             assert result["completed"]>0
             assert all(x.poll() is None for x in procs)
             print(f"PASS: real TCP workload, replicas={replicas}, lanes={lanes}, workers={workers}, "
-                  f"batch={batch}, group={group}", result)
+                  f"batch={batch}, group={group}, offer={rate}", result)
         finally:
             for d in drivers+procs:
                 if d.poll() is None: d.terminate()
@@ -74,7 +77,12 @@ if __name__=="__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--batch64", action="store_true",
                         help="compare 32 and 64 consensus operations with group 64 on three replicas")
-    if parser.parse_args().batch64:
+    parser.add_argument("--open-loop", action="store_true",
+                        help="run fixed-rate single requests with server-side coalescing")
+    args = parser.parse_args()
+    if args.open_loop:
+        main(3, lanes=4, workers=2, batch=4, group=1, rate=2000, wait_us=1000)
+    elif args.batch64:
         for batch in (32, 64):
             main(3, lanes=64, workers=4, batch=batch, group=64)
     else:
