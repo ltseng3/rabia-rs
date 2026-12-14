@@ -13,21 +13,21 @@ ROOT=pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(ROOT/"experiments"))
 from metrics import summarize
 
-def main():
-    socks=[socket.socket() for _ in range(6)]
+def main(replicas):
+    socks=[socket.socket() for _ in range(2*replicas)]
     for s in socks: s.bind(("127.0.0.1",0))
     ports=[s.getsockname()[1] for s in socks]
     for s in socks: s.close()
     with tempfile.TemporaryDirectory() as tmp:
         p=pathlib.Path(tmp)
         conf=p/"cluster.conf"
-        conf.write_text("903128\n123\n"+"".join(f"127.0.0.1:{ports[2*i]} 127.0.0.1:{ports[2*i+1]}\n" for i in range(3)))
+        conf.write_text("903128\n123\n"+"".join(f"127.0.0.1:{ports[2*i]} 127.0.0.1:{ports[2*i+1]}\n" for i in range(replicas)))
         env=dict(os.environ,RABIA_PIPELINE_LANES="4",RABIA_CONSENSUS_WORKERS="2",
                  RABIA_CONSENSUS_BATCH="4",RABIA_PEER_BATCH="16")
-        files=[(p/f"r{i}.log").open("w") for i in range(3)]
+        files=[(p/f"r{i}.log").open("w") for i in range(replicas)]
         procs=[]; drivers=[]
         try:
-            for i in range(3):
+            for i in range(replicas):
                 procs.append(subprocess.Popen([ROOT/"target/debug/rabia-server",conf,str(i)],env=env,stdout=files[i],stderr=files[i]))
             deadline=time.monotonic()+10
             for port in ports[1::2]:
@@ -58,7 +58,7 @@ def main():
             result=summarize(dict(duration_seconds=1),records,{6:3,7:3},"smoke")
             assert result["completed"]>0
             assert all(x.poll() is None for x in procs)
-            print("PASS: multi-process CloudLab workload driver, real three-replica TCP, pooled latency",result)
+            print("PASS: multi-process CloudLab workload driver, real TCP, replicas=",replicas,"pooled latency",result)
         finally:
             for d in drivers+procs:
                 if d.poll() is None: d.terminate()
@@ -66,6 +66,8 @@ def main():
                 try: d.wait(timeout=3)
                 except subprocess.TimeoutExpired: d.kill(); d.wait()
             for f in files: f.close()
-            for i in range(3):
+            for i in range(replicas):
                 print(f"replica{i}:",(p/f"r{i}.log").read_text()[-2000:])
-if __name__=="__main__":main()
+if __name__=="__main__":
+    main(3)
+    main(5)

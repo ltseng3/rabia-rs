@@ -8,8 +8,9 @@ from unittest import mock
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "experiments"))
-from cluster import Remote, Topology
-from run import cases, client_plan, server_env, stop_node, start_node, status
+from cluster import Remote, Topology, discover_ipoib
+from run import (cases, client_plan, server_env, stop_node, start_node, status,
+                 target_plan, execute_sweep, wait_for, resolve_topologies, summarize_case)
 from metrics import summarize, protocol_samples, queue_drops
 
 class TestExperiments(unittest.TestCase):
@@ -98,4 +99,117 @@ class TestExperiments(unittest.TestCase):
             self.assertTrue(not cmdline.exists() or not cmdline.read_bytes())
             stop_node(remote,node,d)
 
+class TestFiveHost(unittest.TestCase):
+    def setUp(self):
+        self.three=Topology.load(ROOT/"experiments/topologies/apt5_three.json")
+        self.five=Topology.load(ROOT/"experiments/topologies/apt5_five.json")
+        self.suite=json.loads((ROOT/"experiments/suites/quick.json").read_text())
+
+    def test_exact_ssh_hosts_and_roles(self):
+        self.assertEqual([n.ssh_host for n in self.five.nodes],[
+            "apt036.apt.emulab.net","apt033.apt.emulab.net","apt031.apt.emulab.net",
+            "apt029.apt.emulab.net","apt030.apt.emulab.net"])
+        self.assertEqual(self.three.replicas,(0,1,2))
+        self.assertEqual(self.five.replicas,(0,1,2,3,4))
+        self.assertEqual(self.three.clients,self.five.clients)
+        self.assertEqual(len(self.five.active()),5)
+        self.assertEqual(self.five.by_id(4).role,"both")
+        self.assertEqual(self.five.controller_node_id,4)
+        with self.assertRaises(ValueError): self.five.config(1,2)
+
+    @staticmethod
+    def interfaces(ip):
+        return [{"link_type":"ether","flags":["UP"],"addr_info":[{"family":"inet","local":"10.10.1.254"}]},
+                {"link_type":"infiniband","flags":["UP"],"addr_info":[{"family":"inet","local":ip}]}]
+
+    def test_discovery_no_address_assumption(self):
+        self.assertEqual(discover_ipoib(self.interfaces("10.10.1.27")),"10.10.1.27")
+        with self.assertRaises(ValueError): discover_ipoib(self.interfaces("192.168.1.1"))
+        with self.assertRaises(ValueError):
+            discover_ipoib(self.interfaces("10.10.1.27")+self.interfaces("10.10.1.28"))
+        remote=mock.Mock()
+        remote.command.side_effect=lambda n,cmd:json.dumps(self.interfaces(f"10.10.1.{25-n.id}"))
+        t3,t5=resolve_topologies(remote,[self.three,self.five])
+        self.assertEqual(remote.command.call_count,5)
+        self.assertEqual(t3.by_id(0).tcp_ip,"10.10.1.25")
+        self.assertEqual(t5.by_id(4).tcp_ip,"10.10.1.21")
+        self.assertIn("10.10.1.21:7000",t5.config(1,2))
+
+    def test_remote_targets_and_waiter_budget(self):
+        for t in (self.three,self.five):
+            for count in (4,32,96,192):
+                targets=target_plan(t,count)
+                self.assertEqual(sum(map(len,targets.values())),count)
+                for host,items in targets.items():
+                    self.assertTrue(all(t.replicas[i]!=host for i in items))
+                loads=[sum(v.count(i) for v in targets.values()) for i in range(len(t.replicas))]
+                self.assertLessEqual(max(loads)-min(loads),2)
+            self.assertEqual(len(cases(self.suite,t)),6)
+            self.assertLessEqual(cases(self.suite,t)[0]["max_inflight_per_replica"],4096)
+
+    def test_result_requires_actual_process_exit(self):
+        remote=Remote("user",local_node_id=4)
+        node=self.five.by_id(4)
+        with tempfile.TemporaryDirectory() as d:
+            folder=pathlib.Path(d)
+            start_node(remote,node,d,["python3","-c",
+                "import time;print('RESULT {}',flush=True);time.sleep(.6)",d+"/token"],10)
+            import time
+            deadline=time.monotonic()+3
+            while "RESULT" not in (folder/"node.log").read_text():
+                self.assertLess(time.monotonic(),deadline)
+                time.sleep(.01)
+            self.assertNotEqual(status(remote,node,d),"RESULT")
+            while status(remote,node,d)!="RESULT":
+                self.assertLess(time.monotonic(),deadline)
+                time.sleep(.02)
+            self.assertEqual((folder/"exit").read_text().strip(),"0")
+            stop_node(remote,node,d)
+
+    def test_all_trials_finish_before_any_bulk_transfer(self):
+        plans=[[dict(replicas=3,repeat=0),dict(replicas=3,repeat=1)],[dict(replicas=5,repeat=0)]]
+        calls=[]
+        def run(remote,t,case,*args):
+            calls.append(("run",case["replicas"],case["repeat"]))
+            return pathlib.Path(str(len(calls))),dict(execution_complete=True,cleanup_errors=[],case=case)
+        def collect(*args):
+            calls.append(("collect",))
+            return {}
+        def summary(t,path,m,*args):
+            return dict(**m["case"],status="OK")
+        with tempfile.TemporaryDirectory() as d, \
+                mock.patch("run.run_case",side_effect=run), \
+                mock.patch("run.collect_sweep",side_effect=collect), \
+                mock.patch("run.summarize_case",side_effect=summary):
+            result=execute_sweep(mock.Mock(),[self.three,self.five],plans,
+                self.five.active(),"/tmp/rabia-test",pathlib.Path(d),{},100,["replicas","repeat","status"])
+            self.assertEqual(result,0)
+            self.assertEqual(calls,[("run",3,0),("run",3,1),("run",5,0),("collect",)])
+            self.assertEqual(len((pathlib.Path(d)/"summary.csv").read_text().splitlines()),4)
+
+    def test_uncertain_cleanup_prevents_collection(self):
+        with tempfile.TemporaryDirectory() as d, \
+                mock.patch("run.run_case",return_value=(pathlib.Path("x"),
+                    dict(execution_complete=False,cleanup_errors=["not stopped"]))), \
+                mock.patch("run.collect_sweep") as collect:
+            result=execute_sweep(mock.Mock(),[self.three],[[{}]],self.three.active(),
+                "/tmp/rabia-test",pathlib.Path(d),{},100,[])
+            self.assertEqual(result,1)
+            collect.assert_not_called()
+
+    def test_bulk_collection_local_and_ssh(self):
+        remote=Remote("user",local_node_id=4)
+        with tempfile.TemporaryDirectory() as d:
+            source=pathlib.Path(d)/"runs"
+            source.mkdir()
+            (source/"test.log").write_text("test")
+            dest=pathlib.Path(d)/"archive"
+            remote.collect_tree(self.five.by_id(4),str(source),dest)
+            self.assertEqual((dest/"test.log").read_text(),"test")
+            with mock.patch("cluster.subprocess.run") as call:
+                remote.collect_tree(self.five.by_id(1),"/tmp/rabia-test/runs",dest)
+                cmd=call.call_args.args[0]
+                self.assertIn("user@apt033.apt.emulab.net:/tmp/rabia-test/runs/",cmd)
+
 if __name__=="__main__": unittest.main()
+

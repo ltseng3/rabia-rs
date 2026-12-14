@@ -117,7 +117,7 @@ def start_node(remote,node,folder,argv,watchdog):
     supervisor=(f"{command} & child=$!; printf '%s\\n' \"$child\" > {Q(folder+'/pid.tmp')}; "
                 f"mv {Q(folder+'/pid.tmp')} {Q(folder+'/pid')}; wait \"$child\"; rc=$?; "
                 f"printf '%s\\n' \"$rc\" > {Q(folder+'/exit.tmp')}; mv {Q(folder+'/exit.tmp')} {Q(folder+'/exit')}")
-    remote.command(node,f"mkdir -p {Q(folder)} && (nohup bash -c {Q(supervisor)} "
+    remote.command(node,f"mkdir -p {Q(folder)} && touch {Q(folder+'/launch')} && (nohup bash -c {Q(supervisor)} "
         f"> {Q(folder+'/node.log')} 2>&1 < /dev/null & "
         f"for i in $(seq 1 100); do test -f {Q(folder+'/pid')} && exit 0; sleep .02; done; exit 1)")
 
@@ -126,6 +126,8 @@ def stop_node(remote,node,folder):
     # watchdog's command line; a recycled PID with different args is ignored.
     script=("import pathlib,os,signal,sys,time\n"
             "p=pathlib.Path(sys.argv[1]); token=str(p).encode()+b'/'\n"
+            "if (p/'launch').exists() and not (p/'pid').exists():\n"
+            " raise RuntimeError('launch attempted but missing watchdog PID')\n"
             "if (p/'pid').exists():\n"
             " pid=int((p/'pid').read_text()); c=pathlib.Path(f'/proc/{pid}/cmdline')\n"
             " def ours():\n"
@@ -418,6 +420,34 @@ def summarize_case(topo,result_dir,manifest,output,collection_errors):
         return dict(**case,status="FAILED",error="; ".join(manifest["errors"]+manifest["cleanup_errors"]+manifest["collection_errors"]))
     return manifest["summary"]
 
+def execute_sweep(remote,topologies,plans,nodes,remote_dir,output,inventory,tolerance,fields):
+    attempts=[]
+    for t,cs in zip(topologies,plans):
+        for case in cs:
+            print("RUN",json.dumps(case),flush=True)
+            result_dir,manifest=run_case(remote,t,case,remote_dir,output,inventory,tolerance)
+            attempts.append((t,result_dir,manifest))
+            print("COMPLETE" if manifest["execution_complete"] else "FAILED",result_dir.name,flush=True)
+            if manifest["cleanup_errors"]:
+                # Do not start another trial or pull while any process might
+                # still write. The watchdogs and remote raw files remain.
+                print("ERROR cleanup uncertain; remote logs retained at",remote_dir,flush=True)
+                return 1
+    # Barrier across every selected case and every selected replica count.
+    # No data transfer before reaching this point. A Ctrl-C leaves the raw
+    # logs on the hosts rather than collecting a partial sweep as complete.
+    print("COLLECT all completed trials from",len(nodes),"hosts",flush=True)
+    collection_errors=collect_sweep(remote,nodes,remote_dir,output)
+    failures=0
+    with (output/"summary.csv").open("w",newline="") as f:
+        w=csv.DictWriter(f,fieldnames=fields);w.writeheader()
+        for t,result_dir,manifest in attempts:
+            row=summarize_case(t,result_dir,manifest,output,collection_errors)
+            w.writerow(row);f.flush()
+            print("METRICS",json.dumps(row),flush=True)
+            failures+=row["status"]!="OK"
+    return failures
+
 def main():
     p=argparse.ArgumentParser(description=__doc__)
     group=p.add_mutually_exclusive_group()
@@ -430,6 +460,7 @@ def main():
     p.add_argument("--remote-dir")
     p.add_argument("--out",type=pathlib.Path)
     p.add_argument("--dry-run",action="store_true")
+    p.add_argument("--preflight-only",action="store_true",help="discover addresses and validate all hosts without deploying")
     p.add_argument("--smoke",action="store_true")
     p.add_argument("--max-trials",type=int)
     p.add_argument("--repetitions",type=int)
@@ -473,7 +504,7 @@ def main():
     remote=Remote(a.ssh_user or topo.ssh_user,a.identity,local_node_id=topo.controller_node_id)
     (output/"suite.json").write_text(json.dumps(suite,indent=2)+"\n")
     (output/"topology-requested.json").write_text(json.dumps([dataclasses.asdict(t) for t in topologies],indent=2)+"\n")
-    (output/"source.json").write_text(json.dumps(dict(commit=commit,remote_dir=remote_dir,controller=topo.controller_node_id),indent=2)+"\n")
+    (output/"source.json").write_text(json.dumps(dict(commit=commit,remote_dir=remote_dir,controller=topo.controller_node_id,ssh_user=remote.user,clock_tolerance_ms=a.clock_tolerance_ms),indent=2)+"\n")
     print("PREFLIGHT",flush=True)
     topologies=resolve_topologies(remote,topologies)
     (output/"topology.json").write_text(json.dumps([dataclasses.asdict(t) for t in topologies],indent=2)+"\n")
@@ -481,6 +512,9 @@ def main():
     nodes=tuple({n.id:n for t in topologies for n in t.active()}.values())
     replica_nodes=tuple({i:t.by_id(i) for t in topologies for i in t.replicas}.values())
     print("IPoIB",json.dumps({n.id:n.tcp_ip for n in nodes}),flush=True)
+    if a.preflight_only:
+        print("OUTPUT",output,flush=True)
+        return 0
     # Deploy a committed source snapshot, never rsync credentials or
     # untracked data from the checkout. No --delete and no remote git auth.
     print("DEPLOY",flush=True)
@@ -505,39 +539,7 @@ def main():
                          "min_client_ops_s","max_client_ops_s","max_client_cpu_seconds","max_start_late_ms","max_drain_ms","reported_drops","sampled_r0_slots","sampled_r0_empty_pct",
                          "sampled_r0_mean_batch","sampled_r0_local_fast_pct","sampled_r0_peak_buffered",
                          "sampled_r0_merged","sampled_r0_applied","error"]
-    attempts=[]
-    abort=False
-    try:
-        for t,cs in zip(topologies,plans):
-            for case in cs:
-                print("RUN",json.dumps(case),flush=True)
-                result_dir,manifest=run_case(remote,t,case,remote_dir,output,inventory,a.clock_tolerance_ms)
-                attempts.append((t,result_dir,manifest))
-                print("COMPLETE" if manifest["execution_complete"] else "FAILED",result_dir.name,flush=True)
-                if manifest["cleanup_errors"]:
-                    abort=True
-                    break
-            if abort:
-                break
-    finally:
-        # No bulk transfer in run_case. All attempts finish first, including
-        # all selected replica counts. If cleanup is uncertain, do not pull
-        # while a process could still write; retain the remote files.
-        if abort:
-            print("ERROR cleanup uncertain; remote logs retained at",remote_dir,flush=True)
-            return 1
-        print("COLLECT all completed trials from",len(nodes),"hosts",flush=True)
-        collection_errors=collect_sweep(remote,nodes,remote_dir,output)
-        failures=0
-        with (output/"summary.csv").open("w",newline="") as f:
-            w=csv.DictWriter(f,fieldnames=fields);w.writeheader()
-            for t,result_dir,manifest in attempts:
-                row=summarize_case(t,result_dir,manifest,output,collection_errors)
-                w.writerow(row);f.flush()
-                print("METRICS",json.dumps(row),flush=True)
-                failures+=row["status"]!="OK"
-        if len(attempts)!=len(plan):
-            failures+=1
+    failures=execute_sweep(remote,topologies,plans,nodes,remote_dir,output,inventory,a.clock_tolerance_ms,fields)
     print("OUTPUT",output,flush=True)
     return int(failures>0)
 
