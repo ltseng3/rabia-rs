@@ -1,6 +1,6 @@
 //! Canonical, bounded binary peer codec. Tested, not yet formally verified.
 //! Transport binds sender and cluster; decoded bytes alone are not authentic.
-use crate::request::request_of;
+use crate::request::{Operation, request_of};
 use crate::rules::MAX_BATCH_TAIL;
 use crate::smr::PeerMessage;
 use crate::{BatchItem, Command, MAX_BATCH, Message, Phase, Slot, Value, Vote};
@@ -223,6 +223,41 @@ pub fn decode_client(bytes: &[u8]) -> Result<crate::request::Request, DecodeErro
         return Err(DecodeError::Invalid);
     }
     request_of(c).ok_or(DecodeError::Invalid)
+}
+
+pub fn encode_submission(operation: Operation) -> [u8; 14] {
+    let (op, key, value) = match operation {
+        Operation::Get { key } => (0, key, 0),
+        Operation::Put { key, value } => (1, key, value),
+        Operation::Delete { key } => (2, key, 0),
+    };
+    let mut frame = [0; 14];
+    frame[0] = 7;
+    frame[1] = op;
+    frame[2..6].copy_from_slice(&key.to_be_bytes());
+    frame[6..].copy_from_slice(&value.to_be_bytes());
+    frame
+}
+
+pub(crate) fn decode_submission(bytes: &[u8]) -> Result<Operation, DecodeError> {
+    if bytes.first() == Some(&0) {
+        // Compatibility with existing tools. A legacy ID has no server meaning.
+        return Ok(decode_client(bytes)?.operation);
+    }
+    let mut r = Reader { bytes };
+    if r.u8()? != 7 {
+        return Err(DecodeError::Invalid);
+    }
+    let (op, key, value) = (r.u8()?, u32::from_be_bytes(r.take()?), r.u64()?);
+    if !r.bytes.is_empty() {
+        return Err(DecodeError::Trailing);
+    }
+    match op {
+        0 if value == 0 => Ok(Operation::Get { key }),
+        1 => Ok(Operation::Put { key, value }),
+        2 if value == 0 => Ok(Operation::Delete { key }),
+        _ => Err(DecodeError::Invalid),
+    }
 }
 pub fn encode_response(r: crate::request::Response) -> Vec<u8> {
     use crate::request::Response;

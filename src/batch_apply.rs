@@ -99,6 +99,14 @@ impl OrderedMachine {
         requires self.wf()
         ensures r==crate::kv::cached(self.snap().applied,request)
     {self.machine.completed(request)}
+    pub(crate) fn get(&self,key:u32)->(r:Option<u64>)
+        requires self.wf()
+        ensures r==crate::kv::lookup(self.snap().cells,key)
+    {self.machine.get(key)}
+    pub(crate) fn has_completed(&self,id:RequestId)->(r:bool)
+        requires self.wf()
+        ensures r==crate::kv::has_id(self.snap().applied,id)
+    {self.machine.has_completed(id)}
     /// The actual application owner's only mutation entry point.
     /// Empty request sequence represents an empty decided slot.
     pub fn apply(&mut self,slot:u64,requests:&[Request])->(r:Option<Vec<(RequestId,Response)>>)
@@ -123,6 +131,12 @@ impl OrderedMachine {
 }
 
 } // verus!
+
+impl Default for OrderedMachine {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 #[cfg(test)]
 mod tests {

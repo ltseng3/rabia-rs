@@ -1,34 +1,28 @@
 use rabia_rs::{
-    request::{Operation, Request, RequestId, Response},
-    runtime::call,
+    request::{Operation, Response},
+    runtime::submit,
 };
+
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let a: Vec<_> = std::env::args().collect();
-    if a.len() < 6 {
-        return Err("usage: rabia-cli ADDR CLIENT_ID SEQ get|put|delete KEY [VALUE]".into());
-    }
-    let key = a[5].parse()?;
-    let operation = match (a[4].as_str(), a.len()) {
-        ("get", 6) => Operation::Get { key },
-        ("put", 7) => Operation::Put {
-            key,
-            value: a[6].parse()?,
-        },
-        ("delete", 6) => Operation::Delete { key },
-        _ => return Err("invalid operation".into()),
+    let args: Vec<_> = std::env::args().skip(1).collect();
+    let usage = "usage: rabia-cli ADDR get|put|delete KEY [VALUE]";
+    let (addr, operation) = match args.as_slice() {
+        [addr, verb, key] if verb == "get" => (addr, Operation::Get { key: key.parse()? }),
+        [addr, verb, key, value] if verb == "put" => (
+            addr,
+            Operation::Put {
+                key: key.parse()?,
+                value: value.parse()?,
+            },
+        ),
+        [addr, verb, key] if verb == "delete" => (addr, Operation::Delete { key: key.parse()? }),
+        _ => return Err(usage.into()),
     };
-    let request = Request {
-        id: RequestId {
-            client: a[2].parse()?,
-            sequence: a[3].parse()?,
-        },
-        operation,
-    };
-    match call(a[1].parse()?, request).await? {
+    match submit(addr.parse()?, operation).await? {
         Response::Value(Some(v)) => println!("{v}"),
         Response::Value(None) => println!("none"),
-        Response::IdConflict => println!("conflict"),
+        Response::IdConflict => return Err("unexpected request ID conflict".into()),
     }
     Ok(())
 }

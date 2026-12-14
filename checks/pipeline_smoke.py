@@ -69,10 +69,10 @@ def main():
                 assert x[-1]["executed"]==1, x
             procs[2].kill()
             procs[2].wait(timeout=5)
-            assert call(0,req(100,1,1,9,123)) is None  # exact retry, another lane
-            assert call(1,req(100,1,1,9,999))=="conflict"
-            assert call(0,req(101,1,0,9))==123
-            print("PASS: idle earlier lanes agree no-ops, bounded window, quiescence and cross-lane retry after crash")
+            assert call(0,req(100,1,1,9,123)) ==123  # fresh submission on another lane
+            assert call(1,req(100,1,1,9,999))==123
+            assert call(0,req(101,1,0,9))==999
+            print("PASS: idle earlier lanes agree no-ops, bounded window, quiescence and fresh cross-lane submissions after crash")
         finally:
             for p in procs:
                 if p.poll() is None: p.terminate()

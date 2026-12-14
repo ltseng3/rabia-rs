@@ -42,7 +42,7 @@ class TestOpenLoop(unittest.IsolatedAsyncioTestCase):
             cfg = dict(clients=1, offset=0, targets=[0], addresses=[address], host_offer_rate=2000,
                        write_pct=50, keys=16, request_timeout=.5)
             begin = time.monotonic_ns() + 2_000_000
-            row = await open_phase(cfg, sessions, [0], [random.Random(1)],
+            row = await open_phase(cfg, sessions, [random.Random(1)],
                                    begin, begin + 300_000_000, True)
             self.assertEqual(row["scheduled"], 600)
             self.assertEqual(row["sent"] + row["unsent"], 600)
@@ -97,7 +97,7 @@ class TestOpenLoop(unittest.IsolatedAsyncioTestCase):
             cfg = dict(clients=1, offset=0, targets=[0], addresses=[address], host_offer_rate=160,
                        transport_batch=8, send_lag_us=20000, write_pct=50, keys=16, request_timeout=.5)
             begin = time.monotonic_ns() + 2_000_000
-            row = await open_phase(cfg, sessions, [0], [random.Random(7)],
+            row = await open_phase(cfg, sessions, [random.Random(7)],
                                    begin, begin + 450_000_000, True)
             self.assertEqual(row["scheduled"], 72)
             self.assertEqual(row["rejected"], 8)
@@ -136,20 +136,20 @@ class TestOpenLoop(unittest.IsolatedAsyncioTestCase):
 
 
 class TestEncodingAndShards(unittest.TestCase):
-    def test_group_encoding_preserves_individual_ids(self):
+    def test_group_encoding_carries_only_operations(self):
         cfg = dict(write_pct=100, keys=16)
         for count in (1, 5, 64):
-            ops, payload = make_group(cfg, 12, 97, random.Random(9), count)
+            ops, payload = make_group(cfg, random.Random(9), count)
             self.assertEqual(ops, [1] * count)
             start = 0
             if count > 1:
                 self.assertEqual(struct.unpack_from(">HBH", payload), (3, 6, count))
                 start = 5
-            for i in range(count):
+            for _ in range(count):
                 size = struct.unpack_from(">H", payload, start)[0]
                 self.assertEqual(size, FMT.size)
-                tag, client, seq, proxy_seq, proxy, op, key, _ = FMT.unpack_from(payload, start + 2)
-                self.assertEqual((tag, client, seq, proxy_seq, proxy, op), (0, 12, 97 + i, 0, 0, 1))
+                tag, op, key, _ = FMT.unpack_from(payload, start + 2)
+                self.assertEqual((tag, op), (7, 1))
                 self.assertIn(key, range(16))
                 start += 2 + size
             self.assertEqual(start, len(payload))

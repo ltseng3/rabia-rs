@@ -13,8 +13,8 @@ import time
 
 from driver_pool import sharded_workload
 
-FMT = struct.Struct(">BQQQHBIQ")
-REQUEST_FRAME = struct.Struct(">HBQQQHBIQ")
+FMT = struct.Struct(">BBIQ")
+REQUEST_FRAME = struct.Struct(">HBBIQ")
 GROUP_HEADER = struct.Struct(">HBH")
 BIN_NS = 10_000
 SECOND_NS = 1_000_000_000
@@ -94,7 +94,7 @@ def target(cfg, i):
     return cfg["targets"][i] if "targets" in cfg else (cfg["offset"] + i) % len(cfg["addresses"])
 
 
-def make_group(cfg, identity, sequence, rng, count):
+def make_group(cfg, rng, count):
     """Encode the group's requests into a single allocation and TCP write."""
     prefix = GROUP_HEADER.size if count > 1 else 0
     payload = bytearray(prefix + count * REQUEST_FRAME.size)
@@ -107,12 +107,12 @@ def make_group(cfg, identity, sequence, rng, count):
         key = rng.randrange(keys)
         value = rng.getrandbits(64) if op else 0
         REQUEST_FRAME.pack_into(payload, prefix + i * REQUEST_FRAME.size,
-                                FMT.size, 0, identity, sequence + i, 0, 0, op, key, value)
+                                FMT.size, 7, op, key, value)
         operations.append(op)
     return operations, payload
 
 
-async def phase(cfg, sessions, seqs, rngs, begin, end, measure):
+async def phase(cfg, sessions, rngs, begin, end, measure):
     start_late = await wait_for_phase(begin)
     stop = asyncio.Event()
 
@@ -126,8 +126,7 @@ async def phase(cfg, sessions, seqs, rngs, begin, end, measure):
         address = cfg["addresses"][target(cfg, i)]
         rng = rngs[i]
         while not stop.is_set() and time.monotonic_ns() < end:
-            ops, payload = make_group(cfg, identity, seqs[i] + 1, rng, count)
-            seqs[i] += count
+            ops, payload = make_group(cfg, rng, count)
             sent = time.monotonic_ns()
             replies = Replies()
             try:
@@ -168,7 +167,7 @@ def groups_before(since_begin, rate, stride):
     return (max(0, since_begin) * rate + stride - 1) // stride
 
 
-async def open_phase(cfg, sessions, seqs, rngs, begin, end, measure):
+async def open_phase(cfg, sessions, rngs, begin, end, measure):
     """Schedule groups by operation rate, with at most one RPC per socket."""
     start_late = await wait_for_phase(begin)
     rate = cfg["host_offer_rate"]
@@ -205,9 +204,7 @@ async def open_phase(cfg, sessions, seqs, rngs, begin, end, measure):
             if time.monotonic_ns() >= send_by:
                 counts["pacing_missed"] += count
                 return
-            identity = cfg["offset"] + i + 1
-            ops, payload = make_group(cfg, identity, seqs[i] + 1, rngs[i], count)
-            seqs[i] += count
+            ops, payload = make_group(cfg, rngs[i], count)
             async with asyncio.timeout(cfg["request_timeout"]):
                 sessions[i] = await request_group(
                     sessions[i], cfg["addresses"][target_cycle[i]], payload, ops, end, due,
@@ -281,7 +278,6 @@ async def open_phase(cfg, sessions, seqs, rngs, begin, end, measure):
 
 async def workload(cfg, start_file):
     sessions = [None] * cfg["clients"]
-    seqs = [0] * cfg["clients"]
     rngs = [random.Random(cfg["seed"] + cfg["offset"] + i) for i in range(cfg["clients"])]
     run_phase = open_phase if cfg.get("offered_ops_s", 0) else phase
     if run_phase is open_phase:
@@ -310,9 +306,9 @@ async def workload(cfg, start_file):
     end = measured + int(cfg["duration_seconds"] * 1e9)
     try:
         if warm:
-            await run_phase(cfg, sessions, seqs, rngs, begin, begin + warm, False)
+            await run_phase(cfg, sessions, rngs, begin, begin + warm, False)
         cpu0 = time.process_time_ns()
-        row = await run_phase(cfg, sessions, seqs, rngs, measured, end, True)
+        row = await run_phase(cfg, sessions, rngs, measured, end, True)
         row["process_cpu_seconds"] = (time.process_time_ns() - cpu0) / SECOND_NS
         row["max_worker_cpu_seconds"] = row["process_cpu_seconds"]
         row["measurement_seconds"] = cfg["duration_seconds"]

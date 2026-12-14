@@ -95,7 +95,7 @@ def main(replicas, *, lanes, workers, batch, group, rate=0, wait_us=0, client_co
                     work = [s for s in samples if s["node"] == i and
                             {"batch_decodes", "batch_decode_reuses", "pending_batches_examined"} <= s.keys()]
                     assert work and max(s["batch_decodes"] for s in work) > 0, (i, work)
-                    assert max(s["pending_batches_examined"] for s in work) > 0, (i, work)
+                    assert max(s["pending_batches_examined"] for s in work) == 0, (i, work)
                 errors = collect_profile(p, sources, samples, begin, duration * 10**9)
                 assert not errors, errors
                 queues = list(csv.DictReader((p / "profile-queues.csv").read_text().splitlines()))

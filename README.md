@@ -1,13 +1,32 @@
-# Rabia-RS — server-side batching and open-loop load (V9)
+# Rabia-RS — stateless client submissions
 
 Research implementation of Rabia's value-carrying Weak-MVC and in-memory state-machine replication. The original SOSP 2021 Rabia paper and [2024 errata](https://cs.nyu.edu/~apanda/classes/sp26/papers/rabia-errata.pdf) are the protocol references. V7 builds on V6 indexed application and parallel peer I/O. It retains out-of-window decisions and installs them in order as gaps close. Earlier branches remain available as baselines. **End-to-end verification and independent review remain open.**
 
 For a distributed run, follow the [CloudLab guide](docs/cloudlab.md). After collection, `python3 experiments/run.py` prints client and recovery metrics, packages the results in a `.tar.gz` archive, and prints its SHA-256 digest and an `scp` command to run on your local machine.
 
-V8 raises the consensus batch cap to 64 and uses peer protocol RB06. The [batching comparison](docs/cloudlab.md#compare-consensus-batches-of-32-and-64) pairs batches of 32 and 64 at each supported test lane count on the same build.
+V8 raised the consensus batch cap to 64 and used peer protocol RB06. The [batching comparison](docs/cloudlab.md#compare-consensus-batches-of-32-and-64) pairs batches of 32 and 64 at each supported test lane count on the same build.
 
 
-## V9 request admission and batching
+## Stateless client submissions
+
+A client sends an operation and learns the outcome from its reply. A successful reply follows consensus and ordered local KV execution. A timeout or disconnect leaves the outcome unknown. Resubmitting is a fresh operation, even if the bytes are identical, and both submissions can take effect. Automatic retries remain disabled in the harness. An explicit pre-admission overload response means the entire transport group was rejected before entering the router and may be retried. The TCP runtime stays in-memory and crash-stop. Start a fresh cluster after shutdown. A new process incarnation separates identifiers across process lifetimes but provides no state recovery or permission to rejoin a live cluster after losing state.
+
+- **Wire and identity.** A native client frame carries the operation, key, and value in a 14-byte payload. Transport groups and ordered responses use the existing framing. The server still accepts legacy 40-byte request frames and ignores their client and sequence fields. The CLI and workload generator send the compact format. The router assigns a batch ID `(origin replica, 128-bit process incarnation, batch sequence)`. The incarnation is sampled once from the OS random source per process, and the router increments the sequence once per batch with overflow checking. The operation offset identifies the reply within the batch. Peer protocol `RB07` uses the two existing inline identity fields to carry the incarnation, repeated in the tail for compatibility with the inline representation. This preserves the peer frame sizes and the complete command compared by Weak-MVC. All replicas in a cluster must use the same protocol version.
+- **Ordering and retirement.** The lane still validates command identity against its bounded registry. Installing a nonempty decision marks that exact batch as installed and removes its pending entry by key. A later announcement of that batch cannot make it pending again. Unrelated pending batches are untouched. The TCP runtime does no per-request ordered-ID insertion or overlap scan. The standalone `Engine` retains its original logical-request contract for the existing reference tests and callers.
+- **Global apply and replies.** The router queues waiter registration before publishing the batch to the lane. The merger supplies the full batch identity and validated operations in contiguous global slot order. Apply records the first occurrence of each batch and executes its operations in offset order through the shared KV storage kernel. A repeated decision advances the application cursor without another execution or reply. Only the originating replica with the matching incarnation publishes response vectors. The reply thread looks up the batch and delivers by offset. If a receiver has closed, sending its result has no effect. A transport group can span batches, but the connection writes replies in its original request order. Admission credits remain reserved until the group's committed results have been handled, including when a client disconnects.
+- **Trade-offs.** The apply path keeps one identity per applied batch, bounded by the lifetime slot limit, and no permanent per-operation response history. The lane still retains command identities for detecting conflicting content and serving the existing recovery path. Ordered application needs batch replay protection even with stateless clients because replicas can learn the same immutable batch in more than one slot. The router and application share one bounded reply mailbox. Slow reply handling can still propagate backpressure. At-most-once semantics across independent client submissions would require a separate logical operation identifier and result-retention contract.
+
+**Example.** A client sends `PUT(x, 7)` and disconnects. Its submission is in batch `(replica 0, epoch 1, sequence 8)`. It reconnects to replica 1 and sends the same bytes. That creates a new submission and may execute again. A later consensus slot carrying the original batch again advances the merged application slot without a second write from that batch. The original result can never satisfy the reconnect's waiter.
+
+`batch_replays` in the replica stats and `protocol-samples.csv` counts globally applied slots skipped as batch replays. `pending_batches_examined` is zero for the stateless TCP path. Compare those with completed throughput, p99, and the `register`, `apply`, and `reply` handoffs. The `register` handoff for this revision measures router-to-reply registration, so it has a different endpoint from V9's router-to-apply registration.
+
+### Verification of stateless submissions
+
+- Rust 1.99.1 passes `cargo test --locked` and `cargo test --locked --release` with 45 passing tests in each mode. The existing ignored request-index growth test also passes when run explicitly. `cargo fmt --all -- --check` and `cargo clippy --locked --all-targets -- -D warnings` pass. The regression tests cover exact-key retirement, late replies, fresh retries, old incarnations, a repeated batch in a later slot, response ordering, and admission credits held after a disconnect. Three executable negative controls fail when replay suppression, incarnation matching, or exact retirement is deliberately broken.
+- `python3 -m unittest discover -s tests/python -v` passes 48 tests. The real localhost process checks cover three and five replicas, persistent 64-operation groups, overload without partial acceptance, a replica crash, and pause/resume catch-up. The TCP test checks a concurrent same-key history against a sequential KV model. Both open-loop modes and the profiled workload pass on localhost. The profile smoke check observes zero retirement scan entries.
+- `bash checks/run_smt.sh` returns all 26 expected results both before and after the change. Verus `0.2026.10.18.7d82994` passes the eight existing proof roots and rejects all 37 existing proof mutations. The shared KV operation helper is verified against the sequential KV specification. Runtime batch-identity routing, reply-channel ordering, and replay handling are covered by executable tests. Full distributed refinement and CloudLab throughput for this revision remain open.
+
+## V9 request admission and batching, historical
 
 - **Admission precedes consensus.** After decoding a complete client group, the receiving replica reserves one bounded ingress queue entry and operation credits for the entire group. If either resource is full, it returns one group-level overload frame (payload byte `0x03`) and submits none of that attempt's operations. The connection stays usable. Existing success and ID-conflict frames keep their encoding. Older clients need an update to recognize overload. The Rust CLI reports it as a retryable I/O error.
 - **Work and replies have separate lifetimes.** The router queues an application cache check before submitting the batch. The reply worker owns the pending replies. Each admitted group holds its credits until the reply worker processes the local applied or cached result for every operation ID. On response timeout or socket failure, reply maintenance detaches the pending reply senders. Operations already admitted can still apply. A TCP write-half close still allows replies. Retry unknown outcomes with the same operation IDs and payloads. The result cache remains in memory across requests and provides the existing crash-stop retry behavior.
@@ -91,7 +110,7 @@ The same `Machine` source is compiled by Cargo and checked by Verus. Its map-to-
 cargo test --locked --release --test kv request_index_across_observed_growth_points -- --ignored --nocapture
 ```
 
-### Reply dispatch and the apply bottleneck
+### V9 reply dispatch and the apply bottleneck, historical
 
 The pre-split CloudLab sweep on revision `4a3f03d` completed all 76 planned ten-second trials after one management SSH retry. The baseline used three replicas, 32 lanes, four consensus workers, 64-operation consensus batches and transport groups, and immediate flush. At 1M offered ops/s, the six-core, two-peer-worker configuration with 384 connections averaged 816.7k completed ops/s. At eight replica cores and three peer workers, reducing connections from 384 to 256 lifted mean throughput from 802.3k to 845.8k ops/s and moved the two p99 readings from 36.00–36.97 ms to 23.02–24.21 ms.
 
@@ -115,7 +134,7 @@ Run `python3 experiments/ceiling_sweep.py` on node4. The harness accepts open-lo
 
 The suite schedules up to 40 trials. Use `--dry-run` to preview a full plan with illustrative follow-up choices. Each completed arm retains its finalized archive. The runner prints one final download command for a bundle containing all those archives, the suites and arm logs, and a combined trial CSV. If cleanup or a sweep-wide timing check stops the run, the bundle preserves the arms already collected and the controller logs.
 
-### Decode reuse in consensus lanes and apply
+### V9 decode reuse in consensus lanes and apply, historical
 
 The ceiling sweep on `0df9a84` concentrated about 77% of per-replica CPU in consensus lanes and peer I/O. With 256 connections, increasing offered load from 1.00M to 1.30M ops/s raised the median lane backlog from 48 to 145 batches while the median merged-to-applied lag moved from 8 to 9 slots. The eight-core, three-peer-worker setup sustained 1.093M completed ops/s with 192 connections in two 25-second runs. The pre-change lane cost was about 2.82 CPU µs per executed operation in those long runs. These measurements motivate reducing work per lane event. They measure thread CPU and backlog, while function-level cost and post-change CloudLab throughput remain to be measured.
 
@@ -162,14 +181,14 @@ target/release/rabia-server deploy/localhost/cluster.conf 2
 Then in another terminal:
 
 ```sh
-target/release/rabia-cli 127.0.0.1:8000 1 1 put 42 100
-target/release/rabia-cli 127.0.0.1:8001 1 2 get 42
-target/release/rabia-cli 127.0.0.1:8002 1 3 delete 42
-target/release/rabia-cli 127.0.0.1:8001 1 1 put 42 100
-target/release/rabia-cli 127.0.0.1:8002 1 4 get 42
+target/release/rabia-cli 127.0.0.1:8000 put 42 100
+target/release/rabia-cli 127.0.0.1:8001 get 42
+target/release/rabia-cli 127.0.0.1:8002 delete 42
+target/release/rabia-cli 127.0.0.1:8001 put 42 100
+target/release/rabia-cli 127.0.0.1:8002 get 42
 ```
 
-Expected outputs: none, 100, 100, none, none. PUT/DELETE return previous value; GET returns current value. Reuse the *same* client ID and sequence only for the same logical request, even across replicas. Reusing an executed ID for a different operation returns conflict. Different clients must use different IDs. A timeout means unknown outcome; retry with the same ID. Kill one server and continue with the remaining quorum; do not restart it with lost volatile state.
+Expected outputs in order are `none`, `100`, `100`, `none`, and `100`. PUT and DELETE return the previous value. GET returns the current value. The second PUT is a fresh submission and writes the value again. After one server crashes, continue with the remaining quorum. A process that has lost its volatile state must stay out of the running cluster.
 
 For CloudLab, replace addresses in the example with the three nodes' experiment-network IPs. Use the identical file and binaries on all machines and distinct replica IDs; bind to the private experiment LAN, not a public address. See [deployment instructions](deploy/README.md).
 

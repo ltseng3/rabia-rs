@@ -1,17 +1,17 @@
 //! Trusted Tokio I/O adapter. Only the Engine owns consensus/application state.
 //! Connection identity is checked against static configuration; this is NOT
 //! cryptographic authentication. Use only a private trusted experiment LAN.
-use crate::batch::DecodedBatch;
-use crate::batch_apply::OrderedMachine;
+use crate::batch::{self, BatchId, DecodedBatch};
+use crate::kv::Store;
 use crate::pipeline::{self, Offer, Window};
-use crate::request::{Request, RequestId, Response};
+use crate::request::{Operation, Request, RequestId, Response};
 use crate::smr::{Event, Limits, OrderEffect, Orderer, PeerMessage, Stats};
 use crate::wire::{self, MAX_FRAME};
 use crate::{Config, PeerId, Slot, Value};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fmt::Write as _,
-    io,
+    io::{self, Read as _},
     net::SocketAddr,
     sync::{
         Arc,
@@ -34,9 +34,8 @@ const OVERLOADED: &[u8] = &[3];
 const MAX_CLIENT_BATCH: usize = 64;
 const CLIENT_BATCH_TAG: u8 = 6;
 const IO_TIMEOUT: Duration = Duration::from_secs(10);
-// RB06 peers accept up to 64 operations in one decision. An RB05 peer
-// cannot decode such a decision, even though shorter frames keep their format.
-const MAGIC: [u8; 4] = *b"RB06";
+// RB07 interprets the inline ID fields as the batch origin incarnation.
+const MAGIC: [u8; 4] = *b"RB07";
 #[derive(Clone, Debug)]
 pub struct Node {
     pub peer: SocketAddr,
@@ -249,9 +248,8 @@ async fn peer_reader(
 type ClientReply = oneshot::Sender<Response>;
 
 struct ClientEntry {
-    request: Request,
+    operation: Operation,
     reply: ClientReply,
-    cached: Option<Response>,
 }
 
 struct ClientGroup {
@@ -270,7 +268,7 @@ struct Admission {
 impl Admission {
     fn try_submit(
         &self,
-        requests: Vec<Request>,
+        requests: Vec<Operation>,
     ) -> io::Result<Option<Vec<oneshot::Receiver<Response>>>> {
         let count = requests.len();
         let Ok(credit) = self.credits.clone().try_acquire_many_owned(count as u32) else {
@@ -291,12 +289,11 @@ impl Admission {
         };
         let (entries, results) = requests
             .into_iter()
-            .map(|request| {
+            .map(|operation| {
                 let (send, recv) = oneshot::channel();
                 let entry = ClientEntry {
-                    request,
+                    operation,
                     reply: send,
-                    cached: None,
                 };
                 (entry, recv)
             })
@@ -333,15 +330,16 @@ async fn client_connection(s: TcpStream, admission: Admission) -> io::Result<()>
             timeout(IO_TIMEOUT, async {
                 for _ in 0..count {
                     read_frame_into(&mut s, &mut bytes).await?;
-                    requests
-                        .push(wire::decode_client(&bytes).map_err(|_| invalid("client request"))?);
+                    requests.push(
+                        wire::decode_submission(&bytes).map_err(|_| invalid("client request"))?,
+                    );
                 }
                 Ok::<(), io::Error>(())
             })
             .await
             .map_err(io::Error::other)??;
         } else {
-            requests.push(wire::decode_client(&bytes).map_err(|_| invalid("client request"))?);
+            requests.push(wire::decode_submission(&bytes).map_err(|_| invalid("client request"))?);
         }
 
         let Some(responses) = admission.try_submit(requests)? else {
@@ -388,24 +386,27 @@ fn append_frame(out: &mut Vec<u8>, payload: &[u8]) -> io::Result<()> {
 // ordering owner blocks on an exhausted application window. Peer overload
 // remains the explicitly lossy/replayed transport of the original adapter.
 struct PendingReply {
-    reply: Option<(Request, ClientReply)>,
+    reply: ClientReply,
     // Reply cancellation must not return capacity for unapplied operations.
     _credit: Arc<OwnedSemaphorePermit>,
 }
-type Waiters = BTreeMap<RequestId, Vec<PendingReply>>;
-enum AppWork {
-    Register(ClientGroup),
-    Apply(Slot, DecodedBatch, Option<Instant>),
-    Tick,
+struct AppWork {
+    slot: Slot,
+    batch: Option<BatchId>,
+    requests: DecodedBatch,
+    queued: Option<Instant>,
 }
 enum ReplyWork {
-    Register(ClientGroup),
-    Applied {
-        requests: DecodedBatch,
-        replies: Vec<(RequestId, Response)>,
+    Register {
+        batch: BatchId,
+        replies: Vec<PendingReply>,
         queued: Option<Instant>,
     },
-    Tick,
+    Applied {
+        batch: BatchId,
+        replies: Vec<Response>,
+        queued: Option<Instant>,
+    },
 }
 enum NetWork {
     Send(PeerId, Box<PeerMessage>),
@@ -435,6 +436,7 @@ struct Metrics {
     handoffs: Option<Box<[HandoffTiming; HANDOFF_NAMES.len()]>>,
     applied: AtomicU64,
     executed: AtomicU64,
+    batch_replays: AtomicU64,
     dropped: AtomicU64,
     ingress_waits: AtomicU64,
     admitted_ops: AtomicU64,
@@ -477,108 +479,124 @@ impl Metrics {
     }
 }
 
+#[derive(Clone, Copy)]
+struct Origin {
+    peer: PeerId,
+    incarnation: RequestId,
+}
+
+impl Origin {
+    fn new(peer: PeerId) -> io::Result<Self> {
+        let mut random = [0; 16];
+        std::fs::File::open("/dev/urandom")?.read_exact(&mut random)?;
+        Ok(Self {
+            peer,
+            incarnation: RequestId {
+                client: u64::from_be_bytes(random[..8].try_into().unwrap()),
+                sequence: u64::from_be_bytes(random[8..].try_into().unwrap()),
+            },
+        })
+    }
+
+    fn batch(self, sequence: u64) -> BatchId {
+        BatchId {
+            sequence,
+            proxy: self.peer.0,
+            incarnation: self.incarnation,
+        }
+    }
+}
+
 fn application_loop(
     mut rx: mpsc::Receiver<AppWork>,
     reply: mpsc::Sender<ReplyWork>,
     metrics: Arc<Metrics>,
+    origin: Origin,
 ) -> io::Result<()> {
-    let mut app = OrderedMachine::new();
-    while let Some(work) = rx.blocking_recv() {
-        let reply_work = match work {
-            AppWork::Register(mut group) => {
-                metrics.observe(Handoff::Register, group.queued);
-                for entry in &mut group.entries {
-                    entry.cached = app.completed(entry.request);
+    let mut store = Store::new();
+    let mut applied_batches = BTreeSet::new();
+    let mut next = 0;
+    let mut executed = 0;
+    while let Some(AppWork {
+        slot,
+        batch,
+        requests,
+        queued,
+    }) = rx.blocking_recv()
+    {
+        metrics.observe(Handoff::Apply, queued);
+        if slot.0 != next || slot.0 >= GLOBAL_LOG_LIMIT {
+            return Err(invalid("application slot out of order"));
+        }
+        let requests = requests.as_slice();
+        if batch.is_none() != requests.is_empty() {
+            return Err(invalid(
+                "application batch identity disagrees with slot kind",
+            ));
+        }
+        // A repeated decision still consumes its global slot. Only the first
+        // occurrence can execute or deliver results to the origin.
+        let mut result = None;
+        if let Some(batch) = batch {
+            if applied_batches.insert(batch) {
+                if batch == origin.batch(batch.sequence) {
+                    let replies = requests
+                        .iter()
+                        .map(|request| store.execute_operation(request.operation))
+                        .collect();
+                    result = Some(ReplyWork::Applied {
+                        batch,
+                        replies,
+                        queued: metrics.stamp(),
+                    });
+                } else {
+                    for request in requests {
+                        store.execute_operation(request.operation);
+                    }
                 }
-                group.queued = metrics.stamp();
-                ReplyWork::Register(group)
+                executed += requests.len() as u64;
+            } else {
+                metrics.batch_replays.fetch_add(1, Ordering::Relaxed);
             }
-            AppWork::Apply(slot, requests, queued) => {
-                metrics.observe(Handoff::Apply, queued);
-                let replies = app
-                    .apply(slot.0, requests.as_slice())
-                    .ok_or(invalid("application slot out of order"))?;
-                metrics.applied.store(app.next(), Ordering::Relaxed);
-                metrics
-                    .executed
-                    .store(app.completed_count() as u64, Ordering::Relaxed);
-                if requests.as_slice().is_empty() {
-                    continue;
-                }
-                ReplyWork::Applied {
-                    requests,
-                    replies,
-                    queued: metrics.stamp(),
-                }
-            }
-            AppWork::Tick => ReplyWork::Tick,
-        };
-        // This is the sole producer. Cache observations and subsequent
-        // applied results must reach reply dispatch in the same order.
-        reply.blocking_send(reply_work).map_err(io::Error::other)?;
+        }
+        next += 1;
+        metrics.applied.store(next, Ordering::Relaxed);
+        metrics.executed.store(executed, Ordering::Relaxed);
+        if let Some(result) = result {
+            reply.blocking_send(result).map_err(io::Error::other)?;
+        }
     }
     Err(invalid("application channel closed"))
 }
 
 fn reply_loop(mut rx: mpsc::Receiver<ReplyWork>, metrics: &Metrics) -> io::Result<()> {
-    let mut waiting = Waiters::new();
+    let mut waiting = BTreeMap::new();
     while let Some(work) = rx.blocking_recv() {
         match work {
-            ReplyWork::Register(group) => {
-                metrics.observe(Handoff::Reply, group.queued);
-                for ClientEntry {
-                    request,
-                    reply,
-                    cached,
-                } in group.entries
-                {
-                    if let Some(result) = cached {
-                        let _ = reply.send(result);
-                    } else {
-                        waiting.entry(request.id).or_default().push(PendingReply {
-                            reply: (!reply.is_closed()).then_some((request, reply)),
-                            _credit: group.credit.clone(),
-                        });
-                    }
+            ReplyWork::Register {
+                batch,
+                replies,
+                queued,
+            } => {
+                metrics.observe(Handoff::Register, queued);
+                if waiting.insert(batch, replies).is_some() {
+                    return Err(invalid("duplicate batch reply registration"));
                 }
             }
             ReplyWork::Applied {
-                requests,
+                batch,
                 replies,
                 queued,
             } => {
                 metrics.observe(Handoff::Reply, queued);
-                if requests.as_slice().len() != replies.len() {
+                let entries = waiting
+                    .remove(&batch)
+                    .ok_or(invalid("unregistered local batch"))?;
+                if entries.len() != replies.len() {
                     return Err(invalid("wrong apply reply count"));
                 }
-                for (&applied, (id, response)) in requests.as_slice().iter().zip(replies) {
-                    if applied.id != id {
-                        return Err(invalid("wrong apply reply ID"));
-                    }
-                    if let Some(entries) = waiting.remove(&id) {
-                        // A cache miss can only await the first execution of
-                        // this ID. FIFO delivery puts that result before any
-                        // later replay or conflicting request for the ID.
-                        if response == Response::IdConflict {
-                            return Err(invalid("conflict before first execution"));
-                        }
-                        for (request, reply) in entries.into_iter().filter_map(|entry| entry.reply)
-                        {
-                            let result = if request == applied {
-                                response
-                            } else {
-                                Response::IdConflict
-                            };
-                            let _ = reply.send(result);
-                        }
-                    }
-                }
-            }
-            ReplyWork::Tick => {
-                for entry in waiting.values_mut().flatten() {
-                    if entry.reply.as_ref().is_some_and(|(_, tx)| tx.is_closed()) {
-                        entry.reply = None;
-                    }
+                for (entry, response) in entries.into_iter().zip(replies) {
+                    let _ = entry.reply.send(response);
                 }
             }
         }
@@ -660,14 +678,14 @@ fn global_message(m: PeerMessage, lane: u16, lanes: u16) -> io::Result<PeerMessa
 type LaneSenders = Vec<mpsc::Sender<LaneWork>>;
 struct Router {
     workers: LaneSenders,
-    app: mpsc::Sender<AppWork>,
-    own: PeerId,
+    reply: mpsc::Sender<ReplyWork>,
+    origin: Origin,
     lanes: u16,
     batch_size: usize,
     wait: Duration,
     metrics: Arc<Metrics>,
     sequence: u64,
-    pending: Vec<Request>,
+    pending: Vec<(Operation, PendingReply)>,
     opened: Option<Instant>,
 }
 
@@ -678,13 +696,23 @@ impl Router {
         };
         let count = self.pending.len();
         let sequence = self.sequence;
-        let command =
-            crate::batch::build(&self.pending, self.own, sequence).ok_or(invalid("batch"))?;
-        let lane = pipeline::partition(sequence, self.own.0, self.lanes);
+        let batch = self.origin.batch(sequence);
+        let command = batch::build_submission(self.pending.iter().map(|entry| entry.0), batch)
+            .ok_or(invalid("batch"))?;
+        let lane = pipeline::partition(sequence, self.origin.peer.0, self.lanes);
         self.sequence = sequence
             .checked_add(1)
             .ok_or(invalid("proxy sequence exhausted"))?;
-        self.pending.clear();
+        let replies = self.pending.drain(..).map(|(_, reply)| reply).collect();
+        // Queue registration before making this batch visible to any lane or peer.
+        self.reply
+            .send(ReplyWork::Register {
+                batch,
+                replies,
+                queued: self.metrics.stamp(),
+            })
+            .await
+            .map_err(io::Error::other)?;
         let oldest_ns = opened.elapsed().as_nanos() as u64;
         self.workers[lane as usize % self.workers.len()]
             .send(LaneWork::Event(
@@ -728,26 +756,25 @@ impl Router {
                 rx.recv().await
             };
             match input.ok_or(invalid("router channel closed"))? {
-                Input::ClientBatch(mut group) => {
+                Input::ClientBatch(group) => {
                     self.metrics.observe(Handoff::Ingress, group.queued);
-                    let requests: Vec<_> =
-                        group.entries.iter().map(|entry| entry.request).collect();
-                    group.queued = self.metrics.stamp();
-                    self.app
-                        .send(AppWork::Register(group))
-                        .await
-                        .map_err(io::Error::other)?;
                     if self
                         .opened
                         .is_some_and(|opened| opened.elapsed() >= self.wait)
                     {
                         self.flush().await?;
                     }
-                    for request in requests {
+                    for ClientEntry { operation, reply } in group.entries {
                         if self.pending.is_empty() {
                             self.opened = Some(Instant::now());
                         }
-                        self.pending.push(request);
+                        self.pending.push((
+                            operation,
+                            PendingReply {
+                                reply,
+                                _credit: group.credit.clone(),
+                            },
+                        ));
                         if self.pending.len() == self.batch_size {
                             self.flush().await?;
                         }
@@ -757,10 +784,6 @@ impl Router {
                     }
                 }
                 Input::Tick => {
-                    self.app
-                        .send(AppWork::Tick)
-                        .await
-                        .map_err(io::Error::other)?;
                     for tx in &self.workers {
                         match tx.try_send(LaneWork::Tick) {
                             Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => {}
@@ -951,8 +974,17 @@ impl Merger {
                         if matches!(v, Value::Empty) != batch.as_slice().is_empty() {
                             return Err(invalid("decoded decision disagrees with slot kind"));
                         }
+                        let id = match v {
+                            Value::Empty => None,
+                            Value::Command(command) => Some(BatchId::of(command)),
+                        };
                         self.app
-                            .blocking_send(AppWork::Apply(Slot(s), batch, self.metrics.stamp()))
+                            .blocking_send(AppWork {
+                                slot: Slot(s),
+                                batch: id,
+                                requests: batch,
+                                queued: self.metrics.stamp(),
+                            })
                             .map_err(io::Error::other)?;
                         buffered -= 1;
                         self.progress.merged.store(s + 1, Ordering::Release);
@@ -985,7 +1017,7 @@ impl Merger {
                         let merged = self.progress.merged.load(Ordering::Relaxed);
                         let applied = self.metrics.applied.load(Ordering::Relaxed);
                         eprintln!(
-                            "rabia_stats replica={} installed={} nonempty={} empty={} batch_entries={} new_requests={} local_decisions={} local_fast={} local_slow={} local_phases={} coin_requests={} learned={} applied={} executed={} merged={} buffered={} peak_buffered={} out_of_order={} idle={} lanes={} future_buffered={} catchup_requests={} catchup_decisions={} ingress_waits={} outbound_drops={} admitted_ops={} rejected_ops={} reserved_ops={} pending_batches={} submitted_batches={} submitted_ops={} full_batches={} batch_oldest_ns={} batch_decodes={} batch_decode_reuses={} pending_batches_examined={}{}",
+                            "rabia_stats replica={} installed={} nonempty={} empty={} batch_entries={} new_requests={} local_decisions={} local_fast={} local_slow={} local_phases={} coin_requests={} learned={} applied={} executed={} merged={} buffered={} peak_buffered={} out_of_order={} idle={} lanes={} future_buffered={} catchup_requests={} catchup_decisions={} ingress_waits={} outbound_drops={} admitted_ops={} rejected_ops={} reserved_ops={} pending_batches={} submitted_batches={} submitted_ops={} full_batches={} batch_oldest_ns={} batch_decodes={} batch_decode_reuses={} pending_batches_examined={} batch_replays={}{}",
                             self.own.0,
                             sum(|s| s.installed),
                             sum(|s| s.nonempty),
@@ -1022,6 +1054,7 @@ impl Merger {
                             sum(|s| s.batch_decodes),
                             sum(|s| s.batch_decode_reuses),
                             sum(|s| s.pending_batches_examined),
+                            self.metrics.batch_replays.load(Ordering::Relaxed),
                             self.metrics.profile_fields(),
                         );
                         last = std::time::Instant::now();
@@ -1229,6 +1262,7 @@ pub async fn serve(mut c: Cluster, own: PeerId) -> io::Result<()> {
     let profile = std::env::var_os("RABIA_PROFILE").is_some_and(|v| v == "1");
     let report = profile || std::env::var_os("RABIA_STATS").is_some_and(|v| v == "1");
     c.lanes = lanes;
+    let origin = Origin::new(own)?;
     let c = Arc::new(c);
     let metrics = Arc::new(Metrics {
         handoffs: profile.then(Box::default),
@@ -1254,7 +1288,8 @@ pub async fn serve(mut c: Cluster, own: PeerId) -> io::Result<()> {
                 max_log: lane_count_before(GLOBAL_LOG_LIMIT, lane as u16, lanes) as usize,
                 ..Limits::default()
             };
-            let mut o = Orderer::new(config, own, c.seed, limits).map_err(io::Error::other)?;
+            let mut o =
+                Orderer::new_stateless(config, own, c.seed, limits).map_err(io::Error::other)?;
             o.configure_lane(lane as u16, lanes);
             owned.insert(lane as u16, o);
         }
@@ -1278,8 +1313,9 @@ pub async fn serve(mut c: Cluster, own: PeerId) -> io::Result<()> {
     }
     drop(merge_tx);
     let m = metrics.clone();
+    let apply_reply = reply_tx.clone();
     worker("rabia-apply", fault_tx.clone(), move || {
-        application_loop(app_rx, reply_tx, m)
+        application_loop(app_rx, apply_reply, m, origin)
     })?;
     let m = metrics.clone();
     worker("rabia-reply", fault_tx.clone(), move || {
@@ -1291,7 +1327,7 @@ pub async fn serve(mut c: Cluster, own: PeerId) -> io::Result<()> {
         workers: workers.clone(),
         progress,
         metrics: metrics.clone(),
-        app: app_tx.clone(),
+        app: app_tx,
         own,
         report,
         admission: (operation_limit, admission.credits.clone()),
@@ -1302,8 +1338,8 @@ pub async fn serve(mut c: Cluster, own: PeerId) -> io::Result<()> {
     let peer_routes = Arc::new(workers.clone());
     let router = Router {
         workers,
-        app: app_tx,
-        own,
+        reply: reply_tx,
+        origin,
         lanes,
         batch_size,
         wait,
@@ -1340,14 +1376,19 @@ pub async fn serve(mut c: Cluster, own: PeerId) -> io::Result<()> {
             .unwrap_or_else(|| "all workers stopped".to_owned()),
     ))
 }
+/// Compatibility wrapper for Rust callers that previously supplied an ID.
 pub async fn call(addr: SocketAddr, request: Request) -> io::Result<Response> {
+    submit(addr, request.operation).await
+}
+
+pub async fn submit(addr: SocketAddr, operation: Operation) -> io::Result<Response> {
     let mut s = timeout(IO_TIMEOUT, TcpStream::connect(addr))
         .await
         .map_err(io::Error::other)??;
     s.set_nodelay(true)?;
     timeout(
         IO_TIMEOUT,
-        write_frame(&mut s, &wire::encode_client(request)),
+        write_frame(&mut s, &wire::encode_submission(operation)),
     )
     .await
     .map_err(io::Error::other)??;
@@ -1379,6 +1420,27 @@ mod tests {
                 value: sequence,
             },
         }
+    }
+
+    #[test]
+    fn stateless_and_legacy_frames_decode_to_operations() {
+        let request = test_request(19);
+        for operation in [
+            request.operation,
+            Operation::Get { key: 0 },
+            Operation::Delete { key: u32::MAX },
+        ] {
+            let frame = wire::encode_submission(operation);
+            assert_eq!(wire::decode_submission(&frame), Ok(operation));
+            assert!(wire::decode_submission(&frame[..13]).is_err());
+        }
+        let mut frame = wire::encode_submission(Operation::Get { key: 0 });
+        frame[13] = 1;
+        assert!(wire::decode_submission(&frame).is_err());
+        assert_eq!(
+            wire::decode_submission(&wire::encode_client(request)),
+            Ok(request.operation)
+        );
     }
 
     #[test]
@@ -1420,6 +1482,41 @@ mod tests {
         assert!(fields.contains(" q_apply_count=0 q_apply_ns=0"));
     }
 
+    fn test_origin() -> Origin {
+        Origin {
+            peer: PeerId(0),
+            incarnation: RequestId {
+                client: 321,
+                sequence: 654,
+            },
+        }
+    }
+
+    fn apply_work(slot: u64, id: BatchId, operations: &[Operation]) -> AppWork {
+        let command = batch::build_submission(operations.iter().copied(), id).unwrap();
+        AppWork {
+            slot: Slot(slot),
+            batch: Some(id),
+            requests: DecodedBatch::decode(command).unwrap(),
+            queued: None,
+        }
+    }
+
+    fn register(batch: BatchId, group: ClientGroup) -> ReplyWork {
+        ReplyWork::Register {
+            batch,
+            replies: group
+                .entries
+                .into_iter()
+                .map(|entry| PendingReply {
+                    reply: entry.reply,
+                    _credit: group.credit.clone(),
+                })
+                .collect(),
+            queued: None,
+        }
+    }
+
     #[test]
     fn admission_rejects_entire_group_and_cancellation_keeps_work_reserved() {
         let (input, mut accepted) = mpsc::channel(1);
@@ -1429,62 +1526,44 @@ mod tests {
             credits: Arc::new(Semaphore::new(2)),
             metrics: metrics.clone(),
         };
-        let requests = vec![test_request(1), test_request(2)];
+        let operations = vec![Operation::Get { key: 1 }, Operation::Get { key: 2 }];
         assert!(
             admission
-                .try_submit(vec![test_request(9); 3])
+                .try_submit(vec![operations[0]; 3])
                 .unwrap()
                 .is_none()
         );
         assert!(accepted.try_recv().is_err());
-        let replies = admission.try_submit(requests.clone()).unwrap().unwrap();
-        drop(replies);
+        drop(admission.try_submit(operations.clone()).unwrap().unwrap());
         let Some(Input::ClientBatch(group)) = accepted.blocking_recv() else {
-            panic!("expected admitted group");
+            panic!("expected admitted group")
         };
 
         let (app, rx) = mpsc::channel(1);
         let (reply, reply_rx) = mpsc::channel(1);
         let reply_metrics = metrics.clone();
         let dispatch = std::thread::spawn(move || reply_loop(reply_rx, &reply_metrics));
-        let thread = std::thread::spawn(move || application_loop(rx, reply, metrics));
-        app.blocking_send(AppWork::Register(group)).unwrap();
-        app.blocking_send(AppWork::Tick).unwrap();
-        assert!(
-            admission
-                .try_submit(vec![test_request(3)])
-                .unwrap()
-                .is_none()
-        );
+        let origin = test_origin();
+        let id = origin.batch(0);
+        reply.blocking_send(register(id, group)).unwrap();
+        let thread = std::thread::spawn(move || application_loop(rx, reply, metrics, origin));
+        assert!(admission.try_submit(vec![operations[0]]).unwrap().is_none());
         assert!(accepted.try_recv().is_err());
 
-        let command = crate::batch::build(&requests, PeerId(0), 0).unwrap();
-        let decoded = DecodedBatch::decode(command).unwrap();
-        app.blocking_send(AppWork::Apply(Slot(0), decoded, None))
-            .unwrap();
+        app.blocking_send(apply_work(0, id, &operations)).unwrap();
         drop(app);
         assert!(thread.join().unwrap().is_err());
         assert!(dispatch.join().unwrap().is_err());
         assert_eq!(admission.credits.available_permits(), 2);
-
-        // The input channel limit also rejects before the caller gives up credit.
-        let _first = admission
-            .try_submit(vec![test_request(3)])
-            .unwrap()
-            .unwrap();
-        assert!(
-            admission
-                .try_submit(vec![test_request(4)])
-                .unwrap()
-                .is_none()
-        );
+        let _first = admission.try_submit(vec![operations[0]]).unwrap().unwrap();
+        assert!(admission.try_submit(vec![operations[1]]).unwrap().is_none());
         assert_eq!(admission.credits.available_permits(), 1);
     }
 
     #[tokio::test]
     async fn router_flushes_across_groups_by_size_and_when_idle_by_deadline() {
         let (input, rx) = mpsc::channel(4);
-        let (app, mut registrations) = mpsc::channel(4);
+        let (reply, mut registrations) = mpsc::channel(4);
         let (worker, mut commands) = mpsc::channel(4);
         let metrics = Arc::new(Metrics::default());
         let admission = Admission {
@@ -1492,15 +1571,16 @@ mod tests {
             credits: Arc::new(Semaphore::new(4)),
             metrics: metrics.clone(),
         };
-        let first = test_request(1);
-        let second = test_request(2);
-        let third = test_request(3);
+        let first = Operation::Get { key: 1 };
+        let second = Operation::Delete { key: 2 };
+        let third = Operation::Put { key: 3, value: 4 };
         let _first = admission.try_submit(vec![first]).unwrap().unwrap();
         let _second = admission.try_submit(vec![second]).unwrap().unwrap();
+        let origin = test_origin();
         let owner = Router {
             workers: vec![worker],
-            app,
-            own: PeerId(0),
+            reply,
+            origin,
             lanes: 1,
             batch_size: 2,
             wait: Duration::from_millis(250),
@@ -1516,19 +1596,27 @@ mod tests {
                 .unwrap()
                 .unwrap();
             let LaneWork::Event(0, event, _) = work else {
-                panic!("expected local batch");
+                panic!("expected local batch")
             };
             let Event::Admit(command) = *event else {
-                panic!("expected admission");
+                panic!("expected admission")
             };
-            assert_eq!(command.proxy_sequence, sequence as u64);
-            assert_eq!(crate::batch::requests(command).unwrap(), expected);
-            for request in expected {
-                let AppWork::Register(group) = registrations.try_recv().unwrap() else {
-                    panic!("application cache check must be enqueued before submission");
-                };
-                assert_eq!(group.entries[0].request, request);
-            }
+            let id = origin.batch(sequence as u64);
+            assert_eq!(BatchId::of(command), id);
+            assert_eq!(
+                batch::requests(command)
+                    .unwrap()
+                    .iter()
+                    .map(|r| r.operation)
+                    .collect::<Vec<_>>(),
+                expected
+            );
+            let ReplyWork::Register { batch, replies, .. } = registrations.try_recv().unwrap()
+            else {
+                panic!("reply must be registered before proposal submission")
+            };
+            assert_eq!(batch, id);
+            assert_eq!(replies.len(), expected.len());
             if sequence == 0 {
                 let _third = admission.try_submit(vec![third]).unwrap().unwrap();
             }
@@ -1539,94 +1627,64 @@ mod tests {
     }
 
     #[test]
-    fn delayed_reply_dispatch_preserves_observed_retries_and_conflicts() {
-        let (tx, rx) = mpsc::channel(1);
-        let (reply, reply_rx) = mpsc::channel(5);
+    fn retry_and_old_incarnation_cannot_claim_another_batch_waiter() {
+        let (app, rx) = mpsc::channel(1);
+        let (reply, reply_rx) = mpsc::channel(8);
         let metrics = Arc::new(Metrics::default());
         let m = metrics.clone();
-        let thread = std::thread::spawn(move || application_loop(rx, reply, m));
-        let put = Request {
-            id: RequestId {
-                client: 1,
-                sequence: 1,
-            },
-            operation: Operation::Put { key: 9, value: 42 },
+        let origin = test_origin();
+        let result_tx = reply.clone();
+        let thread = std::thread::spawn(move || application_loop(rx, result_tx, m, origin));
+        let earlier = origin.batch(0);
+        let retry = origin.batch(1);
+        let read = origin.batch(2);
+        let mut old = retry;
+        old.incarnation.client += 1;
+        let put = Operation::Put { key: 9, value: 42 };
+        let overwrite = Operation::Put { key: 9, value: 99 };
+        let credits = Arc::new(Semaphore::new(3));
+        let register_waiter = |batch| {
+            let (tx, rx) = oneshot::channel();
+            let credit = credits.clone().try_acquire_owned().unwrap();
+            reply
+                .blocking_send(ReplyWork::Register {
+                    batch,
+                    replies: vec![PendingReply {
+                        reply: tx,
+                        _credit: Arc::new(credit),
+                    }],
+                    queued: None,
+                })
+                .unwrap();
+            rx
         };
-        let conflict = Request {
-            operation: Operation::Delete { key: 9 },
-            ..put
-        };
-        let credits = Arc::new(Semaphore::new(4));
-        let register = |entries: Vec<(Request, ClientReply)>| {
-            AppWork::Register(ClientGroup {
-                credit: Arc::new(
-                    credits
-                        .clone()
-                        .try_acquire_many_owned(entries.len() as u32)
-                        .unwrap(),
-                ),
-                entries: entries
-                    .into_iter()
-                    .map(|(request, reply)| ClientEntry {
-                        request,
-                        reply,
-                        cached: None,
-                    })
-                    .collect(),
-                queued: None,
-            })
-        };
-        let (early, mut early_rx) = oneshot::channel();
-        let (other, other_rx) = oneshot::channel();
-        tx.blocking_send(register(vec![(put, early), (conflict, other)]))
+        drop(register_waiter(earlier)); // Client times out; the batch can still apply.
+        let retry_rx = register_waiter(retry);
+        let read_rx = register_waiter(read);
+        app.blocking_send(apply_work(0, earlier, &[put])).unwrap();
+        app.blocking_send(apply_work(1, old, &[overwrite])).unwrap();
+        app.blocking_send(apply_work(2, retry, &[put])).unwrap();
+        app.blocking_send(apply_work(3, old, &[overwrite])).unwrap();
+        app.blocking_send(apply_work(4, read, &[Operation::Get { key: 9 }]))
             .unwrap();
-        assert!(matches!(
-            early_rx.try_recv(),
-            Err(oneshot::error::TryRecvError::Empty)
-        ));
-        let c = crate::batch::build(&[put, conflict], PeerId(0), 0).unwrap();
-        tx.blocking_send(AppWork::Apply(
-            Slot(0),
-            DecodedBatch::decode(c).unwrap(),
-            None,
-        ))
-        .unwrap();
-        let (late, late_rx) = oneshot::channel();
-        let (late_conflict, late_conflict_rx) = oneshot::channel();
-        tx.blocking_send(register(vec![(put, late), (conflict, late_conflict)]))
+        app.blocking_send(apply_work(6, read, &[Operation::Get { key: 9 }]))
             .unwrap();
-        tx.blocking_send(AppWork::Apply(Slot(1), DecodedBatch::default(), None))
-            .unwrap();
-        tx.blocking_send(AppWork::Apply(
-            Slot(0),
-            DecodedBatch::decode(c).unwrap(),
-            None,
-        ))
-        .unwrap();
+        drop(reply);
         assert_eq!(
             thread.join().unwrap().unwrap_err().to_string(),
             "application slot out of order"
         );
-        assert_eq!(metrics.applied.load(Ordering::Relaxed), 2);
-        assert_eq!(metrics.executed.load(Ordering::Relaxed), 1);
+        assert_eq!(metrics.applied.load(Ordering::Relaxed), 5);
+        assert_eq!(metrics.executed.load(Ordering::Relaxed), 4);
+        assert_eq!(metrics.batch_replays.load(Ordering::Relaxed), 1);
         assert_eq!(credits.available_permits(), 0);
-        assert_eq!(reply_rx.len(), 3);
-        assert!(matches!(
-            early_rx.try_recv(),
-            Err(oneshot::error::TryRecvError::Empty)
-        ));
-
+        assert_eq!(reply_rx.len(), 6);
         assert_eq!(
             reply_loop(reply_rx, &metrics).unwrap_err().to_string(),
             "reply channel closed"
         );
-        assert_eq!(early_rx.blocking_recv().unwrap(), Response::Value(None));
-        assert_eq!(other_rx.blocking_recv().unwrap(), Response::IdConflict);
-        assert_eq!(late_rx.blocking_recv().unwrap(), Response::Value(None));
-        assert_eq!(
-            late_conflict_rx.blocking_recv().unwrap(),
-            Response::IdConflict
-        );
-        assert_eq!(credits.available_permits(), 4);
+        assert_eq!(retry_rx.blocking_recv().unwrap(), Response::Value(Some(99)));
+        assert_eq!(read_rx.blocking_recv().unwrap(), Response::Value(Some(42)));
+        assert_eq!(credits.available_permits(), 3);
     }
 }

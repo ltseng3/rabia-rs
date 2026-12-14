@@ -77,7 +77,7 @@ def main():
                 assert result(a)==100
                 assert group(b,[req(2,1,0,7), req(2,2,1,8,200)])==[100,None]
                 assert group(c,[req(3,1,0,8), req(3,2,0,7)])==[200,100]
-                assert group(b,[req(2,2,1,8,200),req(2,2,1,8,999)])==[None,"conflict"]
+                assert group(b,[req(2,2,1,8,200),req(2,2,1,8,999)])==[200,200]
                 # A truncated/invalid group must not admit its valid prefix.
                 with connect(1) as malformed:
                     malformed.sendall(frame(struct.pack(">BH",6,2))+req(5,1,1,9,999)+frame(b"\xff"))
@@ -93,14 +93,14 @@ def main():
                     assert group(a, writes) == expected
                 procs[0].kill()
                 procs[0].wait(timeout=5)
-                assert group(c,[req(3,4,1,7,101),req(3,5,0,8)])==[100,200]
+                assert group(c,[req(3,4,1,7,101),req(3,5,0,8)])==[100,999]
                 b.sendall(req(2,3,0,7))
                 assert result(b)==101
                 if batch_size == "64":
-                    assert group(b, writes) == expected
+                    assert group(b, writes) == [64, *range(1, 64)]
                     c.sendall(req(7, 1, 0, 10))
                     assert result(c) == 64
-                    print("PASS: 64 ordered writes in one group and exact replay after a crash")
+                    print("PASS: 64 ordered writes in one group and fresh resubmission after a crash")
             assert all(p.poll() is None for p in procs[1:])
             print("PASS: persistent sessions, bounded client groups, peer write coalescing, malformed group rejection, retry and crash")
         finally:

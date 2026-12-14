@@ -42,7 +42,7 @@ def main():
                         assert result(client) is None
 
                     assert group(client, writes[:2]) == [None, None]
-                    assert group(client, writes[:2]) == [None, None]
+                    assert group(client, writes[:2]) == [1, 2]
                     assert group(client, [req(2, 4, 0, 1), req(2, 5, 0, 2)]) == [1, 2]
                     # A client may finish its request stream and still read the reply.
                     client.sendall(req(2, 6, 0, 2))
@@ -50,7 +50,7 @@ def main():
                     assert result(client) == 2
                 assert server.poll() is None
                 print("PASS: group overload rejects the whole attempt, keeps the socket usable, "
-                      "and preserves retry results and write-half closure")
+                      "and supports fresh resubmissions and write-half closure")
             finally:
                 server.terminate()
                 try:

@@ -181,6 +181,19 @@ pub open spec fn next_value(s:Seq<Cell>,op:Operation,key:u32)->Option<u64> {
         _=>lookup(s,key),
     }
 }
+impl Store {
+    pub(crate) fn execute_operation(&mut self,op:Operation)->(r:Response)
+        requires old(self).wf()
+        ensures final(self).wf(),r==response_for(old(self).view(),op),
+            forall|k:u32| #[trigger] lookup(final(self).view(),k)==next_value(old(self).view(),op,k)
+    {
+        Response::Value(match op {
+            Operation::Get{key}=>self.get(key),
+            Operation::Put{key,value}=>self.write(key,Some(value)),
+            Operation::Delete{key}=>self.write(key,None),
+        })
+    }
+}
 pub open spec fn same_request_id(a:RequestId,b:RequestId)->bool {a==b}
 pub open spec fn packed(id:RequestId)->u128 {
     (id.client as int * 18446744073709551616 + id.sequence as int) as u128
@@ -334,11 +347,7 @@ impl Machine {
             }
     {
         if let Some(r)=self.completed(req) {return r;}
-        let result=Response::Value(match req.operation {
-            Operation::Get{key}=>self.store.get(key),
-            Operation::Put{key,value}=>self.store.write(key,Some(value)),
-            Operation::Delete{key}=>self.store.write(key,None),
-        });
+        let result=self.store.execute_operation(req.operation);
         let ghost old_history=self.history();
         let ghost old_index=self.index_view();
         let key=pack_id(req.id);

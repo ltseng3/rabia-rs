@@ -284,16 +284,16 @@ def clock_check(remote,nodes,tolerance_ms):
     return dict(parallel(nodes,sample))
 
 async def probe_all(topo):
-    # Real ordered GETs, not just a TCP listen check. IDs are disjoint
-    # from measured clients. Retry startup only, with the same exact ID.
-    async def probe(i,node):
+    # Ordered GETs verify startup before measurement. Each probe attempt is
+    # a fresh read, so a startup retry has no write side effects.
+    async def probe(node):
         deadline=time.monotonic()+35
         while time.monotonic()<deadline:
             writer=None
             try:
                 async with asyncio.timeout(5):
                     reader,writer=await asyncio.open_connection(node.tcp_ip,topo.client_port)
-                    writer.write(frame(FMT.pack(0,2**64-1-i,1,0,0,0,0,0)))
+                    writer.write(frame(FMT.pack(7,0,0,0)))
                     await writer.drain()
                     if await reader.readexactly(3)!=b"\x00\x01\x00":
                         raise ValueError("startup GET did not return None")
@@ -304,7 +304,7 @@ async def probe_all(topo):
                 if writer:
                     writer.close()
         raise TimeoutError(f"replica {node.id}: ordered startup GET failed")
-    await asyncio.gather(*(probe(i,topo.by_id(n)) for i,n in enumerate(topo.replicas)))
+    await asyncio.gather(*(probe(topo.by_id(n)) for n in topo.replicas))
 
 def run_case(remote,topo,case,remote_dir,output,inventory,tolerance):
     """Run and drain one trial. Do NOT pull any result data here."""
