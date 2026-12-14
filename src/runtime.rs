@@ -247,8 +247,14 @@ async fn peer_reader(
 }
 type ClientReply = oneshot::Sender<Response>;
 
+struct ClientEntry {
+    request: Request,
+    reply: ClientReply,
+    cached: Option<Response>,
+}
+
 struct ClientGroup {
-    entries: Vec<(Request, ClientReply)>,
+    entries: Vec<ClientEntry>,
     credit: Arc<OwnedSemaphorePermit>,
     queued: Option<Instant>,
 }
@@ -286,7 +292,12 @@ impl Admission {
             .into_iter()
             .map(|request| {
                 let (send, recv) = oneshot::channel();
-                ((request, send), recv)
+                let entry = ClientEntry {
+                    request,
+                    reply: send,
+                    cached: None,
+                };
+                (entry, recv)
             })
             .unzip();
         input.send(Input::ClientBatch(ClientGroup {
@@ -387,6 +398,15 @@ enum AppWork {
     Apply(Slot, Value, Option<Instant>),
     Tick,
 }
+enum ReplyWork {
+    Register(ClientGroup),
+    Applied {
+        requests: Vec<Request>,
+        replies: Vec<(RequestId, Response)>,
+        queued: Option<Instant>,
+    },
+    Tick,
+}
 enum NetWork {
     Send(PeerId, Box<PeerMessage>),
     Broadcast(Box<PeerMessage>),
@@ -399,9 +419,10 @@ enum Handoff {
     Propose,
     Decide,
     Apply,
+    Reply,
 }
 
-const HANDOFF_NAMES: [&str; 5] = ["ingress", "register", "propose", "decide", "apply"];
+const HANDOFF_NAMES: [&str; 6] = ["ingress", "register", "propose", "decide", "apply", "reply"];
 
 #[derive(Default)]
 struct HandoffTiming {
@@ -456,23 +477,21 @@ impl Metrics {
     }
 }
 
-fn application_loop(mut rx: mpsc::Receiver<AppWork>, metrics: Arc<Metrics>) -> io::Result<()> {
+fn application_loop(
+    mut rx: mpsc::Receiver<AppWork>,
+    reply: mpsc::Sender<ReplyWork>,
+    metrics: Arc<Metrics>,
+) -> io::Result<()> {
     let mut app = OrderedMachine::new();
-    let mut waiting = Waiters::new();
     while let Some(work) = rx.blocking_recv() {
-        match work {
-            AppWork::Register(group) => {
+        let reply_work = match work {
+            AppWork::Register(mut group) => {
                 metrics.observe(Handoff::Register, group.queued);
-                for (request, reply) in group.entries {
-                    if let Some(result) = app.completed(request) {
-                        let _ = reply.send(result);
-                    } else {
-                        waiting.entry(request.id).or_default().push(PendingReply {
-                            reply: (!reply.is_closed()).then_some((request, reply)),
-                            _credit: group.credit.clone(),
-                        });
-                    }
+                for entry in &mut group.entries {
+                    entry.cached = app.completed(entry.request);
                 }
+                group.queued = metrics.stamp();
+                ReplyWork::Register(group)
             }
             AppWork::Apply(slot, value, queued) => {
                 metrics.observe(Handoff::Apply, queued);
@@ -489,19 +508,79 @@ fn application_loop(mut rx: mpsc::Receiver<AppWork>, metrics: Arc<Metrics>) -> i
                 metrics
                     .executed
                     .store(app.completed_count() as u64, Ordering::Relaxed);
-                for (id, _) in replies {
+                if requests.is_empty() {
+                    continue;
+                }
+                ReplyWork::Applied {
+                    requests,
+                    replies,
+                    queued: metrics.stamp(),
+                }
+            }
+            AppWork::Tick => ReplyWork::Tick,
+        };
+        // This is the sole producer. Cache observations and subsequent
+        // applied results must reach reply dispatch in the same order.
+        reply.blocking_send(reply_work).map_err(io::Error::other)?;
+    }
+    Err(invalid("application channel closed"))
+}
+
+fn reply_loop(mut rx: mpsc::Receiver<ReplyWork>, metrics: &Metrics) -> io::Result<()> {
+    let mut waiting = Waiters::new();
+    while let Some(work) = rx.blocking_recv() {
+        match work {
+            ReplyWork::Register(group) => {
+                metrics.observe(Handoff::Reply, group.queued);
+                for ClientEntry {
+                    request,
+                    reply,
+                    cached,
+                } in group.entries
+                {
+                    if let Some(result) = cached {
+                        let _ = reply.send(result);
+                    } else {
+                        waiting.entry(request.id).or_default().push(PendingReply {
+                            reply: (!reply.is_closed()).then_some((request, reply)),
+                            _credit: group.credit.clone(),
+                        });
+                    }
+                }
+            }
+            ReplyWork::Applied {
+                requests,
+                replies,
+                queued,
+            } => {
+                metrics.observe(Handoff::Reply, queued);
+                if requests.len() != replies.len() {
+                    return Err(invalid("wrong apply reply count"));
+                }
+                for (applied, (id, response)) in requests.into_iter().zip(replies) {
+                    if applied.id != id {
+                        return Err(invalid("wrong apply reply ID"));
+                    }
                     if let Some(entries) = waiting.remove(&id) {
+                        // A cache miss can only await the first execution of
+                        // this ID. FIFO delivery puts that result before any
+                        // later replay or conflicting request for the ID.
+                        if response == Response::IdConflict {
+                            return Err(invalid("conflict before first execution"));
+                        }
                         for (request, reply) in entries.into_iter().filter_map(|entry| entry.reply)
                         {
-                            let result = app
-                                .completed(request)
-                                .ok_or(invalid("missing applied response"))?;
+                            let result = if request == applied {
+                                response
+                            } else {
+                                Response::IdConflict
+                            };
                             let _ = reply.send(result);
                         }
                     }
                 }
             }
-            AppWork::Tick => {
+            ReplyWork::Tick => {
                 for entry in waiting.values_mut().flatten() {
                     if entry.reply.as_ref().is_some_and(|(_, tx)| tx.is_closed()) {
                         entry.reply = None;
@@ -510,7 +589,7 @@ fn application_loop(mut rx: mpsc::Receiver<AppWork>, metrics: Arc<Metrics>) -> i
             }
         }
     }
-    Err(invalid("application channel closed"))
+    Err(invalid("reply channel closed"))
 }
 // Lane numbers are implicit in global wire slots. Requests route by immutable proxy identity.
 enum LaneWork {
@@ -657,7 +736,7 @@ impl Router {
             match input.ok_or(invalid("router channel closed"))? {
                 Input::ClientBatch(mut group) => {
                     self.metrics.observe(Handoff::Ingress, group.queued);
-                    let requests: Vec<_> = group.entries.iter().map(|(req, _)| *req).collect();
+                    let requests: Vec<_> = group.entries.iter().map(|entry| entry.request).collect();
                     group.queued = self.metrics.stamp();
                     self.app
                         .send(AppWork::Register(group))
@@ -1125,9 +1204,10 @@ pub async fn serve(mut c: Cluster, own: PeerId) -> io::Result<()> {
         metrics: metrics.clone(),
     };
     let (app_tx, app_rx) = mpsc::channel(app_window);
+    let (reply_tx, reply_rx) = mpsc::channel(app_window);
     let mut outgoing = Vec::with_capacity(worker_count);
     let (merge_tx, merge_rx) = mpsc::channel(window + lanes as usize);
-    let (fault_tx, mut fault_rx) = mpsc::channel(worker_count + 5);
+    let (fault_tx, mut fault_rx) = mpsc::channel(worker_count + 6);
     let mut workers = Vec::new();
     for w in 0..worker_count {
         let mut owned = BTreeMap::new();
@@ -1161,7 +1241,11 @@ pub async fn serve(mut c: Cluster, own: PeerId) -> io::Result<()> {
     drop(merge_tx);
     let m = metrics.clone();
     worker("rabia-apply", fault_tx.clone(), move || {
-        application_loop(app_rx, m)
+        application_loop(app_rx, reply_tx, m)
+    })?;
+    let m = metrics.clone();
+    worker("rabia-reply", fault_tx.clone(), move || {
+        reply_loop(reply_rx, &m)
     })?;
     let merger = Merger {
         lanes,
@@ -1301,7 +1385,10 @@ mod tests {
         };
 
         let (app, rx) = mpsc::channel(1);
-        let thread = std::thread::spawn(move || application_loop(rx, metrics));
+        let (reply, reply_rx) = mpsc::channel(1);
+        let reply_metrics = metrics.clone();
+        let dispatch = std::thread::spawn(move || reply_loop(reply_rx, &reply_metrics));
+        let thread = std::thread::spawn(move || application_loop(rx, reply, metrics));
         app.blocking_send(AppWork::Register(group)).unwrap();
         app.blocking_send(AppWork::Tick).unwrap();
         assert!(
@@ -1317,6 +1404,7 @@ mod tests {
             .unwrap();
         drop(app);
         assert!(thread.join().unwrap().is_err());
+        assert!(dispatch.join().unwrap().is_err());
         assert_eq!(admission.credits.available_permits(), 2);
 
         // The input channel limit also rejects before the caller gives up credit.
@@ -1377,9 +1465,9 @@ mod tests {
             assert_eq!(crate::batch::requests(command).unwrap(), expected);
             for request in expected {
                 let AppWork::Register(group) = registrations.try_recv().unwrap() else {
-                    panic!("application registration must precede submission");
+                    panic!("application cache check must be enqueued before submission");
                 };
-                assert_eq!(group.entries[0].0, request);
+                assert_eq!(group.entries[0].request, request);
             }
             if sequence == 0 {
                 let _third = admission.try_submit(vec![third]).unwrap().unwrap();
@@ -1391,11 +1479,12 @@ mod tests {
     }
 
     #[test]
-    fn application_fifo_resolves_waiters_before_and_after_decision() {
+    fn delayed_reply_dispatch_preserves_observed_retries_and_conflicts() {
         let (tx, rx) = mpsc::channel(1);
+        let (reply, reply_rx) = mpsc::channel(5);
         let metrics = Arc::new(Metrics::default());
         let m = metrics.clone();
-        let thread = std::thread::spawn(move || application_loop(rx, m));
+        let thread = std::thread::spawn(move || application_loop(rx, reply, m));
         let put = Request {
             id: RequestId {
                 client: 1,
@@ -1407,8 +1496,8 @@ mod tests {
             operation: Operation::Delete { key: 9 },
             ..put
         };
-        let credits = Arc::new(Semaphore::new(3));
-        let register = |entries: Vec<_>| {
+        let credits = Arc::new(Semaphore::new(4));
+        let register = |entries: Vec<(Request, ClientReply)>| {
             AppWork::Register(ClientGroup {
                 credit: Arc::new(
                     credits
@@ -1416,7 +1505,14 @@ mod tests {
                         .try_acquire_many_owned(entries.len() as u32)
                         .unwrap(),
                 ),
-                entries,
+                entries: entries
+                    .into_iter()
+                    .map(|(request, reply)| ClientEntry {
+                        request,
+                        reply,
+                        cached: None,
+                    })
+                    .collect(),
                 queued: None,
             })
         };
@@ -1428,19 +1524,38 @@ mod tests {
             early_rx.try_recv(),
             Err(oneshot::error::TryRecvError::Empty)
         ));
-        let c = crate::batch::build(&[put], PeerId(0), 0).unwrap();
+        let c = crate::batch::build(&[put, conflict], PeerId(0), 0).unwrap();
         tx.blocking_send(AppWork::Apply(Slot(0), Value::Command(c), None))
             .unwrap();
+        let (late, late_rx) = oneshot::channel();
+        let (late_conflict, late_conflict_rx) = oneshot::channel();
+        tx.blocking_send(register(vec![(put, late), (conflict, late_conflict)]))
+            .unwrap();
+        tx.blocking_send(AppWork::Apply(Slot(1), Value::Empty, None))
+            .unwrap();
+        tx.blocking_send(AppWork::Apply(Slot(0), Value::Command(c), None))
+            .unwrap();
+        assert_eq!(
+            thread.join().unwrap().unwrap_err().to_string(),
+            "application slot out of order"
+        );
+        assert_eq!(metrics.applied.load(Ordering::Relaxed), 2);
+        assert_eq!(metrics.executed.load(Ordering::Relaxed), 1);
+        assert_eq!(credits.available_permits(), 0);
+        assert_eq!(reply_rx.len(), 3);
+        assert!(matches!(
+            early_rx.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+
+        assert_eq!(
+            reply_loop(reply_rx, &metrics).unwrap_err().to_string(),
+            "reply channel closed"
+        );
         assert_eq!(early_rx.blocking_recv().unwrap(), Response::Value(None));
         assert_eq!(other_rx.blocking_recv().unwrap(), Response::IdConflict);
-        let (late, late_rx) = oneshot::channel();
-        tx.blocking_send(register(vec![(put, late)])).unwrap();
         assert_eq!(late_rx.blocking_recv().unwrap(), Response::Value(None));
-        assert_eq!(metrics.applied.load(Ordering::Relaxed), 1);
-        assert_eq!(metrics.executed.load(Ordering::Relaxed), 1);
-        tx.blocking_send(AppWork::Apply(Slot(0), Value::Command(c), None))
-            .unwrap();
-        assert!(thread.join().unwrap().is_err());
-        assert_eq!(metrics.applied.load(Ordering::Relaxed), 1);
+        assert_eq!(late_conflict_rx.blocking_recv().unwrap(), Response::IdConflict);
+        assert_eq!(credits.available_permits(), 4);
     }
 }

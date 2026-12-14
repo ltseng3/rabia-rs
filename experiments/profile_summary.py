@@ -2,7 +2,7 @@
 import csv
 import json
 
-STAGES = ("ingress", "register", "propose", "decide", "apply")
+STAGES = ("ingress", "register", "propose", "decide", "apply", "reply")
 
 
 def thread_rows(records, begin_ns, duration_ns):
@@ -59,8 +59,12 @@ def queue_rows(samples, begin_ns, duration_ns):
         raise ValueError("replica stats clock did not advance")
     rows = []
     for stage in STAGES:
-        count = last[f"q_{stage}_count"] - first[f"q_{stage}_count"]
-        ns = last[f"q_{stage}_ns"] - first[f"q_{stage}_ns"]
+        count_key, ns_key = f"q_{stage}_count", f"q_{stage}_ns"
+        # Historical profiles predate the reply dispatcher.
+        if stage == "reply" and all(count_key not in s and ns_key not in s for s in window):
+            continue
+        count = last[count_key] - first[count_key]
+        ns = last[ns_key] - first[ns_key]
         if min(count, ns) < 0:
             raise ValueError(f"{stage} handoff counter moved backward")
         rows.append(dict(handoff=stage, observations=count, mean_us=ns / (1000 * count) if count else None))

@@ -14,7 +14,7 @@ import time
 ROOT=pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(ROOT/"experiments"))
 from metrics import protocol_samples, summarize
-from profile_summary import collect_profile
+from profile_summary import STAGES, collect_profile
 
 def main(replicas, *, lanes, workers, batch, group, rate=0, wait_us=0, client_cores=1, profile=False):
     socks=[socket.socket() for _ in range(2*replicas)]
@@ -94,7 +94,12 @@ def main(replicas, *, lanes, workers, batch, group, rate=0, wait_us=0, client_co
                 errors = collect_profile(p, sources, samples, begin, duration * 10**9)
                 assert not errors, errors
                 queues = list(csv.DictReader((p / "profile-queues.csv").read_text().splitlines()))
-                assert len(queues) == replicas * 5 and all(int(r["observations"]) > 0 for r in queues), queues
+                assert {(int(r["node"]), r["handoff"]) for r in queues} == {
+                    (i, stage) for i in sources for stage in STAGES
+                }, queues
+                assert all(int(r["observations"]) > 0 for r in queues), queues
+                threads = list(csv.DictReader((p / "profile-threads.csv").read_text().splitlines()))
+                assert {int(r["node"]) for r in threads if r["thread"] == "rabia-reply"} == set(sources), threads
                 print((p / "profile.txt").read_text(), end="")
             print(f"PASS: real TCP workload, replicas={replicas}, lanes={lanes}, workers={workers}, "
                   f"batch={batch}, group={group}, offer={rate}, client_cores={client_cores}", result)

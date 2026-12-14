@@ -44,9 +44,18 @@ class TestReplicaProfile(unittest.TestCase):
 
         rows, peaks = queue_rows([row(99, 10, 99), row(100, 100, 2), row(150, 121, 4), row(200, 260, 12)],
                                  100, 100)
-        self.assertEqual(len(rows), 5)
+        self.assertEqual([r["handoff"] for r in rows], list(STAGES))
         self.assertTrue(all(r["observations"] == 21 and r["mean_us"] == 12.5 for r in rows))
         self.assertEqual(peaks["peak_pending_batches"], 4)
         self.assertEqual(peaks["peak_apply_lag_slots"], 4)
         with self.assertRaisesRegex(ValueError, "fewer than two"):
             queue_rows([row(99, 10, 99), row(150, 120, 4)], 100, 100)
+
+        legacy = [row(100, 100, 2), row(150, 121, 4)]
+        for sample in legacy:
+            del sample["q_reply_count"], sample["q_reply_ns"]
+        rows, _ = queue_rows(legacy, 100, 100)
+        self.assertEqual([r["handoff"] for r in rows], list(STAGES[:-1]))
+        legacy[0]["q_reply_count"] = 1
+        with self.assertRaises(KeyError):
+            queue_rows(legacy, 100, 100)
