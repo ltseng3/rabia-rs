@@ -46,8 +46,9 @@ def cases(suite, topo):
     suite.setdefault("client_connections", 4096)
     suite.setdefault("batch_wait_us", [0])
     suite.setdefault("offered_ops_s", [0])
+    suite.setdefault("send_lag_us", 5000)
     for key, lo, hi in [
-        ("server_cores",1,256), ("client_cores",1,1), ("client_workers",1,64),
+        ("server_cores",1,256), ("client_cores",1,16), ("send_lag_us",1,1000000), ("client_workers",1,64),
         ("peer_workers",1,64), ("peer_batch",1,64), ("pipeline_rounds",1,64),
         ("admission_operations",1,262144), ("client_connections",1,262144),
         ("app_window",1,4096), ("queue_capacity",1,262144), ("keys",1,2**32), ("write_pct",0,100),
@@ -62,8 +63,8 @@ def cases(suite, topo):
         values = suite[key]
         if not isinstance(values,list) or not values or any(type(v) is not int or not lo<=v<=hi for v in values) or len(set(values))!=len(values):
             raise ValueError(f"{key} must be a nonempty distinct integer list in {lo}..{hi}")
-    if any(suite["offered_ops_s"]) and suite["transport_batches"] != [1]:
-        raise ValueError("open-loop runs require transport_batches=[1]")
+    if any(suite["offered_ops_s"]) and 0 in suite["transport_batches"]:
+        raise ValueError("open-loop runs require persistent transport groups of size 1..64")
     out=[]
     for lanes,workers,cb,batch,clients,wait,rate,repeat in itertools.product(
         *(suite[k] for k in keys), range(suite["repetitions"])):
@@ -77,7 +78,7 @@ def cases(suite, topo):
             batch_wait_us=wait,offered_ops_s=rate,repeat=repeat,max_inflight_per_replica=max(loads)*max(1,batch),**{k:suite[k] for k in (
                 "server_cores","client_cores","client_workers","peer_workers","peer_batch",
                 "pipeline_rounds","app_window","queue_capacity","admission_operations","client_connections",
-                "keys","write_pct","warmup_seconds",
+                "keys","write_pct","warmup_seconds","send_lag_us",
                 "duration_seconds","drain_gap_seconds","request_timeout","seed")}))
     if not out:
         raise ValueError("no compatible cases")
@@ -504,6 +505,7 @@ def main():
     p.add_argument("--duration-seconds",type=int)
     p.add_argument("--warmup-seconds",type=int)
     p.add_argument("--total-clients",type=int)
+    p.add_argument("--client-cores",type=int,help="client driver processes and physical cores per host")
     p.add_argument("--queue-capacity",type=int,help="bounded communication queue capacity (default 65536)")
     p.add_argument("--clock-tolerance-ms",type=int,default=100)
     a=p.parse_args()
@@ -516,7 +518,7 @@ def main():
         topologies=[dataclasses.replace(t,controller_node_id=a.controller_node) for t in topologies]
     topo=topologies[0]
     suite=json.loads(a.suite.read_text())
-    for k in ("repetitions","duration_seconds","warmup_seconds"):
+    for k in ("repetitions","duration_seconds","warmup_seconds","client_cores"):
         if getattr(a,k) is not None: suite[k]=getattr(a,k)
     if a.total_clients is not None: suite["total_clients"]=[a.total_clients]
     suite["queue_capacity"]=a.queue_capacity if a.queue_capacity is not None else suite.get("queue_capacity",65536)
@@ -604,9 +606,11 @@ def main():
     fields=list(plan[0])+["status","completed","ops_per_second","p50_ms","p95_ms","p99_ms","late","reads","writes",
                          "min_client_ops_s","max_client_ops_s","max_client_cpu_seconds","max_start_late_ms","max_drain_ms","reported_drops","sampled_r0_slots","sampled_r0_empty_pct",
                          "sampled_r0_mean_batch","sampled_r0_local_fast_pct","sampled_r0_peak_buffered",
-                         "scheduled_ops_s","sent_ops_s","rejected_ops_s","unsent","unknown",
+                         "scheduled_ops_s","sent_ops_s","sent_groups_s","rejected_ops_s","unsent","unknown",
+                         "pool_missed","pacing_missed","pre_send_failed","max_client_worker_cpu_seconds",
                          "max_dispatch_lag_ms","rejected","sampled_batch_size","sampled_batch_oldest_ms",
                          "sampled_full_batch_pct","sampled_reserved_ops","sampled_pending_batches","sampled_apply_lag",
+                         "sampled_peak_reserved_ops","sampled_peak_pending_batches","sampled_peak_apply_lag",
                          "sampled_r0_merged","sampled_r0_applied","sampled_ingress_waits","sampled_outbound_drops","sampled_catchup_requests","sampled_catchup_decisions","sampled_max_future","sampled_applied_spread","error"]
     failures=execute_sweep(remote,topologies,plans,nodes,remote_dir,output,inventory,a.clock_tolerance_ms,fields)
     print("OUTPUT",output,flush=True)

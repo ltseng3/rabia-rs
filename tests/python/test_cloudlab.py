@@ -125,6 +125,16 @@ class TestFiveHost(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "consensus_batches"):
             cases(dict(suite, consensus_batches=[65]), self.three)
 
+    def test_open_throughput_plan_uses_persistent_groups_and_generator_cores(self):
+        suite = json.loads((ROOT/"experiments/suites/open-throughput.json").read_text())
+        plan = cases(suite, self.three)
+        self.assertEqual(len(plan), 10)
+        self.assertEqual({c["transport_batch"] for c in plan}, {64})
+        self.assertEqual({c["client_cores"] for c in plan}, {2})
+        self.assertEqual({c["max_inflight_per_replica"] for c in plan}, {8192})
+        with self.assertRaisesRegex(ValueError, "persistent transport groups"):
+            cases(dict(suite, transport_batches=[0]), self.three)
+
     def test_exact_ssh_hosts_and_roles(self):
         self.assertEqual([n.ssh_host for n in self.five.nodes],[
             "apt036.apt.emulab.net","apt033.apt.emulab.net","apt031.apt.emulab.net",

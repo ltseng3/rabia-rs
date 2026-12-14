@@ -34,7 +34,7 @@ def print_summary(rows, selected):
     fixed = []
     columns = [("Replicas", "replicas"), ("Lanes", "pipeline_lanes"), ("Batch", "consensus_batch")]
     for label, field in (("Wait µs", "batch_wait_us"), ("Clients", "total_clients"), ("Group", "transport_batch"),
-                         ("Workers", "consensus_workers"), ("Queue", "queue_capacity"),
+                         ("Workers", "consensus_workers"), ("Gen cores/host", "client_cores"), ("Queue", "queue_capacity"),
                          ("Repeat", "repeat")):
         values = {row.get(field) for row in rows}
         if len(values) > 1:
@@ -70,6 +70,16 @@ def print_summary(rows, selected):
              for i, row in enumerate(rows, 1)),
         )
         lines.append("Retries are disabled. Unknown outcomes include timed-out sent requests.")
+        lines += ["", "Load generator   |   Misses are operation counts"]
+        lines += _table(
+            ["Run", "Sent groups/s", "Pool missed", "Pacing missed", "Pre-send failed", "Max core CPU %"],
+            ([str(i), number(row, "sent_groups_s", 1), number(row, "pool_missed"),
+              number(row, "pacing_missed"), number(row, "pre_send_failed"),
+              f"{100 * row['max_client_worker_cpu_seconds'] / row['duration_seconds']:.1f}"
+              if row.get("offered_ops_s") and "max_client_worker_cpu_seconds" in row else "-"]
+             for i, row in enumerate(rows, 1)),
+        )
+        lines.append("Core CPU is the busiest generator process, including drain, divided by the window.")
     if any(not row.get("offered_ops_s", 0) and row.get("rejected", 0) for row in rows):
         lines += ["", "Closed-loop rejection totals"]
         lines += _table(
@@ -92,11 +102,11 @@ def print_summary(rows, selected):
         "Samples are asynchronous. A dash means unavailable.",
     ]
     if any("sampled_reserved_ops" in row for row in rows):
-        lines += ["", "Admission and batch formation   |   Last available samples"]
+        lines += ["", "Admission and batch formation   |   Sampled backlog peaks and cumulative batch statistics"]
         lines += _table(
-            ["Run", "Reserved ops", "Pending batches", "Apply lag slots", "Mean batch", "Full %", "Mean oldest ms"],
-            ([str(i), number(row, "sampled_reserved_ops"), number(row, "sampled_pending_batches"),
-              number(row, "sampled_apply_lag"),
+            ["Run", "Peak reserved", "Peak pending", "Peak apply lag", "Mean batch", "Full %", "Mean oldest ms"],
+            ([str(i), number(row, "sampled_peak_reserved_ops"), number(row, "sampled_peak_pending_batches"),
+              number(row, "sampled_peak_apply_lag"),
               number(row, "sampled_batch_size", 2), number(row, "sampled_full_batch_pct", 1),
               number(row, "sampled_batch_oldest_ms", 3)] for i, row in enumerate(rows, 1)),
         )

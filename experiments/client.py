@@ -1,16 +1,21 @@
 #!/usr/bin/env python3
-"""Closed- and open-loop TCP KV workloads, one event loop per client machine."""
+"""Closed- and open-loop TCP KV workloads over persistent client groups."""
 from __future__ import annotations
 import argparse
 import asyncio
 import collections
+from dataclasses import dataclass
 import json
 import pathlib
 import random
 import struct
 import time
 
+from driver_pool import sharded_workload
+
 FMT = struct.Struct(">BQQQHBIQ")
+REQUEST_FRAME = struct.Struct(">HBQQQHBIQ")
+GROUP_HEADER = struct.Struct(">HBH")
 BIN_NS = 10_000
 SECOND_NS = 1_000_000_000
 
@@ -25,40 +30,55 @@ async def close(session):
         except (OSError, TimeoutError):
             pass
 
-async def request_group(session, address, payload, operations, deadline, scheduled, hist,
-                        mark_sent=None):
+@dataclass(slots=True)
+class Replies:
+    reads: int = 0
+    writes: int = 0
+    late: int = 0
+    rejected: int = 0
+
+    @property
+    def count(self):
+        return self.reads + self.writes + self.late + self.rejected
+
+
+async def request_group(session, address, payload, operations, deadline, scheduled, hist, replies,
+                        *, send_by=None, mark_sent=None):
     if session is None:
         session = await asyncio.open_connection(*address)
     reader, writer = session
     try:
-        if mark_sent is not None and time.monotonic_ns() >= deadline:
-            return session, 0, 0, 0, 0
+        if send_by is not None and time.monotonic_ns() >= send_by:
+            return session
         writer.write(payload)
         if mark_sent is not None:
             mark_sent()
         await writer.drain()
-        reads = writes = late = 0
         for i, op in enumerate(operations):
             size = struct.unpack(">H", await reader.readexactly(2))[0]
             if size not in (1, 9):
                 raise ValueError(f"invalid response length {size}")
             reply = await reader.readexactly(size)
             if reply == b"\x03" and i == 0:
-                return session, 0, 0, 0, len(operations)
+                replies.rejected = len(operations)
+                return session
             if reply != b"\x00" and not (size == 9 and reply[0] == 1):
                 raise ValueError(f"invalid/conflict response {reply.hex()}")
             now = time.monotonic_ns()
             if now < deadline:
                 if hist is not None:
                     hist[(now - scheduled) // BIN_NS] += 1
-                reads += op == 0
-                writes += op == 1
+                if op:
+                    replies.writes += 1
+                else:
+                    replies.reads += 1
             else:
-                late += 1
-        return session, reads, writes, late, 0
+                replies.late += 1
+        return session
     except BaseException:
         await close(session)
         raise
+
 
 async def wait_for_phase(begin):
     delay = (begin - time.monotonic_ns()) / 1e9
@@ -74,11 +94,22 @@ def target(cfg, i):
     return cfg["targets"][i] if "targets" in cfg else (cfg["offset"] + i) % len(cfg["addresses"])
 
 
-def make_request(cfg, identity, sequence, rng):
-    op = int(rng.randrange(100) < cfg["write_pct"])
-    key = rng.randrange(cfg["keys"])
-    value = rng.getrandbits(64) if op else 0
-    return op, frame(FMT.pack(0, identity, sequence, 0, 0, op, key, value))
+def make_group(cfg, identity, sequence, rng, count):
+    """Encode the group's requests into a single allocation and TCP write."""
+    prefix = GROUP_HEADER.size if count > 1 else 0
+    payload = bytearray(prefix + count * REQUEST_FRAME.size)
+    if prefix:
+        GROUP_HEADER.pack_into(payload, 0, 3, 6, count)
+    operations = []
+    write_pct, keys = cfg["write_pct"], cfg["keys"]
+    for i in range(count):
+        op = int(rng.randrange(100) < write_pct)
+        key = rng.randrange(keys)
+        value = rng.getrandbits(64) if op else 0
+        REQUEST_FRAME.pack_into(payload, prefix + i * REQUEST_FRAME.size,
+                                FMT.size, 0, identity, sequence + i, 0, 0, op, key, value)
+        operations.append(op)
+    return operations, payload
 
 
 async def phase(cfg, sessions, seqs, rngs, begin, end, measure):
@@ -87,32 +118,27 @@ async def phase(cfg, sessions, seqs, rngs, begin, end, measure):
 
     async def worker(i):
         hist = collections.Counter()
-        reads = writes = late = rejected = 0
+        totals = Replies()
         error = None
         batch = cfg["transport_batch"]
+        count = max(1, batch)
         identity = cfg["offset"] + i + 1
         address = cfg["addresses"][target(cfg, i)]
         rng = rngs[i]
         while not stop.is_set() and time.monotonic_ns() < end:
-            ops, frames = [], []
-            for _ in range(max(1, batch)):
-                seqs[i] += 1
-                op, payload = make_request(cfg, identity, seqs[i], rng)
-                frames.append(payload)
-                ops.append(op)
-            payload = b"".join(frames)
-            if batch > 1:
-                payload = frame(struct.pack(">BH", 6, batch)) + payload
+            ops, payload = make_group(cfg, identity, seqs[i] + 1, rng, count)
+            seqs[i] += count
             sent = time.monotonic_ns()
+            replies = Replies()
             try:
                 async with asyncio.timeout(cfg["request_timeout"]):
-                    sessions[i], r, w, l, busy = await request_group(
-                        sessions[i], address, payload, ops, end, sent, hist if measure else None)
-                reads += r
-                writes += w
-                late += l
-                rejected += busy
-                if busy:
+                    sessions[i] = await request_group(
+                        sessions[i], address, payload, ops, end, sent, hist if measure else None, replies)
+                totals.reads += replies.reads
+                totals.writes += replies.writes
+                totals.late += replies.late
+                totals.rejected += replies.rejected
+                if replies.rejected:
                     await asyncio.sleep(.001)
             except (OSError, TimeoutError, ValueError, asyncio.IncompleteReadError) as exc:
                 error = f"client {identity}: {type(exc).__name__}: {exc}"
@@ -122,86 +148,120 @@ async def phase(cfg, sessions, seqs, rngs, begin, end, measure):
                 if batch == 0:
                     await close(sessions[i])
                     sessions[i] = None
-        return hist, reads, writes, late, rejected, error
+        return hist, totals, error
+
     rows = await asyncio.gather(*(worker(i) for i in range(cfg["clients"])))
-    errors = [r[5] for r in rows if r[5]]
+    errors = [error for _, _, error in rows if error]
     if errors:
         raise RuntimeError("; ".join(errors))
     histogram = collections.Counter()
-    for row in rows:
-        histogram.update(row[0])
-    return dict(histogram=dict(histogram), reads=sum(r[1] for r in rows),
-                writes=sum(r[2] for r in rows), late=sum(r[3] for r in rows),
-                rejected=sum(r[4] for r in rows), start_late_ns=start_late,
+    for hist, _, _ in rows:
+        histogram.update(hist)
+    return dict(histogram=dict(histogram), reads=sum(r.reads for _, r, _ in rows),
+                writes=sum(r.writes for _, r, _ in rows), late=sum(r.late for _, r, _ in rows),
+                rejected=sum(r.rejected for _, r, _ in rows), start_late_ns=start_late,
                 drain_ns=max(0, time.monotonic_ns() - end))
 
 
+def groups_before(since_begin, rate, stride):
+    """Count group due times strictly before the supplied timestamp."""
+    return (max(0, since_begin) * rate + stride - 1) // stride
+
+
 async def open_phase(cfg, sessions, seqs, rngs, begin, end, measure):
-    """A fixed schedule with no unbounded queue and at most one RPC per socket."""
+    """Schedule groups by operation rate, with at most one RPC per socket."""
     start_late = await wait_for_phase(begin)
     rate = cfg["host_offer_rate"]
+    width = cfg.get("transport_batch", 1)
+    max_lag = cfg.get("send_lag_us", 5000) * 1000
     scheduled = (rate * (end - begin) + SECOND_NS - 1) // SECOND_NS
+    group_count = (scheduled + width - 1) // width
+    stride = width * SECOND_NS
     idle = {}
-    for i in range(cfg["clients"]):
-        idle.setdefault(target(cfg, i), collections.deque()).append(i)
-    # The fixed cycle follows the controller's balanced target assignments.
     target_cycle = [target(cfg, i) for i in range(cfg["clients"])]
+    for i, dest in enumerate(target_cycle):
+        idle.setdefault(dest, collections.deque()).append(i)
     pending = set()
     hist = collections.Counter()
-    counts = dict(sent=0, rejected=0, unknown=0, reads=0, writes=0, late=0)
+    counts = dict(sent=0, sent_groups=0, rejected=0, unknown=0, reads=0, writes=0, late=0,
+                  pool_missed=0, pacing_missed=0, pre_send_failed=0)
     invalid_responses = []
     max_dispatch_lag = 0
 
-    async def issue(i, due, available):
+    async def issue(i, due, count, available):
         nonlocal max_dispatch_lag
         sent = False
+        replies = Replies()
 
         def mark_sent():
             nonlocal sent, max_dispatch_lag
             sent = True
-            counts["sent"] += 1
+            counts["sent"] += count
+            counts["sent_groups"] += 1
             max_dispatch_lag = max(max_dispatch_lag, time.monotonic_ns() - due)
 
+        send_by = min(end, due + max_lag)
         try:
-            seqs[i] += 1
-            request_id = cfg["offset"] + i + 1
-            op, payload = make_request(cfg, request_id, seqs[i], rngs[i])
+            if time.monotonic_ns() >= send_by:
+                counts["pacing_missed"] += count
+                return
+            identity = cfg["offset"] + i + 1
+            ops, payload = make_group(cfg, identity, seqs[i] + 1, rngs[i], count)
+            seqs[i] += count
             async with asyncio.timeout(cfg["request_timeout"]):
-                sessions[i], reads, writes, late, rejected = await request_group(
-                    sessions[i], cfg["addresses"][target(cfg, i)], payload, (op,), end, due,
-                    hist if measure else None, mark_sent)
-            counts["reads"] += reads
-            counts["writes"] += writes
-            counts["late"] += late
-            counts["rejected"] += rejected
+                sessions[i] = await request_group(
+                    sessions[i], cfg["addresses"][target_cycle[i]], payload, ops, end, due,
+                    hist if measure else None, replies, send_by=send_by, mark_sent=mark_sent)
+            if not sent:
+                counts["pacing_missed"] += count
         except (OSError, TimeoutError, asyncio.IncompleteReadError):
-            counts["unknown"] += int(sent)
+            if sent:
+                counts["unknown"] += count - replies.count
+            else:
+                counts["pre_send_failed"] += count
             sessions[i] = None
         except Exception as exc:
             invalid_responses.append(f"{type(exc).__name__}: {exc}")
             sessions[i] = None
         finally:
+            counts["reads"] += replies.reads
+            counts["writes"] += replies.writes
+            counts["late"] += replies.late
+            counts["rejected"] += replies.rejected
             available.append(i)
+
+    def operations_before(index):
+        return min(scheduled, index * width)
 
     try:
         index = 0
-        while index < scheduled and not invalid_responses:
+        while index < group_count and not invalid_responses:
             now = time.monotonic_ns()
             if now >= end:
+                counts["pacing_missed"] += scheduled - operations_before(index)
                 break
-            due = begin + index * SECOND_NS // rate
+            # Fast-forward expired opportunities instead of replaying a stale backlog.
+            live = min(group_count, groups_before(now - begin - max_lag + 1, rate, stride))
+            if live > index:
+                counts["pacing_missed"] += operations_before(live) - operations_before(index)
+                index = live
+                if index == group_count:
+                    break
+            due = begin + index * stride // rate
             if now < due:
                 await asyncio.sleep((due - now) / SECOND_NS)
                 continue
-            while index < scheduled and begin + index * SECOND_NS // rate <= now:
-                due = begin + index * SECOND_NS // rate
+            while index < group_count and begin + index * stride // rate <= now:
+                due = begin + index * stride // rate
+                count = operations_before(index + 1) - operations_before(index)
                 available = idle[target_cycle[index % len(target_cycle)]]
                 index += 1
                 if available:
-                    task = asyncio.create_task(issue(available.popleft(), due, available))
+                    task = asyncio.create_task(issue(available.popleft(), due, count, available))
                     pending.add(task)
                     task.add_done_callback(pending.discard)
-                # Yield even when the generator is behind so replies can free sockets.
+                else:
+                    counts["pool_missed"] += count
                 if index % 64 == 0:
                     break
             await asyncio.sleep(0)
@@ -253,7 +313,8 @@ async def workload(cfg, start_file):
             await run_phase(cfg, sessions, seqs, rngs, begin, begin + warm, False)
         cpu0 = time.process_time_ns()
         row = await run_phase(cfg, sessions, seqs, rngs, measured, end, True)
-        row["process_cpu_seconds"] = (time.process_time_ns() - cpu0) / 1e9
+        row["process_cpu_seconds"] = (time.process_time_ns() - cpu0) / SECOND_NS
+        row["max_worker_cpu_seconds"] = row["process_cpu_seconds"]
         row["measurement_seconds"] = cfg["duration_seconds"]
         row["completed"] = row["reads"] + row["writes"]
         row["node"] = cfg["node"]
@@ -272,7 +333,11 @@ def main():
     p.add_argument("start", type=pathlib.Path)
     a = p.parse_args()
     try:
-        result = asyncio.run(workload(json.loads(a.config.read_text()), a.start))
+        cfg = json.loads(a.config.read_text())
+        if cfg.get("client_cores", 1) > 1:
+            result = asyncio.run(sharded_workload(cfg, a.config, a.start))
+        else:
+            result = asyncio.run(workload(cfg, a.start))
         print("RESULT " + json.dumps(result, separators=(",", ":")), flush=True)
     except Exception as exc:
         print(f"ERROR {type(exc).__name__}: {exc}", flush=True)

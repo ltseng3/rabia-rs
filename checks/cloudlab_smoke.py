@@ -14,7 +14,7 @@ ROOT=pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(ROOT/"experiments"))
 from metrics import summarize
 
-def main(replicas, *, lanes, workers, batch, group, rate=0, wait_us=0):
+def main(replicas, *, lanes, workers, batch, group, rate=0, wait_us=0, client_cores=1):
     socks=[socket.socket() for _ in range(2*replicas)]
     for s in socks: s.bind(("127.0.0.1",0))
     ports=[s.getsockname()[1] for s in socks]
@@ -46,7 +46,7 @@ def main(replicas, *, lanes, workers, batch, group, rate=0, wait_us=0):
                          addresses=[["127.0.0.1",port] for port in ports[1::2]],
                          seed=10,keys=64,write_pct=50,transport_batch=group,
                          warmup_seconds=1,duration_seconds=1,drain_gap_seconds=1,request_timeout=5,
-                         offered_ops_s=rate,host_offer_rate=rate//2)
+                         offered_ops_s=rate,host_offer_rate=rate//2,client_cores=client_cores)
                 path=p/f"client{node}.json"
                 path.write_text(json.dumps(cfg))
                 drivers.append(subprocess.Popen([sys.executable,ROOT/"experiments/client.py",path,gate],
@@ -61,9 +61,13 @@ def main(replicas, *, lanes, workers, batch, group, rate=0, wait_us=0):
             result=summarize(dict(duration_seconds=1, offered_ops_s=rate, total_clients=6),
                              records, {6:3,7:3}, "smoke")
             assert result["completed"]>0
+            if client_cores > 1:
+                assert all(len(r["worker_cpu_seconds"]) == client_cores for r in records)
+            if rate and group > 1:
+                assert result["sent_ops_s"] > result["sent_groups_s"] > 0
             assert all(x.poll() is None for x in procs)
             print(f"PASS: real TCP workload, replicas={replicas}, lanes={lanes}, workers={workers}, "
-                  f"batch={batch}, group={group}, offer={rate}", result)
+                  f"batch={batch}, group={group}, offer={rate}, client_cores={client_cores}", result)
         finally:
             for d in drivers+procs:
                 if d.poll() is None: d.terminate()
@@ -79,8 +83,12 @@ if __name__=="__main__":
                         help="compare 32 and 64 consensus operations with group 64 on three replicas")
     parser.add_argument("--open-loop", action="store_true",
                         help="run fixed-rate single requests with server-side coalescing")
+    parser.add_argument("--open-throughput", action="store_true",
+                        help="exercise group 64 with multiple load-generator processes")
     args = parser.parse_args()
-    if args.open_loop:
+    if args.open_throughput:
+        main(3, lanes=4, workers=2, batch=64, group=64, rate=6400, client_cores=2)
+    elif args.open_loop:
         main(3, lanes=4, workers=2, batch=4, group=1, rate=2000, wait_us=1000)
     elif args.batch64:
         for batch in (32, 64):

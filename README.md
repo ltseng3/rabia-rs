@@ -34,11 +34,33 @@ python3 experiments/run.py --replicas 3 --suite experiments/suites/open-batching
 
 The suite sends single operations on 384 connections with four consensus workers and 32 lanes. It runs each of 10k, 40k, 100k and 300k scheduled operations per second once at immediate flush and once at a 1 ms batching deadline. Compare the two wait settings at the same scheduled and achieved send rates. A configured rate is a workload target. The Python event loop, OS timers and available connections determine how many operations reach the socket.
 
-The scheduler assigns operations to replica destinations independently of replies. It skips scheduled sends when that destination has no idle connection. There is at most one RPC per connection and no unbounded client queue or automatic retry. `Sent` counts writes offered to the local TCP stack during the window. `Unsent` includes missed opportunities and connection errors before a write. `Rejected` counts explicit pre-admission replies. `Unknown` counts sent operations without a confirmed result after timeout or transport failure. On-time successful replies determine throughput, and later successful replies are counted as late. For open-loop runs, latency starts at the scheduled send time. Closed-loop runs still measure from actual send time.
+The scheduler assigns work to replica destinations independently of replies. It skips scheduled sends when that destination has no idle connection or when the send opportunity expires. There is at most one RPC per connection and no unbounded client queue or automatic retry. `Sent` counts writes offered to the local TCP stack during the window. `Unsent` includes missed opportunities and connection errors before a write. `Rejected` counts explicit pre-admission replies. `Unknown` counts sent operations without a confirmed result after timeout or transport failure. On-time successful replies determine throughput, and later successful replies are counted as late. For open-loop runs, latency starts at the scheduled send time. Closed-loop runs still measure from actual send time.
 
-The harness prints client accounting and sampled batch occupancy, full batch share, oldest-request delay, reserved operation credits, lane pending batches and merge-to-apply lag. Backlog values are maxima across the last sample from each replica. Server samples include startup and drain. The controller writes the CSV and raw logs, packages the archive, and prints a local download command. The previous 4,096-operation harness precheck was removed so experiments can measure overload directly. Use the suite's `admission_operations` and `client_connections` settings to change the server limits.
+The harness prints client accounting and sampled batch occupancy, full batch share, oldest-request delay, reserved operation credits, lane pending batches and merge-to-apply lag. The report shows backlog peaks across available samples, and the CSV also preserves the last samples. These sample windows include startup and drain and can miss changes between samples. The controller writes the CSV and raw logs, packages the archive, and prints a local download command. The previous 4,096-operation harness precheck was removed so experiments can measure overload directly. Use the suite's `admission_operations` and `client_connections` settings to change the server limits.
 
 Verification covers whole-group rejection, cancellation, partial batches at a deadline, batching across groups, retry results after failure, and fixed-rate TCP load. Formal checks cover the existing consensus, equality and application contracts. Admission, timer scheduling and TCP behavior have runtime tests.
+
+
+### V9 grouped open-loop throughput sweep
+
+Use the `dev/v9-open-throughput` branch on node4.
+
+```bash
+git fetch origin
+git switch dev/v9-open-throughput
+git pull --ff-only
+python3 experiments/run.py --replicas 3 --suite experiments/suites/open-throughput.json
+```
+
+This sweep uses **64 operations per TCP group**, **384 connections**, **two generator processes per client host**, **four consensus workers**, and **32 lanes**. It compares consensus batch caps of 32 and 64 at 200k, 260k, 320k, 400k and 500k **offered operations per second**. The router uses immediate flush for the throughput sweep. Transport group 1 remains available for the server-side batching experiment.
+
+The open-loop scheduler paces groups by the operation rate. A full group of 64 contributes 64 operations. The final group on each process can be shorter to preserve the exact scheduled total. The process writes one contiguous buffer per group. A group-wide overload reply rejects every operation in that group. On a transport failure, completed prefix replies retain their results and only the unanswered suffix is unknown.
+
+The configured `client_cores` allocates physical cores per client host. Each generator process runs on its own assigned core, uses a disjoint client-ID range and receives a share of the exact host rate. All processes use the same start epoch. The controller gets one result per host with pooled latency counts and per-process CPU usage. Use `--client-cores 1` to isolate generator scaling or when the reservation has one available core per client host.
+
+`Pool missed` counts operations skipped when the scheduled target has no idle connection. `Pacing missed` counts operations skipped after their send opportunity expires. `Pre-send failed` counts operations that could not be written. The three counts sum to `Unsent`. The default send lateness allowance is 5 ms (`send_lag_us`). Expired opportunities are skipped in bulk to prevent catch-up bursts from carrying seconds of stale work. Latency for successful operations still starts at the originally scheduled group time.
+
+Read `Sent` and `Sent groups/s` alongside throughput and p99. If the achieved send rate falls short, check pool misses, pacing misses and the busiest generator core. Replica admission rejections and sampled backlog peaks help identify load that reached the server. The harness prints the normal download command after the sweep.
 
 ## Scope
 
