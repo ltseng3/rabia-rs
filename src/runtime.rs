@@ -431,10 +431,9 @@ impl Metrics {
     fn observe(&self, stage: Handoff, queued: Option<Instant>) {
         if let (Some(timings), Some(queued)) = (&self.handoffs, queued) {
             let timing = &timings[stage as usize];
-            timing.ns.fetch_add(
-                queued.elapsed().as_nanos() as u64,
-                Ordering::Relaxed,
-            );
+            timing
+                .ns
+                .fetch_add(queued.elapsed().as_nanos() as u64, Ordering::Relaxed);
             timing.count.fetch_add(1, Ordering::Relaxed);
         }
     }
