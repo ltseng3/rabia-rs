@@ -104,6 +104,17 @@ The eight-core, three-peer-worker control with 384 connections averaged 5.89 cor
 
 The delayed-dispatch regression exercises registration before and after a decision, a conflicting duplicate in the same batch, admission credit ownership, and empty-slot progress while dispatch is paused. The real TCP profile smoke test checks that every replica reports the reply thread and handoff. The Verus gates cover the same ordered KV execution contract. The runtime FIFO composition is exercised by tests.
 
+### Throughput ceiling sweep
+
+Run `python3 experiments/ceiling_sweep.py` on node4. The harness accepts open-loop rates through 1.3M offered ops/s. The sweep records two repetitions per setting with three replicas, 32 lanes, four consensus workers, 64-operation consensus and transport batches, and six generator cores per client host.
+
+1. Measure 1.00M, 1.05M, 1.10M, 1.20M, and 1.30M offered with eight replica cores, three peer workers, and 256 connections. Select the first offered rate where both repetitions complete below 98% of the target, plus the next fully measured rate when available. If every measured pair sustains 98%, use the highest measured rate.
+2. Cross eight and ten replica cores with three and four peer workers at the selected rates. Choose the highest mean completed throughput at the higher selected rate among configurations with two successful repetitions. Use mean p99 as a tie-breaker.
+3. Compare 192, 256, and 320 connections on that core and peer configuration at the selected rates. Apply the same ranking.
+4. Repeat the winning configuration at the higher selected rate for up to 25 seconds per trial. The runner projects the slot count from the short trials and limits the window to leave headroom below the runtime's one-million-slot lifetime limit.
+
+The suite schedules up to 40 trials. Use `--dry-run` to preview a full plan with illustrative follow-up choices. Each completed arm retains its finalized archive. The runner prints one final download command for a bundle containing all those archives, the suites and arm logs, and a combined trial CSV. If cleanup or a sweep-wide timing check stops the run, the bundle preserves the arms already collected and the controller logs.
+
 ## Scope
 
 - Static odd n=2f+1, q=f+1, crash-stop, one active Weak-MVC instance per lane, immutable batches of 1–64 requests per nonempty proposal, all reads ordered.
