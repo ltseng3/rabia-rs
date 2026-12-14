@@ -313,11 +313,6 @@ fn full_batch_is_one_slot_and_catches_up_with_last_write_intact() {
         .collect();
     cluster.event(0, Event::ClientBatch(requests));
     cluster.run();
-    assert_eq!(cluster.replies.len(), MAX_BATCH);
-    for (i, (_, id, response)) in cluster.replies.iter().enumerate() {
-        assert_eq!(id.sequence, i as u64 + 1);
-        assert_eq!(*response, Response::Value((i > 0).then_some(i as u64)));
-    }
     assert!(cluster.nodes[2].log().is_empty());
     cluster.dead = None;
     cluster.event(2, Event::Tick);
@@ -327,6 +322,18 @@ fn full_batch_is_one_slot_and_catches_up_with_last_write_intact() {
         assert_eq!(node.log().len(), 1);
         assert_eq!(node.stats().new_requests, last);
         assert_eq!(node.local_value(7), Some(last));
+    }
+    let expected: Vec<_> = (0..last)
+        .map(|i| (i + 1, Response::Value((i > 0).then_some(i))))
+        .collect();
+    for replica in 0..cluster.nodes.len() {
+        let replies: Vec<_> = cluster
+            .replies
+            .iter()
+            .filter(|(node, _, _)| *node == replica)
+            .map(|(_, id, response)| (id.sequence, *response))
+            .collect();
+        assert_eq!(replies, expected);
     }
     assert_eq!(cluster.nodes[2].stats().learned, 1);
 }

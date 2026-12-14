@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Run the new multi-client-process driver against actual three TCP replicas."""
+"""Run the multi-client-process driver against real TCP replicas."""
+import argparse
 import json
 import os
 import pathlib
@@ -13,7 +14,7 @@ ROOT=pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(ROOT/"experiments"))
 from metrics import summarize
 
-def main(replicas):
+def main(replicas, *, lanes, workers, batch, group):
     socks=[socket.socket() for _ in range(2*replicas)]
     for s in socks: s.bind(("127.0.0.1",0))
     ports=[s.getsockname()[1] for s in socks]
@@ -22,8 +23,8 @@ def main(replicas):
         p=pathlib.Path(tmp)
         conf=p/"cluster.conf"
         conf.write_text("903128\n123\n"+"".join(f"127.0.0.1:{ports[2*i]} 127.0.0.1:{ports[2*i+1]}\n" for i in range(replicas)))
-        env=dict(os.environ,RABIA_PIPELINE_LANES="4",RABIA_CONSENSUS_WORKERS="2",
-                 RABIA_CONSENSUS_BATCH="4",RABIA_PEER_BATCH="16")
+        env=dict(os.environ, RABIA_PIPELINE_LANES=str(lanes), RABIA_CONSENSUS_WORKERS=str(workers),
+                 RABIA_CONSENSUS_BATCH=str(batch), RABIA_PEER_BATCH="16")
         files=[(p/f"r{i}.log").open("w") for i in range(replicas)]
         procs=[]; drivers=[]
         try:
@@ -42,7 +43,7 @@ def main(replicas):
             for node,offset in [(6,0),(7,3)]:
                 cfg=dict(node=node,trial_id="smoke",offset=offset,clients=3,
                          addresses=[["127.0.0.1",port] for port in ports[1::2]],
-                         seed=10,keys=64,write_pct=50,transport_batch=4,
+                         seed=10,keys=64,write_pct=50,transport_batch=group,
                          warmup_seconds=1,duration_seconds=1,drain_gap_seconds=1,request_timeout=5)
                 path=p/f"client{node}.json"
                 path.write_text(json.dumps(cfg))
@@ -58,7 +59,8 @@ def main(replicas):
             result=summarize(dict(duration_seconds=1),records,{6:3,7:3},"smoke")
             assert result["completed"]>0
             assert all(x.poll() is None for x in procs)
-            print("PASS: multi-process CloudLab workload driver, real TCP, replicas=",replicas,"pooled latency",result)
+            print(f"PASS: real TCP workload, replicas={replicas}, lanes={lanes}, workers={workers}, "
+                  f"batch={batch}, group={group}", result)
         finally:
             for d in drivers+procs:
                 if d.poll() is None: d.terminate()
@@ -69,5 +71,12 @@ def main(replicas):
             for i in range(replicas):
                 print(f"replica{i}:",(p/f"r{i}.log").read_text()[-2000:])
 if __name__=="__main__":
-    main(3)
-    main(5)
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--batch64", action="store_true",
+                        help="compare 32 and 64 consensus operations with group 64 on three replicas")
+    if parser.parse_args().batch64:
+        for batch in (32, 64):
+            main(3, lanes=64, workers=4, batch=batch, group=64)
+    else:
+        main(3, lanes=4, workers=2, batch=4, group=4)
+        main(5, lanes=4, workers=2, batch=4, group=4)

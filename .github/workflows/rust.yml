@@ -61,6 +61,7 @@ jobs:
           python3 checks/pipeline_smoke.py
           python3 checks/recovery_smoke.py
           python3 checks/cloudlab_smoke.py
+          python3 checks/cloudlab_smoke.py --batch64
       - name: Formatting
         if: always()
         run: cargo fmt --all -- --check
