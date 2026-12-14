@@ -72,6 +72,15 @@ CASES=[
     ("sparse_discard_far_future","sparse_decisions.rs","if slot>=self.capacity {return Learn::Outside;}","if slot>=self.capacity || slot>2 {return Learn::Outside;}"),
     ("sparse_accept_conflict","sparse_decisions.rs","return Learn::Conflict;","return Learn::Duplicate;"),
     ("sparse_remove_wrong_slot","sparse_decisions.rs","let r=self.entries.remove(&slot);","let r=self.entries.remove(&0u64);"),
+    ("sparse_allow_limit","sparse_decisions.rs",
+     "if slot>=self.capacity {return Learn::Outside;}",
+     "if slot>self.capacity {return Learn::Outside;}"),
+    ("sparse_overwrite_despite_conflict","sparse_decisions.rs",
+     "return Learn::Conflict;",
+     "let _old=self.entries.insert(slot,value); return Learn::Conflict;"),
+    ("sparse_lose_removed_value","sparse_decisions.rs",
+     "let r=self.entries.remove(&slot);",
+     "let _removed=self.entries.remove(&slot); let r:Option<Value>=None;"),
 ]
 
 def main():

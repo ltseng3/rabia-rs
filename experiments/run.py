@@ -8,17 +8,13 @@ import datetime as dt
 import dataclasses
 import itertools
 import json
-import os
 import pathlib
 import re
 import secrets
 import shlex
-import socket
-import struct
 import subprocess
 import sys
 import tempfile
-import tarfile
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
@@ -26,7 +22,8 @@ from concurrent.futures import ThreadPoolExecutor
 from cluster import Remote, Topology, discover_ipoib
 from bootstrap import TOOLCHAIN, bootstrap
 from clock_sync import ClockCheckError, require_tolerance
-from metrics import summarize, protocol_samples, queue_drops
+from metrics import summarize, protocol_samples, queue_drops, replica_summary
+from reporting import archive_path, archive_results, case_label, print_summary
 from client import FMT, frame
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -370,78 +367,70 @@ def collect_sweep(remote,nodes,remote_dir,output):
             return node.id,str(exc)
     return dict(parallel(nodes,collect))
 
-def summarize_case(topo,result_dir,manifest,output,collection_errors):
-    case=manifest["case"]
-    trial_id=manifest["trial_id"]
-    plan=client_plan(topo,case["total_clients"])
-    participants=[(topo.by_id(n),"server") for n in topo.replicas]+[(topo.by_id(n),"client") for n in topo.clients]
-    for n,role in participants:
-        if collection_errors.get(n.id):
-            manifest["collection_errors"].append(f"node {n.id}: {collection_errors[n.id]}")
+def summarize_case(topo, result_dir, manifest, output, collection_errors):
+    case = manifest["case"]
+    trial_id = manifest["trial_id"]
+    plan = client_plan(topo, case["total_clients"])
+    participants = [(n, "server") for n in topo.replicas] + [(n, "client") for n in topo.clients]
+    records, protocol, drops = [], [], {}
+    for node in dict.fromkeys(topo.replicas + topo.clients):
+        if collection_errors.get(node):
+            manifest["collection_errors"].append(f"node {node}: {collection_errors[node]}")
+    for node, role in participants:
+        source = output / "raw" / f"node-{node}" / trial_id / role
         try:
-            source=output/"raw"/f"node-{n.id}"/trial_id/role
-            # Preserve raw configs/exit markers in raw/; make logs convenient.
-            log=source/"node.log"
-            (result_dir/f"node-{n.id}-{role}.log").write_bytes(log.read_bytes())
-            if role=="client" and (source/"exit").read_text().strip()!="0":
-                raise ValueError("client did not exit successfully")
-        except Exception as exc:
-            manifest["collection_errors"].append(f"node {n.id}/{role}: {exc}")
-    try:
-        records=[]
-        protocol=[]
-        drops={}
-        for n,role in participants:
-            log=(result_dir/f"node-{n.id}-{role}.log").read_text(errors="replace")
-            errors=[line for line in log.splitlines() if line.startswith("ERROR ")]
+            data = (source / "node.log").read_bytes()
+            (result_dir / f"node-{node}-{role}.log").write_bytes(data)
+            log = data.decode(errors="replace")
+            lines = log.splitlines()
+            errors = [line for line in lines if line.startswith("ERROR ")]
             if errors:
-                manifest["errors"].append(f"node {n.id}/{role}: {errors[-1]}")
-            if role=="client":
-                found=[json.loads(line[7:]) for line in log.splitlines() if line.startswith("RESULT ")]
-                if len(found)!=1:
-                    manifest["errors"].append(f"node {n.id}: expected one RESULT")
-                else:
-                    records.extend(found)
+                manifest["errors"].append(f"node {node}/{role}: {errors[-1]}")
+            if role == "server":
+                samples = protocol_samples(log)
+                if any(s.get("replica") != topo.replicas.index(node) for s in samples):
+                    raise ValueError("wrong replica in stats")
+                protocol.extend(dict(node=node, sample=i, **s) for i, s in enumerate(samples))
+                drops[node] = queue_drops(log)
             else:
-                protocol.extend(dict(node=n.id,sample=i,**s) for i,s in enumerate(protocol_samples(log)))
-                drops[n.id]=queue_drops(log)
-        (result_dir/"client-results.json").write_text(json.dumps(records)+"\n")
-        if protocol:
-            fields=list(dict.fromkeys(k for r in protocol for k in r))
-            with (result_dir/"protocol-samples.csv").open("w",newline="") as f:
-                w=csv.DictWriter(f,fieldnames=fields);w.writeheader();w.writerows(protocol)
-        manifest["reported_drops_by_node"]=drops
-        summary=summarize(case,records,{n:c for n,(_,c) in plan.items()},trial_id)
-        summary["reported_drops"]=sum(drops.values())
-        last_samples={s["node"]:s for s in protocol}
-        if len(last_samples)==len(topo.replicas):
-            for field in ("ingress_waits","outbound_drops","catchup_requests","catchup_decisions"):
-                if all(field in s for s in last_samples.values()):
-                    summary["sampled_"+field]=sum(s[field] for s in last_samples.values())
-            if all("future_buffered" in s for s in last_samples.values()):
-                summary["sampled_max_future"]=max(s["future_buffered"] for s in last_samples.values())
-            if all("applied" in s for s in last_samples.values()):
-                applied=[s["applied"] for s in last_samples.values()]
-                summary["sampled_applied_spread"]=max(applied)-min(applied)
-        r0=[s for s in protocol if s["node"]==topo.replicas[0]]
-        if r0 and all(k in r0[-1] for k in ("installed","empty","batch_entries","nonempty","local_fast","local_decisions","peak_buffered","merged","applied")):
-            s=r0[-1]
-            summary.update(sampled_r0_slots=s.get("installed",0),
-                sampled_r0_empty_pct=100*s.get("empty",0)/max(1,s.get("installed",0)),
-                sampled_r0_mean_batch=s.get("batch_entries",0)/max(1,s.get("nonempty",0)),
-                sampled_r0_local_fast_pct=100*s.get("local_fast",0)/max(1,s.get("local_decisions",0)),
-                sampled_r0_peak_buffered=s.get("peak_buffered",0),
-                sampled_r0_merged=s.get("merged",0),sampled_r0_applied=s.get("applied",0))
-        manifest["reported_drops_by_node"]=drops
-        manifest["summary"]=summary
-    except Exception as exc:
-        manifest["errors"].append(f"collection/validation: {exc}")
-    manifest["valid"]=(manifest["execution_complete"] and not manifest["errors"]
-        and not manifest["cleanup_errors"] and not manifest["collection_errors"] and "summary" in manifest)
-    (result_dir/"manifest.json").write_text(json.dumps(manifest,indent=2)+"\n")
-    if not manifest["valid"]:
-        return dict(**case,status="FAILED",error="; ".join(manifest["errors"]+manifest["cleanup_errors"]+manifest["collection_errors"]))
-    return manifest["summary"]
+                if (source / "exit").read_text().strip() != "0":
+                    raise ValueError("client did not exit successfully")
+                found = [json.loads(line[7:]) for line in lines if line.startswith("RESULT ")]
+                if len(found) != 1 or not isinstance(found[0], dict) or found[0].get("node") != node:
+                    raise ValueError("expected one RESULT from this client host")
+                records.append(found[0])
+        except (OSError, ValueError, TypeError) as exc:
+            # A missing client file must not erase another node's recovery evidence.
+            manifest["collection_errors"].append(f"node {node}/{role}: {exc}")
+
+    (result_dir / "client-results.json").write_text(json.dumps(records) + "\n")
+    if protocol:
+        fields = list(dict.fromkeys(k for row in protocol for k in row))
+        with (result_dir / "protocol-samples.csv").open("w", newline="") as f:
+            writer = csv.DictWriter(f, fieldnames=fields)
+            writer.writeheader()
+            writer.writerows(protocol)
+    manifest["reported_drops_by_node"] = drops
+    diagnostics = replica_summary(topo.replicas, protocol, drops)
+    client = None
+    if manifest["execution_complete"] and not manifest["collection_errors"]:
+        try:
+            expected = {n: count for n, (_, count) in plan.items()}
+            start = manifest["start_ns"] + (case["warmup_seconds"] + case["drain_gap_seconds"]) * 10**9
+            if any(r["scheduled_measurement_ns"] != start for r in records):
+                raise ValueError("client measurement window differs from controller schedule")
+            client = summarize(case, records, expected, trial_id)
+        except (KeyError, TypeError, ValueError, OverflowError, AttributeError) as exc:
+            manifest["errors"].append(f"client validation: {exc}")
+    failures = manifest["errors"] + manifest["cleanup_errors"] + manifest["collection_errors"]
+    manifest["valid"] = client is not None and not failures
+    if manifest["valid"]:
+        row = {**client, **diagnostics}
+    else:
+        row = dict(**case, **diagnostics, status="FAILED", error="; ".join(failures) or "incomplete trial")
+    manifest["summary"] = row
+    (result_dir / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
+    return row
 
 def execute_sweep(remote,topologies,plans,nodes,remote_dir,output,inventory,tolerance,fields):
     attempts=[]
@@ -480,57 +469,9 @@ def execute_sweep(remote,topologies,plans,nodes,remote_dir,output,inventory,tole
             w.writerow(row);f.flush()
             rows.append(row)
             failures+=row["status"]!="OK"
-    print_summary(rows,selected)
+    report = print_summary(rows, selected)
+    (output / "summary.txt").write_text(report)
     return max(failures,int(timing_failure))
-
-def case_label(case):
-    return (f"N={case.get('replicas','?')} lanes={case.get('pipeline_lanes','?')} "
-            f"workers={case.get('consensus_workers','?')} CB={case.get('consensus_batch','?')} "
-            f"TB={case.get('transport_batch','?')} clients={case.get('total_clients','?')} "
-            f"repeat={case.get('repeat','?')}")
-
-def print_summary(rows,selected):
-    print(f"\nRESULTS: {sum(r['status']=='OK' for r in rows)}/{len(rows)} attempted trials passed "
-          f"({selected} selected)",flush=True)
-    print(f"{'N':>2} {'P':>3} {'W':>2} {'CB':>3} {'TB':>3} {'Clients':>7} {'Rep':>3} "
-          f"{'Status':>7} {'ops/s':>11} {'p50 ms':>9} {'p95 ms':>9} {'p99 ms':>9} "
-          f"{'Drain ms':>10} {'Drops':>10} {'Rx waits':>10} {'Slot lag*':>10}",flush=True)
-    def num(r,k,precision=0):
-        return f"{r[k]:,.{precision}f}" if r.get(k) is not None else "-"
-    for r in rows:
-        print(f"{r.get('replicas','-'):>2} {r.get('pipeline_lanes','-'):>3} "
-              f"{r.get('consensus_workers','-'):>2} {r.get('consensus_batch','-'):>3} "
-              f"{r.get('transport_batch','-'):>3} {r.get('total_clients','-'):>7} {r.get('repeat','-'):>3} "
-              f"{r['status']:>7} {num(r,'ops_per_second'):>11} {num(r,'p50_ms',2):>9} "
-              f"{num(r,'p95_ms',2):>9} {num(r,'p99_ms',2):>9} {num(r,'max_drain_ms',1):>10} "
-              f"{num(r,'reported_drops'):>10} {num(r,'sampled_ingress_waits'):>10} "
-              f"{num(r,'sampled_applied_spread'):>10}",flush=True)
-    print("* Last asynchronous samples, not a synchronized lag measurement. Drops/waits are cumulative.",flush=True)
-    for r in rows:
-        if r["status"]!="OK":
-            print(f"FAILED {case_label(r)}: {r.get('error','unknown error')}",flush=True)
-
-def archive_results(output,remote,controller):
-    """Archive only the finalized local run tree; never collect remote files here."""
-    archive=output.with_name(output.name+".tar.gz")
-    if archive.exists():
-        raise FileExistsError(archive)
-    with tempfile.NamedTemporaryFile(dir=output.parent,prefix=archive.name+".",delete=False) as f:
-        tmp=pathlib.Path(f.name)
-    try:
-        with tarfile.open(tmp,"w:gz",compresslevel=6) as tar:
-            tar.add(output,arcname=output.name)
-        # Atomic publication; never replace an existing completed archive.
-        os.link(tmp,archive)
-    finally:
-        tmp.unlink(missing_ok=True)
-    print(f"ARCHIVE {archive} ({archive.stat().st_size:,} bytes)",flush=True)
-    # Print the exact public SSH endpoint and absolute remote path.
-    # A controller-side private-key path may not exist on the local machine.
-    target=f"{remote.user}@{controller.ssh_host}:{archive}"
-    print("Download from your local machine:",flush=True)
-    print(shlex.join(["scp",target,"."]),flush=True)
-    return archive
 
 def main():
     p=argparse.ArgumentParser(description=__doc__)
@@ -588,6 +529,8 @@ def main():
     subprocess.run(["git","diff","HEAD","--quiet"],cwd=ROOT,check=True)
     stamp=dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")+"-"+uuid.uuid4().hex[:8]
     output=(a.out or ROOT/"results"/stamp).resolve()
+    if not (a.setup or a.preflight_only):
+        archive_path(output)  # Reject a name collision before contacting the hosts.
     output.mkdir(parents=True)
     remote_dir=a.remote_dir or f"/tmp/rabia-{commit[:12]}-{stamp}"
     if not re.fullmatch(r"/tmp/rabia-[A-Za-z0-9_.-]+",remote_dir):

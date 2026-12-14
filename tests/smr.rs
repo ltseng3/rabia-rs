@@ -203,6 +203,77 @@ fn delayed_replica_catches_up_without_restarting() {
 }
 
 #[test]
+fn recover_multiple_pages_with_a_lost_head_and_duplicate_tail() {
+    let mut c = Cluster::new();
+    c.dead = Some(2);
+    for value in 1..=513 {
+        let put = request(value, Operation::Put { key: 5, value });
+        c.event(0, Event::Client(put));
+        c.run();
+    }
+    c.assert_prefix();
+    assert_eq!(c.nodes[0].log().len(), 513);
+    assert!(c.nodes[2].log().is_empty());
+
+    // Drive the real request and reply paths without any new client traffic.
+    // Lose slot zero on the first page, then deliver each page back to front.
+    for (round, reached) in [0, 256, 512, 513].into_iter().enumerate() {
+        let peer = PeerId((round % 2) as u16);
+        let from = c.nodes[2].next_slot();
+        let request = PeerMessage::CatchUp { from };
+        let tick = c.nodes[2].step(Event::Tick).unwrap();
+        assert_eq!(tick, [Effect::Send(peer, request)]);
+        let event = Event::Peer(PeerId(2), decode(&encode(request)).unwrap());
+        let page = c.nodes[peer.0 as usize].step(event).unwrap();
+        assert_eq!(page.len(), if round == 3 { 1 } else { 256 });
+        for (offset, effect) in page.into_iter().enumerate().rev() {
+            let Effect::Send(PeerId(2), message) = effect else {
+                panic!("unexpected catch-up effect");
+            };
+            let slot = Slot(from.0 + offset as u64);
+            let value = c.nodes[0].log()[slot.0 as usize];
+            assert_eq!(message, PeerMessage::Decision { slot, value });
+            if round == 0 && offset == 0 {
+                continue;
+            }
+            let event = Event::Peer(peer, decode(&encode(message)).unwrap());
+            c.nodes[2].step(event.clone()).unwrap();
+            assert!(c.nodes[2].step(event).unwrap().is_empty());
+        }
+        c.assert_prefix();
+        let replica = &c.nodes[2];
+        assert_eq!(replica.next_slot(), Slot(reached));
+        assert_eq!(replica.stats().learned, reached);
+        let buffered = if round == 0 { 255 } else { 0 };
+        assert_eq!(replica.stats().future_buffered, buffered);
+        assert_eq!(replica.local_value(5), (reached > 0).then_some(reached));
+    }
+    assert_eq!(c.nodes[2].stats().catchup_requests, 4);
+    let first = request(1, Operation::Put { key: 5, value: 1 });
+    assert_eq!(c.nodes[2].completed(first), Some(Response::Value(None)));
+}
+
+#[test]
+fn conflicting_learned_value_stops_the_engine_before_any_further_output() {
+    use rabia_rs::smr::Error;
+    for slot in [Slot(0), Slot(999_999)] {
+        let mut c = Cluster::new();
+        let replica = &mut c.nodes[2];
+        let put = request(1, Operation::Put { key: 5, value: 1 });
+        let value = Value::Command(put.command(PeerId(0), 0));
+        let learn = |value| Event::Peer(PeerId(0), PeerMessage::Decision { slot, value });
+        replica.step(learn(value)).unwrap();
+        assert!(replica.step(learn(value)).unwrap().is_empty());
+        let before = replica.log().to_vec();
+        let conflict = replica.step(learn(Value::Empty));
+        assert_eq!(conflict, Err(Error::ConflictingDecision));
+        assert!(replica.failed());
+        assert_eq!(replica.step(Event::Tick), Err(Error::Failed));
+        assert_eq!(replica.log(), before);
+    }
+}
+
+#[test]
 fn batch_is_one_slot_and_replay_is_per_request() {
     let mut c = Cluster::new();
     for node in &mut c.nodes {

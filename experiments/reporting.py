@@ -1,0 +1,114 @@
+"""Human-readable results and atomic publication of a collected sweep."""
+from __future__ import annotations
+
+import hashlib
+import os
+import re
+import shlex
+import tarfile
+import tempfile
+
+
+def case_label(case):
+    return " ".join(f"{label}={case.get(key, '?')}" for label, key in (
+        ("replicas", "replicas"), ("lanes", "pipeline_lanes"), ("workers", "consensus_workers"),
+        ("batch", "consensus_batch"), ("group", "transport_batch"), ("clients", "total_clients"),
+        ("repeat", "repeat"),
+    ))
+
+
+def _table(headers, data):
+    rows = [headers, *data]
+    widths = [max(map(len, column)) for column in zip(*rows, strict=True)]
+    gap = "  " if sum(widths) + 2 * (len(widths) - 1) <= 80 else " "
+    return [gap.join(cell.rjust(width) for cell, width in zip(row, widths)) for row in rows]
+
+
+def print_summary(rows, selected):
+    """Print the same report we keep in the archive. Runs follow CSV row order."""
+    passed = sum(row["status"] == "OK" for row in rows)
+    lines = [f"RESULTS   {passed}/{len(rows)} attempted trials passed"
+             f"   |   {len(rows) - passed} failed   |   {selected - len(rows)} skipped"]
+
+    # Lift fixed settings out of the table, but never hide a sweep dimension.
+    fixed = []
+    columns = [("Replicas", "replicas"), ("Lanes", "pipeline_lanes"), ("Batch", "consensus_batch")]
+    for label, field in (("Clients", "total_clients"), ("Group", "transport_batch"),
+                         ("Workers", "consensus_workers"), ("Queue", "queue_capacity"),
+                         ("Repeat", "repeat")):
+        values = {row.get(field) for row in rows}
+        if len(values) > 1:
+            columns.append((label, field))
+        elif values and None not in values and field != "repeat":
+            fixed.append(f"{label} {values.pop():,}")
+    if fixed:
+        lines.append("   |   ".join(fixed))
+
+    def number(row, key, digits=0):
+        value = row.get(key)
+        if value is None:
+            return "-"
+        if isinstance(value, int) and not digits:
+            return f"{value:,}"
+        return f"{value:,.{digits}f}"
+
+    lines += ["", "Client results   |   Pooled latency and maximum drain in ms"]
+    lines += _table(
+        ["Run", *(label for label, _ in columns), "Status", "ops/s", "p50", "p95", "p99", "Drain", "Late"],
+        ([str(i), *(number(row, key) for _, key in columns), row["status"],
+          number(row, "ops_per_second", 2), number(row, "p50_ms", 2), number(row, "p95_ms", 2),
+          number(row, "p99_ms", 2), number(row, "max_drain_ms", 1), number(row, "late")]
+         for i, row in enumerate(rows, 1)),
+    )
+    lines += ["", "Replica diagnostics   |   Last available samples"]
+    lines += _table(
+        ["Run", "Drops", "Ingress waits", "Catch-up reqs", "Catch-up slots", "Buffered", "Spread"],
+        ([str(i), number(row, "reported_drops"), number(row, "sampled_ingress_waits"),
+          number(row, "sampled_catchup_requests"), number(row, "sampled_catchup_decisions"),
+          number(row, "sampled_max_future"), number(row, "sampled_applied_spread")]
+         for i, row in enumerate(rows, 1)),
+    )
+    lines += [
+        "Drops, waits and catch-up traffic are cumulative across replicas.",
+        "Buffered is the largest count of future decisions at one replica.",
+        "Spread is the difference between highest and lowest applied slot counts.",
+        "Samples are asynchronous. A dash means unavailable.",
+    ]
+    for i, row in enumerate(rows, 1):
+        if row["status"] != "OK":
+            reason = " ".join((row.get("error") or "unknown error").split())
+            if len(reason) > 120:
+                reason = reason[:100] + "... see manifest.json"
+            lines.append(f"FAILED run {i}   {reason}")
+    report = "\n".join(lines) + "\n"
+    print("\n" + report, end="", flush=True)
+    return report
+
+
+def archive_path(output):
+    archive = output.with_name(output.name + ".tar.gz")
+    if os.path.lexists(archive):
+        raise FileExistsError(f"Archive already exists at {archive}")
+    return archive
+
+
+def archive_results(output, remote, controller):
+    """Publish only the finalized controller tree, then print a local download command."""
+    output = output.resolve(strict=True)
+    archive = archive_path(output)
+    with tempfile.NamedTemporaryFile(dir=output.parent, prefix=".rabia-") as f:
+        with tarfile.open(fileobj=f, mode="w:gz", compresslevel=6) as tar:
+            tar.add(output, arcname=output.name)
+        f.seek(0)
+        digest = hashlib.file_digest(f, "sha256").hexdigest()
+        # The early check is for convenience. link also protects against a race.
+        os.link(f.name, archive)
+    print(f"\nARCHIVE  {archive} ({archive.stat().st_size:,} bytes)")
+    print(f"SHA-256  {digest}")
+    # Modern scp expands remote patterns even after the local shell has unquoted
+    # its arguments. Escape the SFTP glob first, then quote the local command.
+    path = re.sub(r"([\\*?\[])", r"\\\1", str(archive))
+    target = f"{remote.user}@{controller.ssh_host}:{path}"
+    print("Run on your local machine to download the archive")
+    print(shlex.join(["scp", target, "."]), flush=True)
+    return archive

@@ -59,8 +59,29 @@ For every trial, the controller waits for each client watchdog's actual successf
 
 ## Validation boundary
 
-The controller unit tests, dry-run configurations and multi-client-process TCP driver smoke can run in CI without CloudLab. The CI smoke uses three and five real local TCP replica processes, not distinct physical machines. SSH/rsync, multi-host IP routing, clock synchronization, physical NIC performance and end-to-end deployment on the actual reservation require a real CloudLab smoke. No production or proof claim follows from the benchmark. The Rust implementation and Verus proof sources remain unchanged.
+The controller unit tests, dry-run configurations and multi-client-process TCP driver smoke can run in CI without CloudLab. The CI smoke uses three and five real local TCP replica processes, not distinct physical machines. SSH/rsync, multi-host IP routing, clock synchronization, physical NIC performance and end-to-end deployment on the actual reservation require a real CloudLab smoke. No production or proof claim follows from the benchmark.
 
 ## V7 recovery and reporting
 
-The default bounded communication queue is 65,536 entries (`--queue-capacity`, 1–262,144). Ingress awaits space; independent per-peer egress queues may still drop on full so a stalled peer does not hold the majority hostage. Learned decisions are retained sparsely across the existing absolute global log limit, while active consensus and the merge ring retain their original pipeline window. One rotating catch-up destination per lane per maintenance tick replaces fan-out and per-arrival catch-up. Statistics distinguish sampled ingress waits, egress drops, recovery pages/decisions, buffered future decisions and sampled applied-slot spread. These are cumulative asynchronous samples, not precise measurement-window or synchronized lag statistics. After the collection barrier, stdout prints a concise table, including failed-trial diagnostics, and the controller creates a sibling .tar.gz of the complete local run tree and prints an scp command using the configured public controller host. Uncertain cleanup does not produce an archive presented as complete. Use the same suite for baseline comparisons; queue capacity is recorded in the effective suite and each case. No SSH keys or remote source trees are collected.
+The communication queue defaults to 65,536 entries (`--queue-capacity`, 1–262,144). Ingress waits for space. Each destination has an independent outbound queue which can drop messages when full. The server retains learned decisions up to the global log limit and keeps the existing pipeline window for active consensus and merging. Each lane requests up to 256 installed decisions from one rotating peer per processed maintenance tick.
+
+### Reading the report
+
+After the sweep, the controller prints two tables and saves them in `summary.txt`. Run numbers match data rows in `summary.csv`. The heading lists fixed settings. Group is the client transport group size and Batch is the maximum consensus batch size.
+
+| Column | Meaning |
+|---|---|
+| ops/s | Successful responses within the timed interval across both client hosts, or all client hosts for a custom topology |
+| p50, p95, p99 | Pooled client latency in ms, using all on-time responses |
+| Drain, Late | Longest drain time in ms across clients and total responses after the deadline |
+| Drops, Ingress waits | Cumulative outbound drops and waits for inbound queue space, summed across replicas |
+| Catch-up reqs, Catch-up slots | Cumulative page requests and decisions offered in response, including retries. Delivery is unconfirmed |
+| Buffered, Spread | Largest number of buffered future decisions on one replica and the difference between highest and lowest applied slot counts |
+
+Replica counters include startup, warmup and drain. Samples are asynchronous, so a nonzero spread alone cannot establish that a replica fell behind. A dash or blank CSV field means unavailable. Cluster totals require a reading from every replica. Failed trials retain available diagnostics and omit performance figures. Check the trial manifest for the full error.
+
+### Downloading results
+
+The controller automatically creates `results/<run>.tar.gz` alongside the run directory, prints the archive size and SHA-256 digest, then prints an `scp` command. Run that last line in a **local terminal** in the directory where you want the file. It uses the configured SSH user and public controller hostname. Supply a local key with `scp -i` if needed. The controller's identity file stays on the controller. Compare the local `sha256sum` (or `shasum -a 256` on macOS) with the displayed digest.
+
+The archive includes the report, CSV, manifests, raw logs, effective configuration and build metadata. With `--out`, the archive sits next to that directory. Existing archives are never replaced. A safely collected sweep with failed trials still produces an archive and exits nonzero. Setup, preflight, dry runs and uncertain cleanup produce no results archive. No bulk transfers occur during measurement.
