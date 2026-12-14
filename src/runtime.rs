@@ -259,26 +259,41 @@ struct Admission {
 }
 
 impl Admission {
-    fn try_submit(&self, requests: Vec<Request>) -> io::Result<Option<Vec<oneshot::Receiver<Response>>>> {
+    fn try_submit(
+        &self,
+        requests: Vec<Request>,
+    ) -> io::Result<Option<Vec<oneshot::Receiver<Response>>>> {
         let count = requests.len();
         let Ok(credit) = self.credits.clone().try_acquire_many_owned(count as u32) else {
-            self.metrics.rejected_ops.fetch_add(count as u64, Ordering::Relaxed);
+            self.metrics
+                .rejected_ops
+                .fetch_add(count as u64, Ordering::Relaxed);
             return Ok(None);
         };
         let input = match self.input.try_reserve() {
             Ok(input) => input,
             Err(mpsc::error::TrySendError::Full(_)) => {
-                self.metrics.rejected_ops.fetch_add(count as u64, Ordering::Relaxed);
+                self.metrics
+                    .rejected_ops
+                    .fetch_add(count as u64, Ordering::Relaxed);
                 return Ok(None);
             }
             Err(mpsc::error::TrySendError::Closed(_)) => return Err(invalid("ordering stopped")),
         };
-        let (entries, results) = requests.into_iter().map(|request| {
-            let (send, recv) = oneshot::channel();
-            ((request, send), recv)
-        }).unzip();
-        input.send(Input::ClientBatch(ClientGroup { entries, credit: Arc::new(credit) }));
-        self.metrics.admitted_ops.fetch_add(count as u64, Ordering::Relaxed);
+        let (entries, results) = requests
+            .into_iter()
+            .map(|request| {
+                let (send, recv) = oneshot::channel();
+                ((request, send), recv)
+            })
+            .unzip();
+        input.send(Input::ClientBatch(ClientGroup {
+            entries,
+            credit: Arc::new(credit),
+        }));
+        self.metrics
+            .admitted_ops
+            .fetch_add(count as u64, Ordering::Relaxed);
         Ok(Some(results))
     }
 }
@@ -339,7 +354,8 @@ async fn client_connection(s: TcpStream, admission: Admission) -> io::Result<()>
                 eof?;
                 output.await
             }
-        }.map_err(io::Error::other)??;
+        }
+        .map_err(io::Error::other)??;
         timeout(IO_TIMEOUT, s.get_mut().write_all(&output))
             .await
             .map_err(io::Error::other)??;
@@ -418,7 +434,8 @@ fn application_loop(mut rx: mpsc::Receiver<AppWork>, metrics: Arc<Metrics>) -> i
                     .store(app.completed_count() as u64, Ordering::Relaxed);
                 for (id, _) in replies {
                     if let Some(entries) = waiting.remove(&id) {
-                        for (request, reply) in entries.into_iter().filter_map(|entry| entry.reply) {
+                        for (request, reply) in entries.into_iter().filter_map(|entry| entry.reply)
+                        {
                             let result = app
                                 .completed(request)
                                 .ok_or(invalid("missing applied response"))?;
@@ -531,20 +548,30 @@ impl Router {
         };
         let count = self.pending.len();
         let sequence = self.sequence;
-        let command = crate::batch::build(&self.pending, self.own, sequence)
-            .ok_or(invalid("batch"))?;
+        let command =
+            crate::batch::build(&self.pending, self.own, sequence).ok_or(invalid("batch"))?;
         let lane = pipeline::partition(sequence, self.own.0, self.lanes);
-        self.sequence = sequence.checked_add(1).ok_or(invalid("proxy sequence exhausted"))?;
+        self.sequence = sequence
+            .checked_add(1)
+            .ok_or(invalid("proxy sequence exhausted"))?;
         self.pending.clear();
         let oldest_ns = opened.elapsed().as_nanos() as u64;
         self.workers[lane as usize % self.workers.len()]
             .send(LaneWork::Event(lane, Box::new(Event::Admit(command))))
             .await
             .map_err(io::Error::other)?;
-        self.metrics.submitted_batches.fetch_add(1, Ordering::Relaxed);
-        self.metrics.submitted_ops.fetch_add(count as u64, Ordering::Relaxed);
-        self.metrics.full_batches.fetch_add(u64::from(count == self.batch_size), Ordering::Relaxed);
-        self.metrics.batch_oldest_ns.fetch_add(oldest_ns, Ordering::Relaxed);
+        self.metrics
+            .submitted_batches
+            .fetch_add(1, Ordering::Relaxed);
+        self.metrics
+            .submitted_ops
+            .fetch_add(count as u64, Ordering::Relaxed);
+        self.metrics
+            .full_batches
+            .fetch_add(u64::from(count == self.batch_size), Ordering::Relaxed);
+        self.metrics
+            .batch_oldest_ns
+            .fetch_add(oldest_ns, Ordering::Relaxed);
         Ok(())
     }
 
@@ -569,8 +596,14 @@ impl Router {
             match input.ok_or(invalid("router channel closed"))? {
                 Input::ClientBatch(group) => {
                     let requests: Vec<_> = group.entries.iter().map(|(req, _)| *req).collect();
-                    self.app.send(AppWork::Register(group)).await.map_err(io::Error::other)?;
-                    if self.opened.is_some_and(|opened| opened.elapsed() >= self.wait) {
+                    self.app
+                        .send(AppWork::Register(group))
+                        .await
+                        .map_err(io::Error::other)?;
+                    if self
+                        .opened
+                        .is_some_and(|opened| opened.elapsed() >= self.wait)
+                    {
                         self.flush().await?;
                     }
                     for request in requests {
@@ -587,7 +620,10 @@ impl Router {
                     }
                 }
                 Input::Tick => {
-                    self.app.send(AppWork::Tick).await.map_err(io::Error::other)?;
+                    self.app
+                        .send(AppWork::Tick)
+                        .await
+                        .map_err(io::Error::other)?;
                     for tx in &self.workers {
                         match tx.try_send(LaneWork::Tick) {
                             Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => {}
@@ -762,7 +798,7 @@ impl Merger {
                         let merged = self.progress.merged.load(Ordering::Relaxed);
                         let applied = self.metrics.applied.load(Ordering::Relaxed);
                         eprintln!(
-                            "rabia_stats replica={} installed={} nonempty={} empty={} batch_entries={} new_requests={} local_decisions={} local_fast={} local_slow={} local_phases={} coin_requests={} learned={} applied={} executed={} merged={} buffered={} peak_buffered={} out_of_order={} idle={} lanes={} future_buffered={} catchup_requests={} catchup_decisions={} ingress_waits={} outbound_drops={} admitted_ops={} rejected_ops={} reserved_ops={} submitted_batches={} submitted_ops={} full_batches={} batch_oldest_ns={}",
+                            "rabia_stats replica={} installed={} nonempty={} empty={} batch_entries={} new_requests={} local_decisions={} local_fast={} local_slow={} local_phases={} coin_requests={} learned={} applied={} executed={} merged={} buffered={} peak_buffered={} out_of_order={} idle={} lanes={} future_buffered={} catchup_requests={} catchup_decisions={} ingress_waits={} outbound_drops={} admitted_ops={} rejected_ops={} reserved_ops={} pending_batches={} submitted_batches={} submitted_ops={} full_batches={} batch_oldest_ns={}",
                             self.own.0,
                             sum(|s| s.installed),
                             sum(|s| s.nonempty),
@@ -791,6 +827,7 @@ impl Merger {
                             self.metrics.admitted_ops.load(Ordering::Relaxed),
                             self.metrics.rejected_ops.load(Ordering::Relaxed),
                             self.admission.0 - self.admission.1.available_permits(),
+                            sum(|s| s.pending_batches),
                             self.metrics.submitted_batches.load(Ordering::Relaxed),
                             self.metrics.submitted_ops.load(Ordering::Relaxed),
                             self.metrics.full_batches.load(Ordering::Relaxed),
@@ -905,7 +942,11 @@ async fn peer_service(
         }
     }
 }
-async fn client_service(addr: SocketAddr, admission: Admission, connections: usize) -> io::Result<()> {
+async fn client_service(
+    addr: SocketAddr,
+    admission: Admission,
+    connections: usize,
+) -> io::Result<()> {
     let listener = TcpListener::bind(addr).await?;
     let slots = Arc::new(Semaphore::new(connections));
     loop {
@@ -983,8 +1024,16 @@ pub async fn serve(mut c: Cluster, own: PeerId) -> io::Result<()> {
     let peer_workers = setting("RABIA_PEER_WORKERS", 1, 64)?;
     let app_window = setting("RABIA_APP_WINDOW", 64, 4096)?;
     let queue = setting("RABIA_QUEUE_CAPACITY", DEFAULT_QUEUE, MAX_QUEUE)?;
-    let operation_limit = setting("RABIA_ADMISSION_OPERATIONS", DEFAULT_ADMISSION_OPERATIONS, MAX_QUEUE)?;
-    let connections = setting("RABIA_CLIENT_CONNECTIONS", DEFAULT_CLIENT_CONNECTIONS, MAX_QUEUE)?;
+    let operation_limit = setting(
+        "RABIA_ADMISSION_OPERATIONS",
+        DEFAULT_ADMISSION_OPERATIONS,
+        MAX_QUEUE,
+    )?;
+    let connections = setting(
+        "RABIA_CLIENT_CONNECTIONS",
+        DEFAULT_CLIENT_CONNECTIONS,
+        MAX_QUEUE,
+    )?;
     let wait = Duration::from_micros(setting_range("RABIA_BATCH_WAIT_US", 0, 0, 100_000)? as u64);
     let report = std::env::var_os("RABIA_STATS").is_some_and(|v| v == "1");
     c.lanes = lanes;
@@ -1066,8 +1115,11 @@ pub async fn serve(mut c: Cluster, own: PeerId) -> io::Result<()> {
         io_runtime("rabia-router", 1)?.block_on(router.run(input_rx))
     })?;
     worker("rabia-client", fault_tx.clone(), move || {
-        io_runtime("rabia-client-io", client_workers)?
-            .block_on(client_service(node.client, admission, connections))
+        io_runtime("rabia-client-io", client_workers)?.block_on(client_service(
+            node.client,
+            admission,
+            connections,
+        ))
     })?;
     worker("rabia-peer", fault_tx, move || {
         io_runtime("rabia-peer-io", peer_workers)?.block_on(peer_service(
@@ -1102,7 +1154,10 @@ pub async fn call(addr: SocketAddr, request: Request) -> io::Result<Response> {
         .await
         .map_err(io::Error::other)??;
     if bytes == OVERLOADED {
-        return Err(io::Error::new(io::ErrorKind::WouldBlock, "server overloaded before admission"));
+        return Err(io::Error::new(
+            io::ErrorKind::WouldBlock,
+            "server overloaded before admission",
+        ));
     }
     wire::decode_response(&bytes).map_err(|_| invalid("response"))
 }
@@ -1114,8 +1169,14 @@ mod tests {
 
     fn test_request(sequence: u64) -> Request {
         Request {
-            id: RequestId { client: 1, sequence },
-            operation: Operation::Put { key: sequence as u32, value: sequence },
+            id: RequestId {
+                client: 1,
+                sequence,
+            },
+            operation: Operation::Put {
+                key: sequence as u32,
+                value: sequence,
+            },
         }
     }
 
@@ -1129,7 +1190,12 @@ mod tests {
             metrics: metrics.clone(),
         };
         let requests = vec![test_request(1), test_request(2)];
-        assert!(admission.try_submit(vec![test_request(9); 3]).unwrap().is_none());
+        assert!(
+            admission
+                .try_submit(vec![test_request(9); 3])
+                .unwrap()
+                .is_none()
+        );
         assert!(accepted.try_recv().is_err());
         let replies = admission.try_submit(requests.clone()).unwrap().unwrap();
         drop(replies);
@@ -1141,7 +1207,12 @@ mod tests {
         let thread = std::thread::spawn(move || application_loop(rx, metrics));
         app.blocking_send(AppWork::Register(group)).unwrap();
         app.blocking_send(AppWork::Tick).unwrap();
-        assert!(admission.try_submit(vec![test_request(3)]).unwrap().is_none());
+        assert!(
+            admission
+                .try_submit(vec![test_request(3)])
+                .unwrap()
+                .is_none()
+        );
         assert!(accepted.try_recv().is_err());
 
         let value = Value::Command(crate::batch::build(&requests, PeerId(0), 0).unwrap());
@@ -1151,8 +1222,16 @@ mod tests {
         assert_eq!(admission.credits.available_permits(), 2);
 
         // The input channel limit also rejects before the caller gives up credit.
-        let _first = admission.try_submit(vec![test_request(3)]).unwrap().unwrap();
-        assert!(admission.try_submit(vec![test_request(4)]).unwrap().is_none());
+        let _first = admission
+            .try_submit(vec![test_request(3)])
+            .unwrap()
+            .unwrap();
+        assert!(
+            admission
+                .try_submit(vec![test_request(4)])
+                .unwrap()
+                .is_none()
+        );
         assert_eq!(admission.credits.available_permits(), 1);
     }
 
@@ -1186,7 +1265,10 @@ mod tests {
         };
         let task = tokio::spawn(owner.run(rx));
         for (sequence, expected) in [vec![first, second], vec![third]].into_iter().enumerate() {
-            let work = timeout(Duration::from_secs(3), commands.recv()).await.unwrap().unwrap();
+            let work = timeout(Duration::from_secs(3), commands.recv())
+                .await
+                .unwrap()
+                .unwrap();
             let LaneWork::Event(0, event) = work else {
                 panic!("expected local batch");
             };
@@ -1228,10 +1310,17 @@ mod tests {
             ..put
         };
         let credits = Arc::new(Semaphore::new(3));
-        let register = |entries: Vec<_>| AppWork::Register(ClientGroup {
-            credit: Arc::new(credits.clone().try_acquire_many_owned(entries.len() as u32).unwrap()),
-            entries,
-        });
+        let register = |entries: Vec<_>| {
+            AppWork::Register(ClientGroup {
+                credit: Arc::new(
+                    credits
+                        .clone()
+                        .try_acquire_many_owned(entries.len() as u32)
+                        .unwrap(),
+                ),
+                entries,
+            })
+        };
         let (early, mut early_rx) = oneshot::channel();
         let (other, other_rx) = oneshot::channel();
         tx.blocking_send(register(vec![(put, early), (conflict, other)]))
@@ -1246,8 +1335,7 @@ mod tests {
         assert_eq!(early_rx.blocking_recv().unwrap(), Response::Value(None));
         assert_eq!(other_rx.blocking_recv().unwrap(), Response::IdConflict);
         let (late, late_rx) = oneshot::channel();
-        tx.blocking_send(register(vec![(put, late)]))
-            .unwrap();
+        tx.blocking_send(register(vec![(put, late)])).unwrap();
         assert_eq!(late_rx.blocking_recv().unwrap(), Response::Value(None));
         assert_eq!(metrics.applied.load(Ordering::Relaxed), 1);
         assert_eq!(metrics.executed.load(Ordering::Relaxed), 1);

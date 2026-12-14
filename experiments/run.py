@@ -606,7 +606,7 @@ def main():
                          "sampled_r0_mean_batch","sampled_r0_local_fast_pct","sampled_r0_peak_buffered",
                          "scheduled_ops_s","sent_ops_s","rejected_ops_s","unsent","unknown",
                          "max_dispatch_lag_ms","rejected","sampled_batch_size","sampled_batch_oldest_ms",
-                         "sampled_full_batch_pct","sampled_reserved_ops","sampled_apply_lag",
+                         "sampled_full_batch_pct","sampled_reserved_ops","sampled_pending_batches","sampled_apply_lag",
                          "sampled_r0_merged","sampled_r0_applied","sampled_ingress_waits","sampled_outbound_drops","sampled_catchup_requests","sampled_catchup_decisions","sampled_max_future","sampled_applied_spread","error"]
     failures=execute_sweep(remote,topologies,plans,nodes,remote_dir,output,inventory,a.clock_tolerance_ms,fields)
     print("OUTPUT",output,flush=True)

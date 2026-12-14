@@ -60,7 +60,7 @@ def print_summary(rows, selected):
           number(row, "p99_ms", 2), number(row, "max_drain_ms", 1), number(row, "late")]
          for i, row in enumerate(rows, 1)),
     )
-    if any(row.get("offered_ops_s", 0) or row.get("rejected", 0) for row in rows):
+    if any(row.get("offered_ops_s", 0) for row in rows):
         lines += ["", "Load delivery   |   Offered, sent and rejected rates in ops/s"]
         lines += _table(
             ["Run", "Offered", "Sent", "Rejected", "Unsent", "Unknown", "Max send lag ms"],
@@ -70,7 +70,13 @@ def print_summary(rows, selected):
              for i, row in enumerate(rows, 1)),
         )
         lines.append("Retries are disabled. Unknown outcomes include timed-out sent requests.")
-        lines.append("Closed-loop rejection totals are recorded in summary.csv.")
+    if any(not row.get("offered_ops_s", 0) and row.get("rejected", 0) for row in rows):
+        lines += ["", "Closed-loop rejection totals"]
+        lines += _table(
+            ["Run", "Rejected ops"],
+            ([str(i), number(row, "rejected")] for i, row in enumerate(rows, 1)
+             if not row.get("offered_ops_s", 0)),
+        )
     lines += ["", "Replica diagnostics   |   Last available samples"]
     lines += _table(
         ["Run", "Drops", "Ingress waits", "Catch-up reqs", "Catch-up slots", "Buffered", "Spread"],
@@ -88,8 +94,9 @@ def print_summary(rows, selected):
     if any("sampled_reserved_ops" in row for row in rows):
         lines += ["", "Admission and batch formation   |   Last available samples"]
         lines += _table(
-            ["Run", "Reserved ops", "Apply lag slots", "Mean batch", "Full %", "Mean oldest ms"],
-            ([str(i), number(row, "sampled_reserved_ops"), number(row, "sampled_apply_lag"),
+            ["Run", "Reserved ops", "Pending batches", "Apply lag slots", "Mean batch", "Full %", "Mean oldest ms"],
+            ([str(i), number(row, "sampled_reserved_ops"), number(row, "sampled_pending_batches"),
+              number(row, "sampled_apply_lag"),
               number(row, "sampled_batch_size", 2), number(row, "sampled_full_batch_pct", 1),
               number(row, "sampled_batch_oldest_ms", 3)] for i, row in enumerate(rows, 1)),
         )

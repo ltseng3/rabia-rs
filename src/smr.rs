@@ -122,6 +122,7 @@ pub struct Stats {
     pub coin_requests: u64,
     pub learned: u64,
     pub future_buffered: u64,
+    pub pending_batches: u64,
     pub catchup_requests: u64,
     pub catchup_decisions: u64,
     pub idle: u64,
@@ -151,6 +152,7 @@ impl Orderer {
     pub fn stats(&self) -> Stats {
         Stats {
             future_buffered: self.future.len() as u64,
+            pending_batches: self.pending.len() as u64,
             ..self.stats
         }
     }

@@ -32,7 +32,8 @@ def summarize(case, records, expected, trial_id):
         cpu = r.get("process_cpu_seconds")
         if type(cpu) not in (int, float) or not math.isfinite(cpu) or cpu < 0:
             raise ValueError(f"invalid client CPU time: node {r['node']}")
-    if len(records) != len(expected) or {r["node"] for r in records} != set(expected):
+    records_by_node = {r["node"]: r for r in records}
+    if len(records) != len(expected) or records_by_node.keys() != expected.keys():
         raise ValueError("missing or duplicate client result")
     hist = collections.Counter()
     rates = []
@@ -40,7 +41,7 @@ def summarize(case, records, expected, trial_id):
     offset = 0
     for node, clients in expected.items():
         # Assign load in the same order as the controller's client plan.
-        row = next(r for r in records if r["node"] == node)
+        row = records_by_node[node]
         rejected = row.get("rejected", 0)
         if type(rejected) is not int or rejected < 0:
             raise ValueError(f"invalid rejection count: node {node}")
@@ -57,6 +58,7 @@ def summarize(case, records, expected, trial_id):
         if (r["trial_id"] != trial_id or r["clients"] != expected[r["node"]]
                 or r["measurement_seconds"] != case["duration_seconds"]
                 or r["errors"] != 0 or r["bin_ns"] != 10000
+                or (r["completed"] == 0 and not offered and r.get("rejected", 0) == 0)
                 or r["completed"] != r["reads"] + r["writes"]
                 or not 0 <= r["start_late_ns"] <= 100_000_000):
             raise ValueError(f"invalid client result: node {r['node']}")
@@ -117,8 +119,9 @@ def replica_summary(replicas, samples, drops):
             name = {"future_buffered": "max_future", "applied": "applied_spread"}.get(field, field)
             summary["sampled_" + name] = aggregate([last[n][field] for n in replicas])
 
-    if all("reserved_ops" in last.get(n, {}) for n in replicas):
-        summary["sampled_reserved_ops"] = max(last[n]["reserved_ops"] for n in replicas)
+    for field in ("reserved_ops", "pending_batches"):
+        if all(field in last.get(n, {}) for n in replicas):
+            summary["sampled_" + field] = max(last[n][field] for n in replicas)
     if all({"merged", "applied"} <= last.get(n, {}).keys() for n in replicas):
         summary["sampled_apply_lag"] = max(max(0, last[n]["merged"] - last[n]["applied"]) for n in replicas)
     batch_fields = {"submitted_batches", "submitted_ops", "full_batches", "batch_oldest_ns"}
