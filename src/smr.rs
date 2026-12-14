@@ -3,8 +3,8 @@
 //! Peer messages must have authentic origin; process restart is forbidden.
 use crate::batch::{self, BatchLedger};
 use crate::decided_log::DecidedLog;
-use crate::sparse_decisions::{Learn, SparseDecisions};
 use crate::request::{Request, RequestId, Response};
+use crate::sparse_decisions::{Learn, SparseDecisions};
 use crate::{
     Command, Config, Effect as CoreEffect, Envelope, MAX_BATCH, Message, PeerId, Phase, Replica,
     Slot, Status, Value,
@@ -149,7 +149,10 @@ impl Orderer {
         self.lanes > 1 && crate::pipeline::is_idle(c, self.lane)
     }
     pub fn stats(&self) -> Stats {
-        Stats { future_buffered: self.future.len() as u64, ..self.stats }
+        Stats {
+            future_buffered: self.future.len() as u64,
+            ..self.stats
+        }
     }
 
     pub fn new(config: Config, id: PeerId, seed: u64, limits: Limits) -> Result<Self, Error> {
@@ -345,7 +348,8 @@ impl Orderer {
                             for (i, &value) in
                                 self.log.as_slice().iter().enumerate().skip(start).take(256)
                             {
-                                self.stats.catchup_decisions = self.stats.catchup_decisions.saturating_add(1);
+                                self.stats.catchup_decisions =
+                                    self.stats.catchup_decisions.saturating_add(1);
                                 out.push(OrderEffect::Send(
                                     sender,
                                     PeerMessage::Decision {
@@ -368,9 +372,12 @@ impl Orderer {
                         self.recovery_peer = (self.recovery_peer + 1) % self.config.replicas();
                     }
                     self.stats.catchup_requests = self.stats.catchup_requests.saturating_add(1);
-                    out.push(OrderEffect::Send(peer, PeerMessage::CatchUp {
-                        from: self.next_slot(),
-                    }));
+                    out.push(OrderEffect::Send(
+                        peer,
+                        PeerMessage::CatchUp {
+                            from: self.next_slot(),
+                        },
+                    ));
                 }
                 let slot = self.next_slot();
                 for &message in &self.sent {
@@ -696,16 +703,44 @@ mod recovery_tests {
         let mut o = Orderer::new(Config::new(3).unwrap(), PeerId(0), 1, Limits::default()).unwrap();
         o.set_window(2, 0);
         for s in (1..300).rev() {
-            let effects = o.step(Event::Peer(PeerId(1), PeerMessage::Decision { slot: Slot(s), value: Value::Empty })).unwrap();
+            let effects = o
+                .step(Event::Peer(
+                    PeerId(1),
+                    PeerMessage::Decision {
+                        slot: Slot(s),
+                        value: Value::Empty,
+                    },
+                ))
+                .unwrap();
             assert!(effects.is_empty());
         }
         assert_eq!(o.stats().future_buffered, 299);
-        let effects = o.step(Event::Peer(PeerId(1), PeerMessage::Decision { slot: Slot(0), value: Value::Empty })).unwrap();
+        let effects = o
+            .step(Event::Peer(
+                PeerId(1),
+                PeerMessage::Decision {
+                    slot: Slot(0),
+                    value: Value::Empty,
+                },
+            ))
+            .unwrap();
         assert_eq!(o.next_slot(), Slot(2));
-        assert_eq!(effects.iter().filter(|e| matches!(e, OrderEffect::Apply(..))).count(), 2);
+        assert_eq!(
+            effects
+                .iter()
+                .filter(|e| matches!(e, OrderEffect::Apply(..)))
+                .count(),
+            2
+        );
         o.set_window(300, 0);
         let effects = o.step(Event::Wake).unwrap();
-        let slots: Vec<_> = effects.iter().filter_map(|e| match e { OrderEffect::Apply(s, _) => Some(s.0), _ => None }).collect();
+        let slots: Vec<_> = effects
+            .iter()
+            .filter_map(|e| match e {
+                OrderEffect::Apply(s, _) => Some(s.0),
+                _ => None,
+            })
+            .collect();
         assert_eq!(slots, (2..300).collect::<Vec<_>>());
         assert_eq!(o.stats().future_buffered, 0);
         assert_eq!(o.next_slot(), Slot(300));
@@ -715,11 +750,23 @@ mod recovery_tests {
         let mut o = Orderer::new(Config::new(3).unwrap(), PeerId(1), 1, Limits::default()).unwrap();
         o.set_window(2, 0);
         for _ in 0..100 {
-            assert!(o.step(Event::Peer(PeerId(0), PeerMessage::Decision { slot: Slot(100), value: Value::Empty })).unwrap().is_empty());
+            assert!(
+                o.step(Event::Peer(
+                    PeerId(0),
+                    PeerMessage::Decision {
+                        slot: Slot(100),
+                        value: Value::Empty
+                    }
+                ))
+                .unwrap()
+                .is_empty()
+            );
         }
-        for peer in [2,0,2,0] {
+        for peer in [2, 0, 2, 0] {
             let effects = o.step(Event::Tick).unwrap();
-            assert!(matches!(effects.as_slice(), [OrderEffect::Send(p, PeerMessage::CatchUp { from: Slot(0) })] if p.0 == peer));
+            assert!(
+                matches!(effects.as_slice(), [OrderEffect::Send(p, PeerMessage::CatchUp { from: Slot(0) })] if p.0 == peer)
+            );
         }
         assert_eq!(o.stats().catchup_requests, 4);
         assert_eq!(o.stats().future_buffered, 1);
