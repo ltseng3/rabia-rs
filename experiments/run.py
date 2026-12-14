@@ -5,6 +5,7 @@ import argparse
 import asyncio
 import csv
 import datetime as dt
+import dataclasses
 import itertools
 import json
 import os
@@ -21,7 +22,7 @@ import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 
-from cluster import Remote, Topology
+from cluster import Remote, Topology, discover_ipoib
 from metrics import summarize, protocol_samples, queue_drops
 from client import FMT, frame
 
@@ -58,12 +59,14 @@ def cases(suite, topo):
         *(suite[k] for k in keys), range(suite["repetitions"])):
         if workers>lanes or cb>max(1,batch):
             continue
-        if ((clients+len(topo.replicas)-1)//len(topo.replicas))*max(1,batch)>4096:
+        targets=target_plan(topo,clients)
+        loads=[sum(t.count(i) for t in targets.values()) for i in range(len(topo.replicas))]
+        if max(loads)*max(1,batch)>4096:
             raise ValueError("maximum in-flight requests per replica exceeds 4096 waiters")
         out.append(dict(replicas=len(topo.replicas),client_hosts=len(topo.clients),
             pipeline_lanes=lanes,consensus_workers=workers,consensus_batch=cb,
             transport_batch=batch,total_clients=clients,inflight=clients*max(1,batch),
-            repeat=repeat,**{k:suite[k] for k in (
+            repeat=repeat,max_inflight_per_replica=max(loads)*max(1,batch),**{k:suite[k] for k in (
                 "server_cores","client_cores","client_workers","peer_workers","peer_batch",
                 "pipeline_rounds","app_window","keys","write_pct","warmup_seconds",
                 "duration_seconds","drain_gap_seconds","request_timeout","seed")}))
@@ -81,6 +84,21 @@ def client_plan(topo, total):
         offset+=count
     return result
 
+def target_plan(topo,total):
+    """Deterministic least-loaded remote target; never use a colocated server."""
+    plan=client_plan(topo,total)
+    targets={n:[] for n in topo.clients}
+    loads=[0]*len(topo.replicas)
+    for i in range(max(count for _,count in plan.values())):
+        for n,(offset,count) in plan.items():
+            if i>=count:
+                continue
+            allowed=[j for j,rep in enumerate(topo.replicas) if rep!=n]
+            j=min(allowed,key=lambda j:(loads[j],(j-offset-i)%len(loads)))
+            targets[n].append(j)
+            loads[j]+=1
+    return targets
+
 def server_env(case):
     return {f"RABIA_{key}":str(case[field]) for key,field in (
         ("PIPELINE_LANES","pipeline_lanes"),("CONSENSUS_WORKERS","consensus_workers"),
@@ -93,7 +111,15 @@ def put(remote,node,path,content):
 
 def start_node(remote,node,folder,argv,watchdog):
     command=shlex.join(["timeout","--signal=TERM","--kill-after=5s",str(watchdog),*argv])
-    remote.command(node,f"mkdir -p {Q(folder)} && (nohup {command} > {Q(folder+'/node.log')} 2>&1 < /dev/null & echo $! > {Q(folder+'/pid')})")
+    # The supervisor publishes the watchdog's exit status atomically, only
+    # after the process has exited and closed its output. Status polling
+    # transfers tiny tokens, never full logs or RESULT records.
+    supervisor=(f"{command} & child=$!; printf '%s\\n' \"$child\" > {Q(folder+'/pid.tmp')}; "
+                f"mv {Q(folder+'/pid.tmp')} {Q(folder+'/pid')}; wait \"$child\"; rc=$?; "
+                f"printf '%s\\n' \"$rc\" > {Q(folder+'/exit.tmp')}; mv {Q(folder+'/exit.tmp')} {Q(folder+'/exit')}")
+    remote.command(node,f"mkdir -p {Q(folder)} && (nohup bash -c {Q(supervisor)} "
+        f"> {Q(folder+'/node.log')} 2>&1 < /dev/null & "
+        f"for i in $(seq 1 100); do test -f {Q(folder+'/pid')} && exit 0; sleep .02; done; exit 1)")
 
 def stop_node(remote,node,folder):
     # No killall/pkill. The unique absolute trial path must occur in the
@@ -110,25 +136,33 @@ def stop_node(remote,node,folder):
             "  except ProcessLookupError: pass\n"
             "  deadline=time.monotonic()+8\n"
             "  while ours() and time.monotonic()<deadline: time.sleep(.05)\n"
-            "  if ours(): raise RuntimeError('trial watchdog did not exit')\n")
+            "  if ours(): raise RuntimeError('trial watchdog did not exit')\n"
+            " deadline=time.monotonic()+3\n"
+            " while not (p/'exit').exists() and time.monotonic()<deadline: time.sleep(.05)\n"
+            " if not (p/'exit').exists(): raise RuntimeError('missing supervisor exit status')\n")
     remote.command(node,shlex.join(["python3","-c",script,folder]))
 
 def status(remote,node,folder):
-    log,pid=Q(folder+"/node.log"),Q(folder+"/pid")
+    log,pid,ex=map(Q,(folder+"/node.log",folder+"/pid",folder+"/exit"))
     return remote.command(node,
-        f"if test -f {log} && grep -q '^ERROR ' {log}; then grep -m 1 '^ERROR ' {log}; "
-        f"elif test -f {log} && grep -q '^RESULT ' {log}; then echo RESULT; "
-        f"elif ! test -f {pid} || ! kill -0 \"$(cat {pid})\" 2>/dev/null; then echo EXITED; "
+        f"if test -f {ex}; then "
+        f"if test \"$(cat {ex})\" = 0 && grep -q '^RESULT ' {log}; then echo RESULT; "
+        f"else echo EXITED; fi; "
+        f"elif test -f {log} && grep -q '^ERROR ' {log}; then echo ERROR; "
+        f"elif ! test -f {pid}; then echo PENDING; "
         f"elif test -f {log} && grep -q '^READY$' {log}; then echo READY; else echo RUNNING; fi").strip()
 
 def wait_for(remote, nodes, folder, token, timeout, servers=()):
     deadline=time.monotonic()+timeout
+    participants=[(n,"client") for n in nodes]+[(n,"server") for n in servers]
     while time.monotonic()<deadline:
-        statuses=parallel(tuple(nodes)+tuple(servers),lambda n: (n,status(remote,n,folder)))
-        for node,s in statuses:
-            if s=="EXITED" or s.startswith("ERROR "):
-                raise RuntimeError(f"node {node.id}: {s}")
-        if all(s==token for n,s in statuses if n in nodes):
+        statuses=parallel(participants,lambda x: (x,status(remote,x[0],folder+"/"+x[1])))
+        for (node,role),s in statuses:
+            if s in ("EXITED","ERROR"):
+                raise RuntimeError(f"node {node.id}/{role}: {s}")
+            if role=="server" and s!="RUNNING":
+                raise RuntimeError(f"node {node.id}/server: {s}")
+        if all(s==token for (_,role),s in statuses if role=="client"):
             return
         time.sleep(.2)
     raise TimeoutError(f"waiting for {token}")
@@ -143,39 +177,63 @@ def physical_cores(remote,node):
           "print(json.dumps(list(d.values())))")
     return json.loads(remote.command(node,shlex.join(["python3","-c",code])))
 
-def preflight(remote,topo,suite,output):
+def resolve_topologies(remote,topologies):
+    # The supplied public hostnames are for management. Discover actual
+    # IPoIB addresses on each host; never infer address suffix from node ID.
+    nodes=tuple({n.id:n for t in topologies for n in t.nodes}.values())
+    def resolve(n):
+        if n.tcp_ip!="auto":
+            return n.id,n.tcp_ip
+        try:
+            return n.id,discover_ipoib(json.loads(remote.command(n,"ip -j address")))
+        except ValueError as exc:
+            raise ValueError(f"node {n.id} ({n.ssh_host}): {exc}") from exc
+    ips=dict(parallel(nodes,resolve))
+    if len(set(ips.values()))!=len(ips):
+        raise ValueError("duplicate discovered TCP IPs")
+    return [dataclasses.replace(t,nodes=tuple(dataclasses.replace(n,tcp_ip=ips[n.id]) for n in t.nodes)) for t in topologies]
+
+def preflight(remote,topologies,suite,output):
+    nodes=tuple({n.id:n for t in topologies for n in t.nodes}.values())
+    replica_ids={i for t in topologies for i in t.replicas}
+    client_ids={i for t in topologies for i in t.clients}
     def check(node):
         ips=json.loads(remote.command(node,"ip -j address"))
         if not any(a.get("local")==node.tcp_ip for dev in ips for a in dev.get("addr_info",[])):
             raise ValueError(f"node {node.id}: {node.tcp_ip} not assigned locally (controller/SSH mapping?)")
         info=dict(hostname=remote.command(node,"hostname").strip(),
                   boot_id=remote.command(node,"cat /proc/sys/kernel/random/boot_id").strip(),
-                  cpu_info=remote.command(node,"lscpu"),
-                  uname=remote.command(node,"uname -a").strip(),
-                  interfaces=ips)
-        if node.role!="controller":
+                  cpu_info=remote.command(node,"lscpu"),uname=remote.command(node,"uname -a").strip(),
+                  interfaces=ips,tcp_ip=node.tcp_ip,ssh_host=node.ssh_host)
+        if node.id in replica_ids or node.id in client_ids:
             cores=physical_cores(remote,node)
-            width=suite["server_cores"] if node.role=="replica" else suite["client_cores"]
-            if len(cores)<width:
-                raise ValueError(f"node {node.id}: need {width} physical cores")
-            info["cpus"]=cores[:width]
+            # Reserve the same physical client core(s) across the whole sweep.
+            # On nodes that ever host both roles, reserve both sets even in
+            # the three-replica control.
+            sw=suite["server_cores"] if node.id in replica_ids else 0
+            cw=suite["client_cores"] if node.id in client_ids else 0
+            if len(cores)<sw+cw:
+                raise ValueError(f"node {node.id}: need {sw+cw} physical cores")
+            info["server_cpus"]=cores[:sw]
+            info["client_cpus"]=cores[sw:sw+cw]
             remote.command(node,"python3 -c 'import sys; assert sys.version_info >= (3, 11)' && command -v timeout && command -v taskset && command -v rsync")
-        if node.role=="replica":
-            # The peer handshake checks the sender's source IP.
-            for other in topo.replicas:
-                if other!=node.id:
-                    route=json.loads(remote.command(node,"ip -j route get "+Q(topo.by_id(other).tcp_ip)))
-                    if route[0].get("prefsrc",route[0].get("src"))!=node.tcp_ip:
-                        raise ValueError(f"node {node.id}: wrong source address for peer {other}")
+            # Verify both client and peer routes use the intended source IP.
+            destinations={t.by_id(i).tcp_ip for t in topologies for i in t.replicas if i!=node.id}
+            for dest in sorted(destinations):
+                route=json.loads(remote.command(node,"ip -j route get "+Q(dest)))
+                if route[0].get("prefsrc",route[0].get("src"))!=node.tcp_ip:
+                    raise ValueError(f"node {node.id}: wrong source address for {dest}")
+        if node.id in replica_ids:
+            ports=sorted({p for t in topologies if node.id in t.replicas for p in (t.peer_port,t.client_port)})
             code=("import socket,sys\n"
                   "for port in sys.argv[2:]:\n"
                   " with socket.socket() as s:\n"
                   "  s.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1)\n"
                   "  s.bind((sys.argv[1],int(port)))")
-            remote.command(node,shlex.join(["python3","-c",code,node.tcp_ip,str(topo.peer_port),str(topo.client_port)]))
+            remote.command(node,shlex.join(["python3","-c",code,node.tcp_ip,*map(str,ports)]))
             info["rust"]=remote.command(node,"\"$HOME/.cargo/bin/rustc\" +1.99.1 --version && \"$HOME/.cargo/bin/cargo\" +1.99.1 --version")
         return node.id,info
-    inventory=dict(parallel(topo.nodes,check))
+    inventory=dict(parallel(nodes,check))
     if len({x["boot_id"] for x in inventory.values()})!=len(inventory):
         raise ValueError("topology maps multiple entries to the same booted machine")
     (output/"inventory.json").write_text(json.dumps(inventory,indent=2)+"\n")
@@ -223,118 +281,149 @@ async def probe_all(topo):
     await asyncio.gather(*(probe(i,topo.by_id(n)) for i,n in enumerate(topo.replicas)))
 
 def run_case(remote,topo,case,remote_dir,output,inventory,tolerance):
+    """Run and drain one trial. Do NOT pull any result data here."""
     trial_id=uuid.uuid4().hex
-    name=(f"p{case['pipeline_lanes']}-w{case['consensus_workers']}-cb{case['consensus_batch']}"
+    name=(f"n{case['replicas']}-p{case['pipeline_lanes']}-w{case['consensus_workers']}-cb{case['consensus_batch']}"
           f"-b{case['transport_batch']}-c{case['total_clients']}-r{case['repeat']}")
     result_dir=output/name
     result_dir.mkdir()
     folder=remote_dir+"/runs/"+trial_id
-    nodes=topo.active()
     servers=tuple(topo.by_id(n) for n in topo.replicas)
     clients=tuple(topo.by_id(n) for n in topo.clients)
+    participants=[(n,"server") for n in servers]+[(n,"client") for n in clients]
     plan=client_plan(topo,case["total_clients"])
+    targets=target_plan(topo,case["total_clients"])
     conf=topo.config(secrets.randbits(64),case["seed"]+case["repeat"])
     (result_dir/"cluster.conf").write_text(conf)
     manifest=dict(case=case,trial_id=trial_id,remote_folder=folder,valid=False,
-                  client_plan=plan,errors=[],collection_errors=[])
+                  client_plan=plan,client_targets=targets,errors=[],collection_errors=[],
+                  cleanup_errors=[],execution_complete=False)
+    manifest_path=result_dir/"manifest.json"
+    manifest_path.write_text(json.dumps(manifest,indent=2)+"\n")
     watchdog=180+case["warmup_seconds"]+case["duration_seconds"]+case["drain_gap_seconds"]+case["request_timeout"]
-    def pin(node):
-        return ["taskset","-c",",".join(map(str,inventory[node.id]["cpus"]))]
+    def pin(node,role):
+        return ["taskset","-c",",".join(map(str,inventory[node.id][role+"_cpus"]))]
     try:
         def start_server(node):
-            remote.command(node,"mkdir -p "+Q(folder))
-            put(remote,node,folder+"/cluster.conf",conf)
-            argv=[*pin(node),"env",*[f"{k}={v}" for k,v in server_env(case).items()],
-                  remote_dir+"/target/release/rabia-server",folder+"/cluster.conf",str(topo.replicas.index(node.id))]
-            start_node(remote,node,folder,argv,watchdog)
+            path=folder+"/server"
+            remote.command(node,"mkdir -p "+Q(path))
+            put(remote,node,path+"/cluster.conf",conf)
+            argv=[*pin(node,"server"),"env",*[f"{k}={v}" for k,v in server_env(case).items()],
+                  remote_dir+"/target/release/rabia-server",path+"/cluster.conf",str(topo.replicas.index(node.id))]
+            start_node(remote,node,path,argv,watchdog)
         parallel(servers,start_server)
         asyncio.run(probe_all(topo))
         def start_client(node):
+            path=folder+"/client"
             offset,count=plan[node.id]
-            cfg=dict(case,node=node.id,trial_id=trial_id,offset=offset,clients=count,
+            cfg=dict(case,node=node.id,trial_id=trial_id,offset=offset,clients=count,targets=targets[node.id],
                      addresses=[[topo.by_id(n).tcp_ip,topo.client_port] for n in topo.replicas],
                      seed=case["seed"]+case["repeat"]*1000003)
-            remote.command(node,"mkdir -p "+Q(folder))
-            put(remote,node,folder+"/client.json",json.dumps(cfg))
-            start_node(remote,node,folder,[*pin(node),"python3",remote_dir+"/experiments/client.py",
-                       folder+"/client.json",folder+"/start.json"],watchdog)
+            remote.command(node,"mkdir -p "+Q(path))
+            put(remote,node,path+"/client.json",json.dumps(cfg))
+            start_node(remote,node,path,[*pin(node,"client"),"python3",remote_dir+"/experiments/client.py",
+                       path+"/client.json",path+"/start.json"],watchdog)
         parallel(clients,start_client)
         wait_for(remote,clients,folder,"READY",25,servers)
         manifest["clock_offset_bounds_ns"]=clock_check(remote,clients,tolerance)
         start=time.time_ns()+5_000_000_000
         manifest["start_ns"]=start
-        parallel(clients,lambda n:put(remote,n,folder+"/start.json",json.dumps({"start_ns":start})))
+        parallel(clients,lambda n:put(remote,n,folder+"/client/start.json",json.dumps({"start_ns":start})))
         wait_for(remote,clients,folder,"RESULT",10+case["warmup_seconds"]+case["duration_seconds"]+
                  case["drain_gap_seconds"]+case["request_timeout"],servers)
-        # Verify replicas are still live at end of client workload.
-        for n,s in parallel(servers,lambda n:(n,status(remote,n,folder))):
-            if s!="RUNNING":
-                raise RuntimeError(f"replica {n.id} ended unexpectedly: {s}")
-        manifest["valid"]=True
+        # Every client watchdog has exited successfully, and every replica
+        # was still live during that completion check.
+        manifest["execution_complete"]=True
     except Exception as exc:
         manifest["errors"].append(f"{type(exc).__name__}: {exc}")
     finally:
-        def cleanup(node):
+        def cleanup(entry):
+            node,role=entry
             try:
-                stop_node(remote,node,folder)
+                stop_node(remote,node,folder+"/"+role)
             except Exception as exc:
-                return f"node {node.id} cleanup: {exc}"
+                return f"node {node.id}/{role} cleanup: {exc}"
             return None
-        manifest["errors"].extend(x for x in parallel(nodes,cleanup) if x)
-        # Cleanup is completed before copying the final logs or starting another trial.
-        def collect(node):
-            try:
-                remote.collect(node,folder+"/node.log",result_dir/f"node-{node.id}.log")
-            except Exception as exc:
-                return f"node {node.id}: {exc}"
-            return None
-        manifest["collection_errors"].extend(x for x in parallel(nodes,collect) if x)
+        manifest["cleanup_errors"].extend(x for x in parallel(participants,cleanup) if x)
+        manifest_path.write_text(json.dumps(manifest,indent=2)+"\n")
+    return result_dir,manifest
+
+def collect_sweep(remote,nodes,remote_dir,output):
+    """Called once, after all trial processes have completed or been stopped."""
+    def collect(node):
         try:
-            records=[]
-            protocol=[]
-            drops={}
-            for n in nodes:
-                log=(result_dir/f"node-{n.id}.log").read_text(errors="replace")
-                if any(line.startswith("ERROR ") for line in log.splitlines()):
-                    raise RuntimeError(f"node {n.id} reported error")
-                if n.role=="client":
-                    found=[json.loads(line[7:]) for line in log.splitlines() if line.startswith("RESULT ")]
-                    if len(found)!=1:
-                        raise ValueError(f"node {n.id}: expected one RESULT")
-                    records.extend(found)
-                else:
-                    protocol.extend(dict(node=n.id,sample=i,**s) for i,s in enumerate(protocol_samples(log)))
-                    drops[n.id]=queue_drops(log)
-            (result_dir/"client-results.json").write_text(json.dumps(records)+"\n")
-            if protocol:
-                fields=list(dict.fromkeys(k for r in protocol for k in r))
-                with (result_dir/"protocol-samples.csv").open("w",newline="") as f:
-                    w=csv.DictWriter(f,fieldnames=fields);w.writeheader();w.writerows(protocol)
-            summary=summarize(case,records,{n:c for n,(_,c) in plan.items()},trial_id)
-            summary["reported_drops"]=sum(drops.values())
-            r0=[s for s in protocol if s["node"]==topo.replicas[0]]
-            if r0 and all(k in r0[-1] for k in ("installed","empty","batch_entries","nonempty","local_fast","local_decisions","peak_buffered","merged","applied")):
-                s=r0[-1]
-                summary.update(sampled_r0_slots=s.get("installed",0),
-                    sampled_r0_empty_pct=100*s.get("empty",0)/max(1,s.get("installed",0)),
-                    sampled_r0_mean_batch=s.get("batch_entries",0)/max(1,s.get("nonempty",0)),
-                    sampled_r0_local_fast_pct=100*s.get("local_fast",0)/max(1,s.get("local_decisions",0)),
-                    sampled_r0_peak_buffered=s.get("peak_buffered",0),
-                    sampled_r0_merged=s.get("merged",0),sampled_r0_applied=s.get("applied",0))
-            manifest["reported_drops_by_node"]=drops
-            manifest["summary"]=summary
+            remote.collect_tree(node,remote_dir+"/runs",output/"raw"/f"node-{node.id}")
+            return node.id,None
         except Exception as exc:
-            manifest["errors"].append(f"collection/validation: {exc}")
-        if manifest["errors"] or manifest["collection_errors"] or "summary" not in manifest:
-            manifest["valid"]=False
-        (result_dir/"manifest.json").write_text(json.dumps(manifest,indent=2)+"\n")
+            return node.id,str(exc)
+    return dict(parallel(nodes,collect))
+
+def summarize_case(topo,result_dir,manifest,output,collection_errors):
+    case=manifest["case"]
+    trial_id=manifest["trial_id"]
+    plan=client_plan(topo,case["total_clients"])
+    participants=[(topo.by_id(n),"server") for n in topo.replicas]+[(topo.by_id(n),"client") for n in topo.clients]
+    for n,role in participants:
+        if collection_errors.get(n.id):
+            manifest["collection_errors"].append(f"node {n.id}: {collection_errors[n.id]}")
+        try:
+            source=output/"raw"/f"node-{n.id}"/trial_id/role
+            # Preserve raw configs/exit markers in raw/; make logs convenient.
+            log=source/"node.log"
+            (result_dir/f"node-{n.id}-{role}.log").write_bytes(log.read_bytes())
+            if role=="client" and (source/"exit").read_text().strip()!="0":
+                raise ValueError("client did not exit successfully")
+        except Exception as exc:
+            manifest["collection_errors"].append(f"node {n.id}/{role}: {exc}")
+    try:
+        records=[]
+        protocol=[]
+        drops={}
+        for n,role in participants:
+            log=(result_dir/f"node-{n.id}-{role}.log").read_text(errors="replace")
+            if any(line.startswith("ERROR ") for line in log.splitlines()):
+                raise RuntimeError(f"node {n.id} reported error")
+            if role=="client":
+                found=[json.loads(line[7:]) for line in log.splitlines() if line.startswith("RESULT ")]
+                if len(found)!=1:
+                    raise ValueError(f"node {n.id}: expected one RESULT")
+                records.extend(found)
+            else:
+                protocol.extend(dict(node=n.id,sample=i,**s) for i,s in enumerate(protocol_samples(log)))
+                drops[n.id]=queue_drops(log)
+        (result_dir/"client-results.json").write_text(json.dumps(records)+"\n")
+        if protocol:
+            fields=list(dict.fromkeys(k for r in protocol for k in r))
+            with (result_dir/"protocol-samples.csv").open("w",newline="") as f:
+                w=csv.DictWriter(f,fieldnames=fields);w.writeheader();w.writerows(protocol)
+        summary=summarize(case,records,{n:c for n,(_,c) in plan.items()},trial_id)
+        summary["reported_drops"]=sum(drops.values())
+        r0=[s for s in protocol if s["node"]==topo.replicas[0]]
+        if r0 and all(k in r0[-1] for k in ("installed","empty","batch_entries","nonempty","local_fast","local_decisions","peak_buffered","merged","applied")):
+            s=r0[-1]
+            summary.update(sampled_r0_slots=s.get("installed",0),
+                sampled_r0_empty_pct=100*s.get("empty",0)/max(1,s.get("installed",0)),
+                sampled_r0_mean_batch=s.get("batch_entries",0)/max(1,s.get("nonempty",0)),
+                sampled_r0_local_fast_pct=100*s.get("local_fast",0)/max(1,s.get("local_decisions",0)),
+                sampled_r0_peak_buffered=s.get("peak_buffered",0),
+                sampled_r0_merged=s.get("merged",0),sampled_r0_applied=s.get("applied",0))
+        manifest["reported_drops_by_node"]=drops
+        manifest["summary"]=summary
+    except Exception as exc:
+        manifest["errors"].append(f"collection/validation: {exc}")
+    manifest["valid"]=(manifest["execution_complete"] and not manifest["errors"]
+        and not manifest["cleanup_errors"] and not manifest["collection_errors"] and "summary" in manifest)
+    (result_dir/"manifest.json").write_text(json.dumps(manifest,indent=2)+"\n")
     if not manifest["valid"]:
-        return dict(**case,status="FAILED",error="; ".join(manifest["errors"]+manifest["collection_errors"]))
+        return dict(**case,status="FAILED",error="; ".join(manifest["errors"]+manifest["cleanup_errors"]+manifest["collection_errors"]))
     return manifest["summary"]
 
 def main():
     p=argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--topology",type=pathlib.Path,default=ROOT/"experiments/topologies/apt8_three_matched.json")
+    group=p.add_mutually_exclusive_group()
+    group.add_argument("--topology",type=pathlib.Path)
+    group.add_argument("--replicas",type=int,nargs="+",choices=(3,5),help="default: both 3 and 5")
+    p.add_argument("--controller-node",type=int,help="override local controller node ID")
     p.add_argument("--suite",type=pathlib.Path,default=ROOT/"experiments/suites/quick.json")
     p.add_argument("--ssh-user")
     p.add_argument("--identity")
@@ -349,7 +438,12 @@ def main():
     p.add_argument("--total-clients",type=int)
     p.add_argument("--clock-tolerance-ms",type=int,default=100)
     a=p.parse_args()
-    topo=Topology.load(a.topology)
+    paths=[a.topology] if a.topology else [ROOT/"experiments/topologies"/f"apt5_{'three' if n==3 else 'five'}.json" for n in dict.fromkeys(a.replicas or [3,5])]
+    topologies=[Topology.load(path) for path in paths]
+    if a.controller_node is not None:
+        for t in topologies: t.by_id(a.controller_node)
+        topologies=[dataclasses.replace(t,controller_node_id=a.controller_node) for t in topologies]
+    topo=topologies[0]
     suite=json.loads(a.suite.read_text())
     for k in ("repetitions","duration_seconds","warmup_seconds"):
         if getattr(a,k) is not None: suite[k]=getattr(a,k)
@@ -358,12 +452,13 @@ def main():
         suite.update(pipeline_lanes=[4],consensus_workers=[1],consensus_batches=[4],
                      transport_batches=[4],total_clients=[len(topo.clients)*2],
                      repetitions=1,warmup_seconds=1,duration_seconds=3)
-    plan=cases(suite,topo)
-    if a.max_trials is not None:
-        if a.max_trials<1: raise ValueError("max-trials must be positive")
-        plan=plan[:a.max_trials]
+    if a.max_trials is not None and a.max_trials<1:
+        raise ValueError("max-trials must be positive")
+    plans=[cases(suite,t)[:a.max_trials] for t in topologies]
+    plan=[c for cases_ in plans for c in cases_]
     if not 1<=a.clock_tolerance_ms<=1000: raise ValueError("invalid clock tolerance")
-    print(f"PLAN replicas={topo.replicas} clients={topo.clients} controller={topo.controller_node_id} trials={len(plan)}",flush=True)
+    for t,cs in zip(topologies,plans):
+        print(f"PLAN replicas={t.replicas} clients={t.clients} controller={t.controller_node_id} trials={len(cs)}",flush=True)
     if a.dry_run:
         for case in plan: print(json.dumps(case),flush=True)
         return 0
@@ -377,21 +472,26 @@ def main():
         raise ValueError("remote-dir must be a single /tmp/rabia-* directory")
     remote=Remote(a.ssh_user or topo.ssh_user,a.identity,local_node_id=topo.controller_node_id)
     (output/"suite.json").write_text(json.dumps(suite,indent=2)+"\n")
-    (output/"topology.json").write_text(a.topology.read_text())
+    (output/"topology-requested.json").write_text(json.dumps([dataclasses.asdict(t) for t in topologies],indent=2)+"\n")
     (output/"source.json").write_text(json.dumps(dict(commit=commit,remote_dir=remote_dir,controller=topo.controller_node_id),indent=2)+"\n")
     print("PREFLIGHT",flush=True)
-    inventory=preflight(remote,topo,suite,output)
+    topologies=resolve_topologies(remote,topologies)
+    (output/"topology.json").write_text(json.dumps([dataclasses.asdict(t) for t in topologies],indent=2)+"\n")
+    inventory=preflight(remote,topologies,suite,output)
+    nodes=tuple({n.id:n for t in topologies for n in t.active()}.values())
+    replica_nodes=tuple({i:t.by_id(i) for t in topologies for i in t.replicas}.values())
+    print("IPoIB",json.dumps({n.id:n.tcp_ip for n in nodes}),flush=True)
     # Deploy a committed source snapshot, never rsync credentials or
     # untracked data from the checkout. No --delete and no remote git auth.
     print("DEPLOY",flush=True)
-    parallel(topo.active(),lambda n:remote.command(n,"mkdir "+Q(remote_dir)))
+    parallel(nodes,lambda n:remote.command(n,"mkdir "+Q(remote_dir)+" && mkdir "+Q(remote_dir+"/runs")))
     with tempfile.TemporaryDirectory() as tmp:
         archive=pathlib.Path(tmp)/"source.tar"
         with archive.open("wb") as f:
             subprocess.run(["git","archive",commit],cwd=ROOT,stdout=f,check=True)
         source=pathlib.Path(tmp)/"source";source.mkdir()
         subprocess.run(["tar","-xf",str(archive),"-C",str(source)],check=True)
-        parallel(topo.active(),lambda n:remote.deploy(n,source,remote_dir))
+        parallel(nodes,lambda n:remote.deploy(n,source,remote_dir))
     print("BUILD",flush=True)
     def build(n):
         command=f"cd {Q(remote_dir)} && \"$HOME/.cargo/bin/cargo\" +1.99.1 build --locked --release --bin rabia-server"
@@ -399,23 +499,45 @@ def main():
         (output/f"build-{n.id}.log").write_text(log)
         checksum=remote.command(n,"sha256sum "+Q(remote_dir+"/target/release/rabia-server")).split()[0]
         return n.id,checksum
-    hashes=dict(parallel(tuple(topo.by_id(n) for n in topo.replicas),build))
+    hashes=dict(parallel(replica_nodes,build))
     (output/"binary-hashes.json").write_text(json.dumps(hashes,indent=2)+"\n")
     fields=list(plan[0])+["status","completed","ops_per_second","p50_ms","p95_ms","p99_ms","late","reads","writes",
                          "min_client_ops_s","max_client_ops_s","max_client_cpu_seconds","max_start_late_ms","max_drain_ms","reported_drops","sampled_r0_slots","sampled_r0_empty_pct",
                          "sampled_r0_mean_batch","sampled_r0_local_fast_pct","sampled_r0_peak_buffered",
                          "sampled_r0_merged","sampled_r0_applied","error"]
-    failures=0
-    with (output/"summary.csv").open("w",newline="") as f:
-        w=csv.DictWriter(f,fieldnames=fields);w.writeheader();f.flush()
-        for case in plan:
-            row=run_case(remote,topo,case,remote_dir,output,inventory,a.clock_tolerance_ms)
-            w.writerow(row);f.flush()
-            print("METRICS",json.dumps(row),flush=True)
-            if row["status"]!="OK":
-                failures+=1
-                # Do not continue with possibly surviving server processes.
+    attempts=[]
+    abort=False
+    try:
+        for t,cs in zip(topologies,plans):
+            for case in cs:
+                print("RUN",json.dumps(case),flush=True)
+                result_dir,manifest=run_case(remote,t,case,remote_dir,output,inventory,a.clock_tolerance_ms)
+                attempts.append((t,result_dir,manifest))
+                print("COMPLETE" if manifest["execution_complete"] else "FAILED",result_dir.name,flush=True)
+                if manifest["cleanup_errors"]:
+                    abort=True
+                    break
+            if abort:
                 break
+    finally:
+        # No bulk transfer in run_case. All attempts finish first, including
+        # all selected replica counts. If cleanup is uncertain, do not pull
+        # while a process could still write; retain the remote files.
+        if abort:
+            print("ERROR cleanup uncertain; remote logs retained at",remote_dir,flush=True)
+            return 1
+        print("COLLECT all completed trials from",len(nodes),"hosts",flush=True)
+        collection_errors=collect_sweep(remote,nodes,remote_dir,output)
+        failures=0
+        with (output/"summary.csv").open("w",newline="") as f:
+            w=csv.DictWriter(f,fieldnames=fields);w.writeheader()
+            for t,result_dir,manifest in attempts:
+                row=summarize_case(t,result_dir,manifest,output,collection_errors)
+                w.writerow(row);f.flush()
+                print("METRICS",json.dumps(row),flush=True)
+                failures+=row["status"]!="OK"
+        if len(attempts)!=len(plan):
+            failures+=1
     print("OUTPUT",output,flush=True)
     return int(failures>0)
 
