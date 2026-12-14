@@ -18,6 +18,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import tarfile
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
@@ -42,10 +43,12 @@ def integer(suite, key, lo, hi):
     return v
 
 def cases(suite, topo):
+    suite=dict(suite)
+    suite.setdefault('queue_capacity',65536)
     for key, lo, hi in [
         ("server_cores",1,256), ("client_cores",1,1), ("client_workers",1,64),
         ("peer_workers",1,64), ("peer_batch",1,64), ("pipeline_rounds",1,64),
-        ("app_window",1,4096), ("keys",1,2**32), ("write_pct",0,100),
+        ("app_window",1,4096), ("queue_capacity",1,262144), ("keys",1,2**32), ("write_pct",0,100),
         ("warmup_seconds",0,60), ("duration_seconds",1,60),
         ("drain_gap_seconds",1,20), ("request_timeout",1,30),
         ("repetitions",1,100), ("seed",0,2**63),
@@ -70,7 +73,7 @@ def cases(suite, topo):
             transport_batch=batch,total_clients=clients,inflight=clients*max(1,batch),
             repeat=repeat,max_inflight_per_replica=max(loads)*max(1,batch),**{k:suite[k] for k in (
                 "server_cores","client_cores","client_workers","peer_workers","peer_batch",
-                "pipeline_rounds","app_window","keys","write_pct","warmup_seconds",
+                "pipeline_rounds","app_window","queue_capacity","keys","write_pct","warmup_seconds",
                 "duration_seconds","drain_gap_seconds","request_timeout","seed")}))
     if not out:
         raise ValueError("no compatible cases")
@@ -106,7 +109,7 @@ def server_env(case):
         ("PIPELINE_LANES","pipeline_lanes"),("CONSENSUS_WORKERS","consensus_workers"),
         ("CONSENSUS_BATCH","consensus_batch"),("PIPELINE_ROUNDS","pipeline_rounds"),
         ("CLIENT_WORKERS","client_workers"),("PEER_WORKERS","peer_workers"),
-        ("PEER_BATCH","peer_batch"),("APP_WINDOW","app_window"))} | {"RABIA_STATS":"1"}
+        ("PEER_BATCH","peer_batch"),("APP_WINDOW","app_window"),("QUEUE_CAPACITY","queue_capacity"))} | {"RABIA_STATS":"1"}
 
 def put(remote,node,path,content):
     remote.command(node,f"printf %s {Q(content)} > {Q(path+'.tmp')} && mv {Q(path+'.tmp')} {Q(path)}")
@@ -390,13 +393,15 @@ def summarize_case(topo,result_dir,manifest,output,collection_errors):
         drops={}
         for n,role in participants:
             log=(result_dir/f"node-{n.id}-{role}.log").read_text(errors="replace")
-            if any(line.startswith("ERROR ") for line in log.splitlines()):
-                raise RuntimeError(f"node {n.id} reported error")
+            errors=[line for line in log.splitlines() if line.startswith("ERROR ")]
+            if errors:
+                manifest["errors"].append(f"node {n.id}/{role}: {errors[-1]}")
             if role=="client":
                 found=[json.loads(line[7:]) for line in log.splitlines() if line.startswith("RESULT ")]
                 if len(found)!=1:
-                    raise ValueError(f"node {n.id}: expected one RESULT")
-                records.extend(found)
+                    manifest["errors"].append(f"node {n.id}: expected one RESULT")
+                else:
+                    records.extend(found)
             else:
                 protocol.extend(dict(node=n.id,sample=i,**s) for i,s in enumerate(protocol_samples(log)))
                 drops[n.id]=queue_drops(log)
@@ -405,8 +410,19 @@ def summarize_case(topo,result_dir,manifest,output,collection_errors):
             fields=list(dict.fromkeys(k for r in protocol for k in r))
             with (result_dir/"protocol-samples.csv").open("w",newline="") as f:
                 w=csv.DictWriter(f,fieldnames=fields);w.writeheader();w.writerows(protocol)
+        manifest["reported_drops_by_node"]=drops
         summary=summarize(case,records,{n:c for n,(_,c) in plan.items()},trial_id)
         summary["reported_drops"]=sum(drops.values())
+        last_samples={s["node"]:s for s in protocol}
+        if len(last_samples)==len(topo.replicas):
+            for field in ("ingress_waits","outbound_drops","catchup_requests","catchup_decisions"):
+                if all(field in s for s in last_samples.values()):
+                    summary["sampled_"+field]=sum(s[field] for s in last_samples.values())
+            if all("future_buffered" in s for s in last_samples.values()):
+                summary["sampled_max_future"]=max(s["future_buffered"] for s in last_samples.values())
+            if all("applied" in s for s in last_samples.values()):
+                applied=[s["applied"] for s in last_samples.values()]
+                summary["sampled_applied_spread"]=max(applied)-min(applied)
         r0=[s for s in protocol if s["node"]==topo.replicas[0]]
         if r0 and all(k in r0[-1] for k in ("installed","empty","batch_entries","nonempty","local_fast","local_decisions","peak_buffered","merged","applied")):
             s=r0[-1]
@@ -430,12 +446,15 @@ def summarize_case(topo,result_dir,manifest,output,collection_errors):
 def execute_sweep(remote,topologies,plans,nodes,remote_dir,output,inventory,tolerance,fields):
     attempts=[]
     timing_failure=False
+    selected=sum(map(len,plans))
     for t,cs in zip(topologies,plans):
         for case in cs:
-            print("RUN",json.dumps(case),flush=True)
+            print(f"RUN {len(attempts)+1}/{selected}: {case_label(case)}",flush=True)
             result_dir,manifest=run_case(remote,t,case,remote_dir,output,inventory,tolerance)
             attempts.append((t,result_dir,manifest))
             print("COMPLETE" if manifest["execution_complete"] else "FAILED",result_dir.name,flush=True)
+            if not manifest["execution_complete"]:
+                for error in manifest.get("errors",[]): print("  "+error,flush=True)
             if manifest["cleanup_errors"]:
                 # Do not start another trial or pull while any process might
                 # still write. The watchdogs and remote raw files remain.
@@ -453,14 +472,65 @@ def execute_sweep(remote,topologies,plans,nodes,remote_dir,output,inventory,tole
     print("COLLECT all completed trials from",len(nodes),"hosts",flush=True)
     collection_errors=collect_sweep(remote,nodes,remote_dir,output)
     failures=0
+    rows=[]
     with (output/"summary.csv").open("w",newline="") as f:
         w=csv.DictWriter(f,fieldnames=fields);w.writeheader()
         for t,result_dir,manifest in attempts:
             row=summarize_case(t,result_dir,manifest,output,collection_errors)
             w.writerow(row);f.flush()
-            print("METRICS",json.dumps(row),flush=True)
+            rows.append(row)
             failures+=row["status"]!="OK"
+    print_summary(rows,selected)
     return max(failures,int(timing_failure))
+
+def case_label(case):
+    return (f"N={case.get('replicas','?')} lanes={case.get('pipeline_lanes','?')} "
+            f"workers={case.get('consensus_workers','?')} CB={case.get('consensus_batch','?')} "
+            f"TB={case.get('transport_batch','?')} clients={case.get('total_clients','?')} "
+            f"repeat={case.get('repeat','?')}")
+
+def print_summary(rows,selected):
+    print(f"\nRESULTS: {sum(r['status']=='OK' for r in rows)}/{len(rows)} attempted trials passed "
+          f"({selected} selected)",flush=True)
+    print(f"{'N':>2} {'P':>3} {'W':>2} {'CB':>3} {'TB':>3} {'Clients':>7} {'Rep':>3} "
+          f"{'Status':>7} {'ops/s':>11} {'p50 ms':>9} {'p95 ms':>9} {'p99 ms':>9} "
+          f"{'Drain ms':>10} {'Drops':>10} {'Rx waits':>10} {'Slot lag*':>10}",flush=True)
+    def num(r,k,precision=0):
+        return f"{r[k]:,.{precision}f}" if r.get(k) is not None else "-"
+    for r in rows:
+        print(f"{r.get('replicas','-'):>2} {r.get('pipeline_lanes','-'):>3} "
+              f"{r.get('consensus_workers','-'):>2} {r.get('consensus_batch','-'):>3} "
+              f"{r.get('transport_batch','-'):>3} {r.get('total_clients','-'):>7} {r.get('repeat','-'):>3} "
+              f"{r['status']:>7} {num(r,'ops_per_second'):>11} {num(r,'p50_ms',2):>9} "
+              f"{num(r,'p95_ms',2):>9} {num(r,'p99_ms',2):>9} {num(r,'max_drain_ms',1):>10} "
+              f"{num(r,'reported_drops'):>10} {num(r,'sampled_ingress_waits'):>10} "
+              f"{num(r,'sampled_applied_spread'):>10}",flush=True)
+    print("* Last asynchronous samples, not a synchronized lag measurement. Drops/waits are cumulative.",flush=True)
+    for r in rows:
+        if r["status"]!="OK":
+            print(f"FAILED {case_label(r)}: {r.get('error','unknown error')}",flush=True)
+
+def archive_results(output,remote,controller):
+    """Archive only the finalized local run tree; never collect remote files here."""
+    archive=output.with_name(output.name+".tar.gz")
+    if archive.exists():
+        raise FileExistsError(archive)
+    with tempfile.NamedTemporaryFile(dir=output.parent,prefix=archive.name+".",delete=False) as f:
+        tmp=pathlib.Path(f.name)
+    try:
+        with tarfile.open(tmp,"w:gz",compresslevel=6) as tar:
+            tar.add(output,arcname=output.name)
+        # Atomic publication; never replace an existing completed archive.
+        os.link(tmp,archive)
+    finally:
+        tmp.unlink(missing_ok=True)
+    print(f"ARCHIVE {archive} ({archive.stat().st_size:,} bytes)",flush=True)
+    # Print the exact public SSH endpoint and absolute remote path.
+    # A controller-side private-key path may not exist on the local machine.
+    target=f"{remote.user}@{controller.ssh_host}:{archive}"
+    print("Download from your local machine:",flush=True)
+    print(shlex.join(["scp",target,"."]),flush=True)
+    return archive
 
 def main():
     p=argparse.ArgumentParser(description=__doc__)
@@ -482,6 +552,7 @@ def main():
     p.add_argument("--duration-seconds",type=int)
     p.add_argument("--warmup-seconds",type=int)
     p.add_argument("--total-clients",type=int)
+    p.add_argument("--queue-capacity",type=int,help="bounded communication queue capacity (default 65536)")
     p.add_argument("--clock-tolerance-ms",type=int,default=100)
     a=p.parse_args()
     if a.setup and a.smoke:
@@ -496,6 +567,7 @@ def main():
     for k in ("repetitions","duration_seconds","warmup_seconds"):
         if getattr(a,k) is not None: suite[k]=getattr(a,k)
     if a.total_clients is not None: suite["total_clients"]=[a.total_clients]
+    suite["queue_capacity"]=a.queue_capacity if a.queue_capacity is not None else suite.get("queue_capacity",65536)
     if a.smoke:
         suite.update(pipeline_lanes=[4],consensus_workers=[1],consensus_batches=[4],
                      transport_batches=[4],total_clients=[len(topo.clients)*2],
@@ -578,9 +650,13 @@ def main():
     fields=list(plan[0])+["status","completed","ops_per_second","p50_ms","p95_ms","p99_ms","late","reads","writes",
                          "min_client_ops_s","max_client_ops_s","max_client_cpu_seconds","max_start_late_ms","max_drain_ms","reported_drops","sampled_r0_slots","sampled_r0_empty_pct",
                          "sampled_r0_mean_batch","sampled_r0_local_fast_pct","sampled_r0_peak_buffered",
-                         "sampled_r0_merged","sampled_r0_applied","error"]
+                         "sampled_r0_merged","sampled_r0_applied","sampled_ingress_waits","sampled_outbound_drops","sampled_catchup_requests","sampled_catchup_decisions","sampled_max_future","sampled_applied_spread","error"]
     failures=execute_sweep(remote,topologies,plans,nodes,remote_dir,output,inventory,a.clock_tolerance_ms,fields)
     print("OUTPUT",output,flush=True)
+    if (output/"summary.csv").is_file():
+        archive_results(output,remote,topo.by_id(topo.controller_node_id))
+    else:
+        print("No archive: collection barrier not reached; remote logs retained",flush=True)
     return int(failures>0)
 
 if __name__=="__main__":

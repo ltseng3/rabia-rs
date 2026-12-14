@@ -25,7 +25,7 @@ Both configurations use the same two client hosts, the same total logical client
 From node4:
 
     git fetch origin
-    git switch dev/v6-indexed-io
+    git switch dev/v7-sparse-recovery
     git pull --ff-only
     python3 experiments/run.py --dry-run --smoke
     python3 experiments/run.py --setup
@@ -60,3 +60,7 @@ For every trial, the controller waits for each client watchdog's actual successf
 ## Validation boundary
 
 The controller unit tests, dry-run configurations and multi-client-process TCP driver smoke can run in CI without CloudLab. The CI smoke uses three and five real local TCP replica processes, not distinct physical machines. SSH/rsync, multi-host IP routing, clock synchronization, physical NIC performance and end-to-end deployment on the actual reservation require a real CloudLab smoke. No production or proof claim follows from the benchmark. The Rust implementation and Verus proof sources remain unchanged.
+
+## V7 recovery and reporting
+
+The default bounded communication queue is 65,536 entries (`--queue-capacity`, 1–262,144). Ingress awaits space; independent per-peer egress queues may still drop on full so a stalled peer does not hold the majority hostage. Learned decisions are retained sparsely across the existing absolute global log limit, while active consensus and the merge ring retain their original pipeline window. One rotating catch-up destination per lane per maintenance tick replaces fan-out and per-arrival catch-up. Statistics distinguish sampled ingress waits, egress drops, recovery pages/decisions, buffered future decisions and sampled applied-slot spread. These are cumulative asynchronous samples, not precise measurement-window or synchronized lag statistics. After the collection barrier, stdout prints a concise table, including failed-trial diagnostics, and the controller creates a sibling .tar.gz of the complete local run tree and prints an scp command using the configured public controller host. Uncertain cleanup does not produce an archive presented as complete. Use the same suite for baseline comparisons; queue capacity is recorded in the effective suite and each case. No SSH keys or remote source trees are collected.

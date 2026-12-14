@@ -320,7 +320,7 @@ Test on CloudLab:
 
 ```bash
 git fetch origin
-git switch dev/v6-indexed-io
+git switch dev/v7-sparse-recovery
 git pull --ff-only
 REPLICAS=3 CORES_PER_REPLICA=4 PIPELINE_LANES="1 2 4 8 16 32" \
 CONSENSUS_WORKERS=1 CONSENSUS_BATCHES="1 4 8" BATCHES=32 CLIENTS=32 \
@@ -362,7 +362,7 @@ See [docs/cloudlab.md](docs/cloudlab.md). The Python controller is adapted from 
 
 ```bash
 git fetch origin
-git switch dev/v6-indexed-io
+git switch dev/v7-sparse-recovery
 git pull --ff-only
 python3 experiments/run.py --setup  # once per fresh reservation; installs missing dependencies
 python3 experiments/run.py --smoke
@@ -374,3 +374,7 @@ python3 experiments/run.py --suite experiments/suites/scaling.json
 Setup installs missing Ubuntu/Debian packages with passwordless sudo and the pinned Rust toolchain as the experiment user, then runs preflight and exits. Rerunnable; ordinary benchmark commands never install packages. For another reservation supply a matching topology JSON. Default is both 3 and 5 replica counts. Use --replicas 3 or --replicas 5 for one count, --max-trials 1 for one trial per count, or --controller-node N if running on a different listed node. The controller waits for all clients to exit, stops all replica processes between trials, and only after the complete sweep collects per-host raw run directories via SSH/rsync (local copy on the controller) and writes summary.csv. Ordinary failed trials are recorded; uncertain cleanup stops the run without pulling mutable logs. Old eight-host topology files remain available with --topology. No Rust or proof source changes. CloudLab hardware/SSH deployment still requires a real smoke on the reservation.
 
 Clock preflight excludes SSH connection startup by sampling over a ready persistent SSH subprocess. The 100 ms bound is unchanged; clock failures stop the sweep instead of repeatedly launching invalid cases. See docs/cloudlab.md.
+
+## V7 sparse recovery (development)
+
+Based on V6 CloudLab revision d5d9c1c. V7 accepts decisions for every valid absolute log position instead of discarding those beyond the active consensus window. Sparse storage preserves the exact first value; conflicts fail closed. Installation is still lane-ordered and constrained by the verified merge ring, application remains globally ordered. Ingress awaits bounded queue space; independent per-peer egress still drops on full to isolate slow/crashed peers. Default communication queues are 65,536, configurable via RABIA_QUEUE_CAPACITY or controller --queue-capacity (maximum 262,144). One rotating peer per lane per 200 ms tick requests up to 256 installed decisions; no per-future-arrival request storm. Retains broadcasts on installation, including learned decisions. No change to Weak-MVC rules or wire protocol. This is not a proof of distributed recovery liveness: authentic input, fair delivery/processing, sufficient resources and eventual watermark progress remain obligations. The new executable sparse store has exact acceptance, non-overwrite and removal contracts and proof negative controls. Test results pending until CI completes; real CloudLab overload tests are essential. See docs/cloudlab.md for readable summaries and automatic tarball/scp output.
