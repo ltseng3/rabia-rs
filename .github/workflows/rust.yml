@@ -39,6 +39,7 @@ jobs:
       - name: CloudLab harness unit tests and dry runs
         run: |
           python3 -m unittest discover -s tests/python -v
+          python3 experiments/run.py --dry-run --setup
           python3 experiments/run.py --dry-run --smoke
           python3 experiments/run.py --dry-run --replicas 3 5 --max-trials 1
           python3 experiments/run.py --dry-run --topology experiments/topologies/apt8_five.json --max-trials 1

@@ -47,7 +47,7 @@ if [ ! -x "$CARGO_HOME/bin/rustup" ]; then
     sh "$installer" -y --profile minimal --default-toolchain none --no-modify-path
 fi
 version=""" + shlex.quote(TOOLCHAIN) + """
-if ! "$CARGO_HOME/bin/rustup" toolchain list | awk '{print $1}' | grep -Eq "^$version(-|$)"; then
+if ! "$CARGO_HOME/bin/rustup" run "$version" rustc --version >/dev/null 2>&1; then
     "$CARGO_HOME/bin/rustup" toolchain install "$version" --profile minimal
 fi
 "$CARGO_HOME/bin/rustc" +"$version" --version
@@ -67,7 +67,7 @@ def bootstrap(remote, topologies, output):
     def step(i, name, script):
         node=nodes[i]
         try:
-            log=remote.command(node, script+" 2>&1", timeout=900)
+            log=remote.command(node, "{\n"+script+"\n} 2>&1", timeout=900)
             (output/f"setup-{i}-{name}.log").write_text(log)
             report[i][name]="OK"
             print(f"SETUP node {i} {node.ssh_host}: {name} OK",flush=True)

@@ -364,11 +364,11 @@ See [docs/cloudlab.md](docs/cloudlab.md). The Python controller is adapted from 
 git fetch origin
 git switch dev/v6-indexed-io
 git pull --ff-only
-python3 experiments/run.py --preflight-only
+python3 experiments/run.py --setup  # once per fresh reservation; installs missing dependencies
 python3 experiments/run.py --smoke
 python3 experiments/run.py
 # Full concurrency/batch sweep:
 python3 experiments/run.py --suite experiments/suites/scaling.json
 ```
 
-Default is both 3 and 5 replica counts. Use --replicas 3 or --replicas 5 for one count, --max-trials 1 for one trial per count, or --controller-node N if running on a different listed node. The controller waits for all clients to exit, stops all replica processes between trials, and only after the complete sweep collects per-host raw run directories via SSH/rsync (local copy on the controller) and writes summary.csv. Ordinary failed trials are recorded; uncertain cleanup stops the run without pulling mutable logs. Old eight-host topology files remain available with --topology. No Rust or proof source changes. CloudLab hardware/SSH deployment still requires a real smoke on the reservation.
+Setup installs missing Ubuntu/Debian packages with passwordless sudo and the pinned Rust toolchain as the experiment user, then runs preflight and exits. Rerunnable; ordinary benchmark commands never install packages. For another reservation supply a matching topology JSON. Default is both 3 and 5 replica counts. Use --replicas 3 or --replicas 5 for one count, --max-trials 1 for one trial per count, or --controller-node N if running on a different listed node. The controller waits for all clients to exit, stops all replica processes between trials, and only after the complete sweep collects per-host raw run directories via SSH/rsync (local copy on the controller) and writes summary.csv. Ordinary failed trials are recorded; uncertain cleanup stops the run without pulling mutable logs. Old eight-host topology files remain available with --topology. No Rust or proof source changes. CloudLab hardware/SSH deployment still requires a real smoke on the reservation.

@@ -223,7 +223,10 @@ def preflight(remote,topologies,suite,output):
                 raise ValueError(f"node {node.id}: need {sw+cw} physical cores")
             info["server_cpus"]=cores[:sw]
             info["client_cpus"]=cores[sw:sw+cw]
-            remote.command(node,"python3 -c 'import sys; assert sys.version_info >= (3, 11)' && command -v timeout && command -v taskset && command -v rsync")
+            try:
+                remote.command(node,"python3 -c 'import sys; assert sys.version_info >= (3, 11)' && command -v timeout && command -v taskset && command -v rsync")
+            except RuntimeError as exc:
+                raise RuntimeError(f"node {node.id}: missing system prerequisites; run experiments/run.py --setup with the same topology; {exc}") from exc
             # Verify both client and peer routes use the intended source IP.
             destinations={t.by_id(i).tcp_ip for t in topologies for i in t.replicas if i!=node.id}
             for dest in sorted(destinations):
@@ -240,7 +243,7 @@ def preflight(remote,topologies,suite,output):
                   "  s.bind((sys.argv[1],int(port)))")
             remote.command(node,shlex.join(["python3","-c",code,node.tcp_ip,*map(str,ports)]))
             try:
-                info["rust"]=remote.command(node,f"\"$HOME/.cargo/bin/rustc\" +{TOOLCHAIN} --version && \"$HOME/.cargo/bin/cargo\" +{TOOLCHAIN} --version")
+                info["rust"]=remote.command(node,f"\"$HOME/.cargo/bin/rustc\" {Q('+'+TOOLCHAIN)} --version && \"$HOME/.cargo/bin/cargo\" {Q('+'+TOOLCHAIN)} --version")
             except RuntimeError as exc:
                 raise RuntimeError(f"node {node.id}: pinned Rust {TOOLCHAIN} unavailable; run experiments/run.py --setup with the same topology; {exc}") from exc
         return node.id,info
@@ -558,7 +561,7 @@ def main():
         parallel(nodes,lambda n:remote.deploy(n,source,remote_dir))
     print("BUILD",flush=True)
     def build(n):
-        command=f"cd {Q(remote_dir)} && \"$HOME/.cargo/bin/cargo\" +{TOOLCHAIN} build --locked --release --bin rabia-server"
+        command=f"cd {Q(remote_dir)} && \"$HOME/.cargo/bin/cargo\" {Q('+'+TOOLCHAIN)} build --locked --release --bin rabia-server"
         log=remote.command(n,command+" 2>&1",timeout=900)
         (output/f"build-{n.id}.log").write_text(log)
         checksum=remote.command(n,"sha256sum "+Q(remote_dir+"/target/release/rabia-server")).split()[0]
