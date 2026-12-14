@@ -62,6 +62,25 @@ The configured `client_cores` allocates physical cores per client host. Each gen
 
 Read `Sent` and `Sent groups/s` alongside throughput and p99. If the achieved send rate falls short, check pool misses, pacing misses and the busiest generator core. Replica admission rejections and sampled backlog peaks help identify load that reached the server. The harness prints the normal download command after the sweep.
 
+### Replica profile at the throughput ceiling
+
+From the checkout on node4, run the same 600k offered configuration that delivered about 500k ops/s with 384 connections.
+
+```bash
+git fetch origin
+git switch dev/v9-profile
+git pull --ff-only
+python3 experiments/run.py --replicas 3 --suite experiments/suites/replica-profile.json
+```
+
+The suite runs one five-second measurement with three replicas, four physical cores per replica, 32 lanes, four consensus workers, batch and transport group size 64, immediate flush, and four generator cores per client host. The suite enables profiling. Pass `--profile` to instrument a different suite. Standard runs leave profiling off.
+
+The Linux sampler reads per-thread CPU and scheduler counters from `/proc` every 100 ms during the scheduled window. It uses a spare physical core when available and reports its own CPU usage. Replica and client CPU allocations stay fixed. CPU percentages use one logical CPU as 100%. Runnable wait is time eligible to run while awaiting a CPU. A dash indicates unavailable scheduler accounting. The trial manifest records clock offset bounds for replicas and clients, and the per-replica coverage CSV records sample count, span and start/end lateness.
+
+The runtime timestamps five handoffs. Admission to router and router to response registration count transport groups. Router to lane counts local consensus proposals. Lane to merger and merger to application count decisions, including empty slots. A handoff starts immediately before the sender publishes or attempts to send and ends when the consumer receives the work. The time includes queueing, any blocking send time, and receiver scheduling. A separate sampled peak shows pending lane batches and merged slots awaiting application. Queue means use cumulative counter deltas between the first and last in-window stats samples. The report shows that interval, and the CSV includes observation counts. Counts and durations are read asynchronously and can straddle a sampling boundary.
+
+The controller prints thread CPU, runnable wait, mean handoff delay, and backlog with the normal client metrics. It includes `profile.txt`, the thread, coverage and queue CSVs, and raw per-replica JSONL in the usual results archive and prints the local download command. Timing and sampling add measurement overhead. Use the profiled throughput to check for perturbation and the ordinary benchmark for throughput comparisons.
+
 ## Scope
 
 - Static odd n=2f+1, q=f+1, crash-stop, one active Weak-MVC instance per lane, immutable batches of 1–64 requests per nonempty proposal, all reads ordered.

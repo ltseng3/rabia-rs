@@ -24,6 +24,7 @@ from bootstrap import TOOLCHAIN, bootstrap
 from clock_sync import ClockCheckError, require_tolerance
 from metrics import host_offer_rate, summarize, protocol_samples, queue_drops, replica_summary
 from reporting import archive_path, archive_results, case_label, print_summary
+from profile_summary import collect_profile
 from client import FMT, frame
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -47,6 +48,9 @@ def cases(suite, topo):
     suite.setdefault("batch_wait_us", [0])
     suite.setdefault("offered_ops_s", [0])
     suite.setdefault("send_lag_us", 5000)
+    suite.setdefault("profile", False)
+    if type(suite["profile"]) is not bool:
+        raise ValueError("profile must be a boolean")
     for key, lo, hi in [
         ("server_cores",1,256), ("client_cores",1,16), ("send_lag_us",1,1000000), ("client_workers",1,64),
         ("peer_workers",1,64), ("peer_batch",1,64), ("pipeline_rounds",1,64),
@@ -79,7 +83,7 @@ def cases(suite, topo):
                 "server_cores","client_cores","client_workers","peer_workers","peer_batch",
                 "pipeline_rounds","app_window","queue_capacity","admission_operations","client_connections",
                 "keys","write_pct","warmup_seconds","send_lag_us",
-                "duration_seconds","drain_gap_seconds","request_timeout","seed")}))
+                "duration_seconds","drain_gap_seconds","request_timeout","seed","profile")}))
     if not out:
         raise ValueError("no compatible cases")
     return out
@@ -110,13 +114,16 @@ def target_plan(topo,total):
     return targets
 
 def server_env(case):
-    return {f"RABIA_{key}":str(case[field]) for key,field in (
+    settings = {f"RABIA_{key}":str(case[field]) for key,field in (
         ("PIPELINE_LANES","pipeline_lanes"),("CONSENSUS_WORKERS","consensus_workers"),
         ("CONSENSUS_BATCH","consensus_batch"),("PIPELINE_ROUNDS","pipeline_rounds"),
         ("CLIENT_WORKERS","client_workers"),("PEER_WORKERS","peer_workers"),
         ("PEER_BATCH","peer_batch"),("APP_WINDOW","app_window"),("QUEUE_CAPACITY","queue_capacity"),
         ("ADMISSION_OPERATIONS","admission_operations"),("CLIENT_CONNECTIONS","client_connections"),
         ("BATCH_WAIT_US","batch_wait_us"))} | {"RABIA_STATS":"1"}
+    if case.get("profile"):
+        settings["RABIA_PROFILE"] = "1"
+    return settings
 
 def put(remote,node,path,content):
     remote.command(node,f"printf %s {Q(content)} > {Q(path+'.tmp')} && mv {Q(path+'.tmp')} {Q(path)}")
@@ -234,6 +241,7 @@ def preflight(remote,topologies,suite,output):
                 raise ValueError(f"node {node.id}: need {sw+cw} physical cores")
             info["server_cpus"]=cores[:sw]
             info["client_cpus"]=cores[sw:sw+cw]
+            info["profile_cpus"]=cores[sw+cw:sw+cw+1]
             try:
                 remote.command(node,"python3 -c 'import sys; assert sys.version_info >= (3, 11)' && command -v timeout && command -v taskset && command -v rsync")
             except RuntimeError as exc:
@@ -328,6 +336,9 @@ def run_case(remote,topo,case,remote_dir,output,inventory,tolerance):
             put(remote,node,path+"/cluster.conf",conf)
             argv=[*pin(node,"server"),"env",*[f"{k}={v}" for k,v in server_env(case).items()],
                   remote_dir+"/target/release/rabia-server",path+"/cluster.conf",str(topo.replicas.index(node.id))]
+            if case["profile"]:
+                sampler_pin = pin(node,"profile") if inventory[node.id]["profile_cpus"] else []
+                argv = [*sampler_pin, "python3", remote_dir+"/experiments/profile_run.py", path, *argv]
             start_node(remote,node,path,argv,watchdog)
         parallel(servers,start_server)
         asyncio.run(probe_all(topo))
@@ -344,15 +355,24 @@ def run_case(remote,topo,case,remote_dir,output,inventory,tolerance):
                        path+"/client.json",path+"/start.json"],watchdog)
         parallel(clients,start_client)
         wait_for(remote,clients,folder,"READY",25,servers)
-        manifest["clock_offset_bounds_ns"]=clock_check(remote,clients,tolerance)
+        clock_nodes = tuple(dict.fromkeys(clients + servers)) if case["profile"] else clients
+        manifest["clock_offset_bounds_ns"]=clock_check(remote,clock_nodes,tolerance)
         start=time.time_ns()+5_000_000_000
         manifest["start_ns"]=start
+        if case["profile"]:
+            begin = start + (case["warmup_seconds"] + case["drain_gap_seconds"]) * 10**9
+            gate = json.dumps(dict(begin_ns=begin, duration_ns=case["duration_seconds"] * 10**9))
+            parallel(servers,lambda n:put(remote,n,folder+"/server/profile-window.json",gate))
         parallel(clients,lambda n:put(remote,n,folder+"/client/start.json",json.dumps({"start_ns":start})))
         wait_for(remote,clients,folder,"RESULT",10+case["warmup_seconds"]+case["duration_seconds"]+
                  case["drain_gap_seconds"]+case["request_timeout"],servers)
         # Every client watchdog has exited successfully, and every replica
         # was still live during that completion check.
         manifest["execution_complete"]=True
+        if case["profile"]:
+            marker = Q(folder+"/server/profile-complete")
+            parallel(servers, lambda n: remote.command(n,
+                f"timeout 3s sh -c {Q(f'while ! test -f {marker}; do sleep .05; done')}"))
     except Exception as exc:
         manifest["errors"].append(f"{type(exc).__name__}: {exc}")
         if isinstance(exc,ClockCheckError):
@@ -434,6 +454,10 @@ def summarize_case(topo, result_dir, manifest, output, collection_errors):
             client = summarize(case, records, expected, trial_id)
         except (KeyError, TypeError, ValueError, OverflowError, AttributeError) as exc:
             manifest["errors"].append(f"client validation: {exc}")
+    if case.get("profile") and "start_ns" in manifest:
+        sources = {n: output / "raw" / f"node-{n}" / trial_id / "server" for n in topo.replicas}
+        begin = manifest["start_ns"] + (case["warmup_seconds"] + case["drain_gap_seconds"]) * 10**9
+        manifest["errors"].extend(collect_profile(result_dir, sources, protocol, begin, case["duration_seconds"] * 10**9))
     failures = manifest["errors"] + manifest["cleanup_errors"] + manifest["collection_errors"]
     manifest["valid"] = client is not None and not failures
     if manifest["valid"]:
@@ -483,6 +507,10 @@ def execute_sweep(remote,topologies,plans,nodes,remote_dir,output,inventory,tole
             failures+=row["status"]!="OK"
     report = print_summary(rows, selected)
     (output / "summary.txt").write_text(report)
+    for _, result_dir, _ in attempts:
+        profile = result_dir / "profile.txt"
+        if profile.is_file():
+            print(f"\nREPLICA PROFILE  {result_dir.name}\n" + profile.read_text(), end="", flush=True)
     return max(failures,int(timing_failure))
 
 def main():
@@ -500,6 +528,7 @@ def main():
     p.add_argument("--preflight-only",action="store_true",help="discover addresses and validate all hosts without deploying")
     p.add_argument("--setup",action="store_true",help="install missing Ubuntu/Debian packages and pinned Rust, run preflight, then exit")
     p.add_argument("--smoke",action="store_true")
+    p.add_argument("--profile",action="store_true",help="sample replica threads and time queue handoffs")
     p.add_argument("--max-trials",type=int)
     p.add_argument("--repetitions",type=int)
     p.add_argument("--duration-seconds",type=int)
@@ -518,6 +547,7 @@ def main():
         topologies=[dataclasses.replace(t,controller_node_id=a.controller_node) for t in topologies]
     topo=topologies[0]
     suite=json.loads(a.suite.read_text())
+    if a.profile: suite["profile"]=True
     for k in ("repetitions","duration_seconds","warmup_seconds","client_cores"):
         if getattr(a,k) is not None: suite[k]=getattr(a,k)
     if a.total_clients is not None: suite["total_clients"]=[a.total_clients]

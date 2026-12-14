@@ -47,6 +47,7 @@ jobs:
           python3 experiments/run.py --dry-run --replicas 3 5 --suite experiments/suites/batch64.json
           python3 experiments/run.py --dry-run --replicas 3 --suite experiments/suites/open-batching.json
           python3 experiments/run.py --dry-run --replicas 3 --suite experiments/suites/open-throughput.json
+          python3 experiments/run.py --dry-run --replicas 3 --suite experiments/suites/replica-profile.json
           python3 experiments/run.py --dry-run --topology experiments/topologies/apt8_five.json --max-trials 1
       - name: Test debug
         run: cargo test --locked
@@ -67,6 +68,7 @@ jobs:
           python3 checks/cloudlab_smoke.py --batch64
           python3 checks/cloudlab_smoke.py --open-loop
           python3 checks/cloudlab_smoke.py --open-throughput
+          python3 checks/cloudlab_smoke.py --profile
           python3 checks/admission_smoke.py
       - name: Formatting
         if: always()

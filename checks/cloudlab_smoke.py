@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Run the multi-client-process driver against real TCP replicas."""
 import argparse
+import csv
 import json
 import os
 import pathlib
@@ -12,9 +13,10 @@ import time
 
 ROOT=pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(ROOT/"experiments"))
-from metrics import summarize
+from metrics import protocol_samples, summarize
+from profile_summary import collect_profile
 
-def main(replicas, *, lanes, workers, batch, group, rate=0, wait_us=0, client_cores=1):
+def main(replicas, *, lanes, workers, batch, group, rate=0, wait_us=0, client_cores=1, profile=False):
     socks=[socket.socket() for _ in range(2*replicas)]
     for s in socks: s.bind(("127.0.0.1",0))
     ports=[s.getsockname()[1] for s in socks]
@@ -26,11 +28,18 @@ def main(replicas, *, lanes, workers, batch, group, rate=0, wait_us=0, client_co
         env=dict(os.environ, RABIA_PIPELINE_LANES=str(lanes), RABIA_CONSENSUS_WORKERS=str(workers),
                  RABIA_CONSENSUS_BATCH=str(batch), RABIA_PEER_BATCH="16",
                  RABIA_BATCH_WAIT_US=str(wait_us))
+        duration = 3 if profile else 1
+        sources = {i: p / f"replica{i}" for i in range(replicas)}
         files=[(p/f"r{i}.log").open("w") for i in range(replicas)]
         procs=[]; drivers=[]
         try:
             for i in range(replicas):
-                procs.append(subprocess.Popen([ROOT/"target/debug/rabia-server",conf,str(i)],env=env,stdout=files[i],stderr=files[i]))
+                argv = [ROOT/"target/debug/rabia-server", conf, str(i)]
+                if profile:
+                    sources[i].mkdir()
+                    env["RABIA_PROFILE"] = "1"
+                    argv = [sys.executable, ROOT/"experiments/profile_run.py", sources[i], *argv]
+                procs.append(subprocess.Popen(argv, env=env, stdout=files[i], stderr=files[i]))
             deadline=time.monotonic()+10
             for port in ports[1::2]:
                 while True:
@@ -45,20 +54,28 @@ def main(replicas, *, lanes, workers, batch, group, rate=0, wait_us=0, client_co
                 cfg=dict(node=node,trial_id="smoke",offset=offset,clients=3,
                          addresses=[["127.0.0.1",port] for port in ports[1::2]],
                          seed=10,keys=64,write_pct=50,transport_batch=group,
-                         warmup_seconds=1,duration_seconds=1,drain_gap_seconds=1,request_timeout=5,
+                         warmup_seconds=1,duration_seconds=duration,drain_gap_seconds=1,request_timeout=5,
                          offered_ops_s=rate,host_offer_rate=rate//2,client_cores=client_cores)
                 path=p/f"client{node}.json"
                 path.write_text(json.dumps(cfg))
                 drivers.append(subprocess.Popen([sys.executable,ROOT/"experiments/client.py",path,gate],
                                                 stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True))
             # Launch sufficiently far into the future that both processes see the gate.
-            gate.write_text(json.dumps({"start_ns":time.time_ns()+2_000_000_000}))
+            start = time.time_ns() + 2_000_000_000
+            begin = start + 2_000_000_000
+            if profile:
+                for source in sources.values():
+                    window = source / "profile-window.json"
+                    temporary = window.with_suffix(".tmp")
+                    temporary.write_text(json.dumps(dict(begin_ns=begin, duration_ns=duration * 10**9)))
+                    temporary.rename(window)
+            gate.write_text(json.dumps({"start_ns": start}))
             records=[]
             for d in drivers:
                 out,err=d.communicate(timeout=20)
                 assert d.returncode==0,(out,err)
                 records.append(json.loads(next(l[7:] for l in out.splitlines() if l.startswith("RESULT "))))
-            result=summarize(dict(duration_seconds=1, offered_ops_s=rate, total_clients=6,
+            result=summarize(dict(duration_seconds=duration, offered_ops_s=rate, total_clients=6,
                                   transport_batch=group),
                              records, {6:3,7:3}, "smoke")
             assert result["completed"]>0
@@ -67,6 +84,18 @@ def main(replicas, *, lanes, workers, batch, group, rate=0, wait_us=0, client_co
             if rate and group > 1:
                 assert result["sent_ops_s"] > result["sent_groups_s"] > 0
             assert all(x.poll() is None for x in procs)
+            if profile:
+                deadline = time.monotonic() + 3
+                while not all((source / "profile-complete").exists() for source in sources.values()):
+                    assert time.monotonic() < deadline, "replica profiler did not finish"
+                    time.sleep(.02)
+                samples = [dict(node=i, **sample) for i in sources
+                           for sample in protocol_samples((p / f"r{i}.log").read_text())]
+                errors = collect_profile(p, sources, samples, begin, duration * 10**9)
+                assert not errors, errors
+                queues = list(csv.DictReader((p / "profile-queues.csv").read_text().splitlines()))
+                assert len(queues) == replicas * 5 and all(int(r["observations"]) > 0 for r in queues), queues
+                print((p / "profile.txt").read_text(), end="")
             print(f"PASS: real TCP workload, replicas={replicas}, lanes={lanes}, workers={workers}, "
                   f"batch={batch}, group={group}, offer={rate}, client_cores={client_cores}", result)
         finally:
@@ -86,8 +115,11 @@ if __name__=="__main__":
                         help="run fixed-rate single requests with server-side coalescing")
     parser.add_argument("--open-throughput", action="store_true",
                         help="exercise group 64 with multiple load-generator processes")
+    parser.add_argument("--profile", action="store_true", help="collect timed thread and queue profiles over TCP")
     args = parser.parse_args()
-    if args.open_throughput:
+    if args.profile:
+        main(3, lanes=4, workers=2, batch=64, group=64, rate=6400, client_cores=2, profile=True)
+    elif args.open_throughput:
         main(3, lanes=4, workers=2, batch=64, group=64, rate=6400, client_cores=2)
     elif args.open_loop:
         main(3, lanes=4, workers=2, batch=4, group=1, rate=2000, wait_us=1000)

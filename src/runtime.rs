@@ -9,13 +9,14 @@ use crate::wire::{self, MAX_FRAME};
 use crate::{Config, PeerId, Slot, Value};
 use std::{
     collections::BTreeMap,
+    fmt::Write as _,
     io,
     net::SocketAddr,
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
     },
-    time::Duration,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader},
@@ -231,7 +232,7 @@ async fn peer_reader(
         // This stalls only the corresponding reader; Tokio keeps writers and
         // other readers runnable. Outbound queues remain independent.
         let tx = &workers[lane as usize % workers.len()];
-        let work = LaneWork::Event(lane, Box::new(Event::Peer(sender, message)));
+        let work = LaneWork::Event(lane, Box::new(Event::Peer(sender, message)), None);
         match tx.try_send(work) {
             Ok(()) => {}
             Err(mpsc::error::TrySendError::Full(work)) => {
@@ -249,6 +250,7 @@ type ClientReply = oneshot::Sender<Response>;
 struct ClientGroup {
     entries: Vec<(Request, ClientReply)>,
     credit: Arc<OwnedSemaphorePermit>,
+    queued: Option<Instant>,
 }
 
 #[derive(Clone)]
@@ -290,6 +292,7 @@ impl Admission {
         input.send(Input::ClientBatch(ClientGroup {
             entries,
             credit: Arc::new(credit),
+            queued: self.metrics.stamp(),
         }));
         self.metrics
             .admitted_ops
@@ -381,15 +384,34 @@ type Waiters = BTreeMap<RequestId, Vec<PendingReply>>;
 #[allow(clippy::large_enum_variant)]
 enum AppWork {
     Register(ClientGroup),
-    Apply(Slot, Value),
+    Apply(Slot, Value, Option<Instant>),
     Tick,
 }
 enum NetWork {
     Send(PeerId, Box<PeerMessage>),
     Broadcast(Box<PeerMessage>),
 }
+#[derive(Clone, Copy)]
+#[repr(usize)]
+enum Handoff {
+    Ingress,
+    Register,
+    Propose,
+    Decide,
+    Apply,
+}
+
+const HANDOFF_NAMES: [&str; 5] = ["ingress", "register", "propose", "decide", "apply"];
+
+#[derive(Default)]
+struct HandoffTiming {
+    count: AtomicU64,
+    ns: AtomicU64,
+}
+
 #[derive(Default)]
 struct Metrics {
+    handoffs: Option<Box<[HandoffTiming; HANDOFF_NAMES.len()]>>,
     applied: AtomicU64,
     executed: AtomicU64,
     dropped: AtomicU64,
@@ -401,12 +423,47 @@ struct Metrics {
     full_batches: AtomicU64,
     batch_oldest_ns: AtomicU64,
 }
+impl Metrics {
+    fn stamp(&self) -> Option<Instant> {
+        self.handoffs.as_ref().map(|_| Instant::now())
+    }
+
+    fn observe(&self, stage: Handoff, queued: Option<Instant>) {
+        if let (Some(timings), Some(queued)) = (&self.handoffs, queued) {
+            let timing = &timings[stage as usize];
+            timing.ns.fetch_add(
+                queued.elapsed().as_nanos() as u64,
+                Ordering::Relaxed,
+            );
+            timing.count.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn profile_fields(&self) -> String {
+        let Some(timings) = &self.handoffs else {
+            return String::new();
+        };
+        let unix_ns = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let mut fields = format!(" profile_unix_ns={unix_ns}");
+        for (name, timing) in HANDOFF_NAMES.iter().zip(timings.iter()) {
+            let count = timing.count.load(Ordering::Relaxed);
+            let ns = timing.ns.load(Ordering::Relaxed);
+            write!(fields, " q_{name}_count={count} q_{name}_ns={ns}").unwrap();
+        }
+        fields
+    }
+}
+
 fn application_loop(mut rx: mpsc::Receiver<AppWork>, metrics: Arc<Metrics>) -> io::Result<()> {
     let mut app = OrderedMachine::new();
     let mut waiting = Waiters::new();
     while let Some(work) = rx.blocking_recv() {
         match work {
             AppWork::Register(group) => {
+                metrics.observe(Handoff::Register, group.queued);
                 for (request, reply) in group.entries {
                     if let Some(result) = app.completed(request) {
                         let _ = reply.send(result);
@@ -418,7 +475,8 @@ fn application_loop(mut rx: mpsc::Receiver<AppWork>, metrics: Arc<Metrics>) -> i
                     }
                 }
             }
-            AppWork::Apply(slot, value) => {
+            AppWork::Apply(slot, value, queued) => {
+                metrics.observe(Handoff::Apply, queued);
                 let requests = match value {
                     Value::Empty => Vec::new(),
                     Value::Command(c) => {
@@ -457,13 +515,13 @@ fn application_loop(mut rx: mpsc::Receiver<AppWork>, metrics: Arc<Metrics>) -> i
 }
 // Lane numbers are implicit in global wire slots. Requests route by immutable proxy identity.
 enum LaneWork {
-    Event(u16, Box<Event>),
+    Event(u16, Box<Event>, Option<Instant>),
     Tick,
     Wake,
 }
 #[allow(clippy::large_enum_variant)]
 enum MergeWork {
-    Decision(u64, Value),
+    Decision(u64, Value, Option<Instant>),
     Snapshot(u16, Stats),
 }
 #[derive(Default)]
@@ -557,7 +615,11 @@ impl Router {
         self.pending.clear();
         let oldest_ns = opened.elapsed().as_nanos() as u64;
         self.workers[lane as usize % self.workers.len()]
-            .send(LaneWork::Event(lane, Box::new(Event::Admit(command))))
+            .send(LaneWork::Event(
+                lane,
+                Box::new(Event::Admit(command)),
+                self.metrics.stamp(),
+            ))
             .await
             .map_err(io::Error::other)?;
         self.metrics
@@ -594,8 +656,10 @@ impl Router {
                 rx.recv().await
             };
             match input.ok_or(invalid("router channel closed"))? {
-                Input::ClientBatch(group) => {
+                Input::ClientBatch(mut group) => {
+                    self.metrics.observe(Handoff::Ingress, group.queued);
                     let requests: Vec<_> = group.entries.iter().map(|(req, _)| *req).collect();
+                    group.queued = self.metrics.stamp();
                     self.app
                         .send(AppWork::Register(group))
                         .await
@@ -644,6 +708,7 @@ struct LaneWorker {
     progress: Arc<Progress>,
     net: mpsc::Sender<NetWork>,
     merge: mpsc::Sender<MergeWork>,
+    metrics: Arc<Metrics>,
     seen: (u64, u64),
 }
 impl LaneWorker {
@@ -658,7 +723,7 @@ impl LaneWorker {
                     let global = pipeline::join(lane, slot.0, self.lanes)
                         .ok_or(invalid("global slot overflow"))?;
                     self.merge
-                        .blocking_send(MergeWork::Decision(global, value))
+                        .blocking_send(MergeWork::Decision(global, value, self.metrics.stamp()))
                         .map_err(io::Error::other)?;
                 }
                 OrderEffect::Send(peer, m) => self
@@ -700,9 +765,12 @@ impl LaneWorker {
     fn run(mut self, mut rx: mpsc::Receiver<LaneWork>) -> io::Result<()> {
         self.refresh()?;
         while let Some(work) = rx.blocking_recv() {
+            if let LaneWork::Event(_, _, queued) = &work {
+                self.metrics.observe(Handoff::Propose, *queued);
+            }
             self.refresh()?;
             match work {
-                LaneWork::Event(lane, event) => self.run_event(lane, *event)?,
+                LaneWork::Event(lane, event, _) => self.run_event(lane, *event)?,
                 LaneWork::Wake => {}
                 LaneWork::Tick => {
                     let keys: Vec<_> = self.owned.keys().copied().collect();
@@ -738,9 +806,15 @@ impl Merger {
         let mut idle = 0u64;
         let mut last = std::time::Instant::now();
         let mut reported_dropped = 0;
+        let report_interval = if self.metrics.handoffs.is_some() {
+            Duration::from_millis(250)
+        } else {
+            Duration::from_secs(1)
+        };
         while let Some(work) = rx.blocking_recv() {
             match work {
-                MergeWork::Decision(slot, value) => {
+                MergeWork::Decision(slot, value, queued) => {
+                    self.metrics.observe(Handoff::Decide, queued);
                     if self.window.offer(slot, value) != Offer::Inserted {
                         return Err(invalid("duplicate/conflicting/outside decision from lane"));
                     }
@@ -765,7 +839,7 @@ impl Merger {
                         }
                         let v = pipeline::normalize(v, lane);
                         self.app
-                            .blocking_send(AppWork::Apply(Slot(s), v))
+                            .blocking_send(AppWork::Apply(Slot(s), v, self.metrics.stamp()))
                             .map_err(io::Error::other)?;
                         buffered -= 1;
                         self.progress.merged.store(s + 1, Ordering::Release);
@@ -793,12 +867,12 @@ impl Merger {
                         );
                         reported_dropped = dropped;
                     }
-                    if self.report && last.elapsed() >= Duration::from_secs(1) {
+                    if self.report && last.elapsed() >= report_interval {
                         let sum = |f: fn(&Stats) -> u64| samples.iter().map(f).sum::<u64>();
                         let merged = self.progress.merged.load(Ordering::Relaxed);
                         let applied = self.metrics.applied.load(Ordering::Relaxed);
                         eprintln!(
-                            "rabia_stats replica={} installed={} nonempty={} empty={} batch_entries={} new_requests={} local_decisions={} local_fast={} local_slow={} local_phases={} coin_requests={} learned={} applied={} executed={} merged={} buffered={} peak_buffered={} out_of_order={} idle={} lanes={} future_buffered={} catchup_requests={} catchup_decisions={} ingress_waits={} outbound_drops={} admitted_ops={} rejected_ops={} reserved_ops={} pending_batches={} submitted_batches={} submitted_ops={} full_batches={} batch_oldest_ns={}",
+                            "rabia_stats replica={} installed={} nonempty={} empty={} batch_entries={} new_requests={} local_decisions={} local_fast={} local_slow={} local_phases={} coin_requests={} learned={} applied={} executed={} merged={} buffered={} peak_buffered={} out_of_order={} idle={} lanes={} future_buffered={} catchup_requests={} catchup_decisions={} ingress_waits={} outbound_drops={} admitted_ops={} rejected_ops={} reserved_ops={} pending_batches={} submitted_batches={} submitted_ops={} full_batches={} batch_oldest_ns={}{}",
                             self.own.0,
                             sum(|s| s.installed),
                             sum(|s| s.nonempty),
@@ -832,6 +906,7 @@ impl Merger {
                             self.metrics.submitted_ops.load(Ordering::Relaxed),
                             self.metrics.full_batches.load(Ordering::Relaxed),
                             self.metrics.batch_oldest_ns.load(Ordering::Relaxed),
+                            self.metrics.profile_fields(),
                         );
                         last = std::time::Instant::now();
                     }
@@ -1035,10 +1110,14 @@ pub async fn serve(mut c: Cluster, own: PeerId) -> io::Result<()> {
         MAX_QUEUE,
     )?;
     let wait = Duration::from_micros(setting_range("RABIA_BATCH_WAIT_US", 0, 0, 100_000)? as u64);
-    let report = std::env::var_os("RABIA_STATS").is_some_and(|v| v == "1");
+    let profile = std::env::var_os("RABIA_PROFILE").is_some_and(|v| v == "1");
+    let report = profile || std::env::var_os("RABIA_STATS").is_some_and(|v| v == "1");
     c.lanes = lanes;
     let c = Arc::new(c);
-    let metrics = Arc::new(Metrics::default());
+    let metrics = Arc::new(Metrics {
+        handoffs: profile.then(Box::default),
+        ..Metrics::default()
+    });
     let progress = Arc::new(Progress::default());
     let (input_tx, input_rx) = mpsc::channel(queue);
     let admission = Admission {
@@ -1073,6 +1152,7 @@ pub async fn serve(mut c: Cluster, own: PeerId) -> io::Result<()> {
             progress: progress.clone(),
             net: net_tx,
             merge: merge_tx.clone(),
+            metrics: metrics.clone(),
             seen: (u64::MAX, u64::MAX),
         };
         worker(&format!("rabia-lane-{w}"), fault_tx.clone(), move || {
@@ -1181,6 +1261,24 @@ mod tests {
     }
 
     #[test]
+    fn handoff_metrics_are_opt_in_and_count_only_stamped_work() {
+        let plain = Metrics::default();
+        assert!(plain.stamp().is_none());
+        assert!(plain.profile_fields().is_empty());
+
+        let profile = Metrics {
+            handoffs: Some(Box::default()),
+            ..Metrics::default()
+        };
+        profile.observe(Handoff::Ingress, profile.stamp());
+        profile.observe(Handoff::Ingress, None);
+        let fields = profile.profile_fields();
+        assert!(fields.contains(" profile_unix_ns="));
+        assert!(fields.contains(" q_ingress_count=1 "));
+        assert!(fields.contains(" q_apply_count=0 q_apply_ns=0"));
+    }
+
+    #[test]
     fn admission_rejects_entire_group_and_cancellation_keeps_work_reserved() {
         let (input, mut accepted) = mpsc::channel(1);
         let metrics = Arc::new(Metrics::default());
@@ -1216,7 +1314,8 @@ mod tests {
         assert!(accepted.try_recv().is_err());
 
         let value = Value::Command(crate::batch::build(&requests, PeerId(0), 0).unwrap());
-        app.blocking_send(AppWork::Apply(Slot(0), value)).unwrap();
+        app.blocking_send(AppWork::Apply(Slot(0), value, None))
+            .unwrap();
         drop(app);
         assert!(thread.join().unwrap().is_err());
         assert_eq!(admission.credits.available_permits(), 2);
@@ -1269,7 +1368,7 @@ mod tests {
                 .await
                 .unwrap()
                 .unwrap();
-            let LaneWork::Event(0, event) = work else {
+            let LaneWork::Event(0, event, _) = work else {
                 panic!("expected local batch");
             };
             let Event::Admit(command) = *event else {
@@ -1319,6 +1418,7 @@ mod tests {
                         .unwrap(),
                 ),
                 entries,
+                queued: None,
             })
         };
         let (early, mut early_rx) = oneshot::channel();
@@ -1330,7 +1430,7 @@ mod tests {
             Err(oneshot::error::TryRecvError::Empty)
         ));
         let c = crate::batch::build(&[put], PeerId(0), 0).unwrap();
-        tx.blocking_send(AppWork::Apply(Slot(0), Value::Command(c)))
+        tx.blocking_send(AppWork::Apply(Slot(0), Value::Command(c), None))
             .unwrap();
         assert_eq!(early_rx.blocking_recv().unwrap(), Response::Value(None));
         assert_eq!(other_rx.blocking_recv().unwrap(), Response::IdConflict);
@@ -1339,7 +1439,7 @@ mod tests {
         assert_eq!(late_rx.blocking_recv().unwrap(), Response::Value(None));
         assert_eq!(metrics.applied.load(Ordering::Relaxed), 1);
         assert_eq!(metrics.executed.load(Ordering::Relaxed), 1);
-        tx.blocking_send(AppWork::Apply(Slot(0), Value::Command(c)))
+        tx.blocking_send(AppWork::Apply(Slot(0), Value::Command(c), None))
             .unwrap();
         assert!(thread.join().unwrap().is_err());
         assert_eq!(metrics.applied.load(Ordering::Relaxed), 1);
