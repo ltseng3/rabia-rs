@@ -1,0 +1,50 @@
+{
+  "name": "cloudlab-apt5-5-replicas",
+  "peer_port": 7000,
+  "client_port": 8000,
+  "replicas": [
+    0,
+    1,
+    2,
+    3,
+    4
+  ],
+  "clients": [
+    3,
+    4
+  ],
+  "controller_node_id": 4,
+  "ssh_user": "tsengle",
+  "nodes": [
+    {
+      "id": 0,
+      "ssh_host": "apt036.apt.emulab.net",
+      "tcp_ip": "auto",
+      "role": "replica"
+    },
+    {
+      "id": 1,
+      "ssh_host": "apt033.apt.emulab.net",
+      "tcp_ip": "auto",
+      "role": "replica"
+    },
+    {
+      "id": 2,
+      "ssh_host": "apt031.apt.emulab.net",
+      "tcp_ip": "auto",
+      "role": "replica"
+    },
+    {
+      "id": 3,
+      "ssh_host": "apt029.apt.emulab.net",
+      "tcp_ip": "auto",
+      "role": "both"
+    },
+    {
+      "id": 4,
+      "ssh_host": "apt030.apt.emulab.net",
+      "tcp_ip": "auto",
+      "role": "both"
+    }
+  ]
+}

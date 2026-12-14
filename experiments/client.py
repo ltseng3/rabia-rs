@@ -67,7 +67,8 @@ async def phase(cfg, sessions, seqs, rngs, begin, end, measure):
         error = None
         batch = cfg["transport_batch"]
         identity = cfg["offset"] + i + 1
-        address = cfg["addresses"][(identity - 1) % len(cfg["addresses"])]
+        target = cfg["targets"][i] if "targets" in cfg else (identity - 1) % len(cfg["addresses"])
+        address = cfg["addresses"][target]
         rng = rngs[i]
         while not stop.is_set() and time.monotonic_ns() < end:
             ops, frames = [], []

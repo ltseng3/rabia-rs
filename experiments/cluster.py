@@ -30,34 +30,43 @@ class Topology:
 
     @classmethod
     def load(cls, path: pathlib.Path) -> "Topology":
-        doc = json.loads(path.read_text())
+        return cls.from_doc(json.loads(path.read_text()))
+
+    @classmethod
+    def from_doc(cls, doc: dict) -> "Topology":
         nodes = tuple(Node(**entry) for entry in doc["nodes"])
         ids = [node.id for node in nodes]
-        if not nodes or len(ids) != len(set(ids)) or min(ids) < 1 or max(ids) > 255:
-            raise ValueError("node IDs must be distinct and in 1..255")
+        if not nodes or len(ids) != len(set(ids)) or min(ids) < 0 or max(ids) > 255:
+            raise ValueError("node IDs must be distinct and in 0..255")
         if len({n.ssh_host for n in nodes}) != len(nodes):
             raise ValueError("SSH hosts must be distinct")
-        if len({n.tcp_ip for n in nodes}) != len(nodes):
+        fixed_ips = [n.tcp_ip for n in nodes if n.tcp_ip != "auto"]
+        if len(set(fixed_ips)) != len(fixed_ips):
             raise ValueError("TCP IPs must be distinct")
         for n in nodes:
-            if ipaddress.ip_address(n.tcp_ip).version != 4:
+            if n.tcp_ip != "auto" and ipaddress.ip_address(n.tcp_ip).version != 4:
                 raise ValueError('IPv4 experiment addresses required')
-            if n.role not in ("replica", "client", "controller"):
+            if n.role not in ("replica", "client", "controller", "both"):
                 raise ValueError(f"bad role: {n.role}")
         replicas = tuple(doc["replicas"])
         clients = tuple(doc["clients"])
         if len(replicas) not in (3, 5) or len(replicas) % 2 == 0:
             raise ValueError("exactly 3 or 5 replicas required")
-        if (len(set(replicas + clients)) != len(replicas + clients)
+        if (len(set(replicas)) != len(replicas) or len(set(clients)) != len(clients)
                 or set(replicas + clients) != {n.id for n in nodes if n.role != 'controller'}):
-            raise ValueError("replicas/clients must partition the nodes")
+            raise ValueError("replicas/clients must cover active nodes without duplicate IDs")
         by_id = {n.id: n for n in nodes}
         for x in replicas:
-            if by_id[x].role != "replica":
+            if by_id[x].role not in ("replica", "both"):
                 raise ValueError("replica role mismatch")
         for x in clients:
-            if by_id[x].role != "client":
+            if by_id[x].role not in ("client", "both"):
                 raise ValueError("client role mismatch")
+        for n in nodes:
+            expected = ("both" if n.id in replicas and n.id in clients else
+                        "replica" if n.id in replicas else "client" if n.id in clients else "controller")
+            if n.role != expected:
+                raise ValueError("node role does not match membership")
         if len(clients) == 0:
             raise ValueError("at least one client required")
         controller_node_id = int(doc["controller_node_id"])
@@ -73,9 +82,11 @@ class Topology:
         return cls(nodes, replicas, clients, peer_port, client_port, controller_node_id, ssh_user)
 
     def active(self):
-        return tuple(self.by_id(i) for i in self.replicas + self.clients)
+        return tuple(self.by_id(i) for i in dict.fromkeys(self.replicas + self.clients))
 
     def config(self, cluster_id: int, seed: int) -> str:
+        if any(self.by_id(i).tcp_ip == "auto" for i in self.replicas):
+            raise ValueError("resolve IPoIB addresses before writing cluster config")
         return f"{cluster_id}\n{seed}\n" + "".join(
             f"{self.by_id(i).tcp_ip}:{self.peer_port} {self.by_id(i).tcp_ip}:{self.client_port}\n"
             for i in self.replicas)
@@ -159,6 +170,19 @@ class Remote:
             return
         subprocess.run(cmd, check=True, timeout=120)
 
+    def collect_tree(self, node: Node, remote_dir: str, destination: pathlib.Path) -> None:
+        """One bulk transfer per host, after the experiment sweep."""
+        destination.mkdir(parents=True, exist_ok=True)
+        if self._is_local(node):
+            shutil.copytree(remote_dir, destination, dirs_exist_ok=True)
+            return
+        cmd = ["rsync", "-az", "-e", shlex.join(["ssh", *self._ssh_options()]),
+               f"{self._target(node)}:{remote_dir}/", f"{destination}/"]
+        if self.dry_run:
+            print("DRY RUN:", shlex.join(cmd))
+            return
+        subprocess.run(cmd, check=True, timeout=300)
+
     def parallel(self, nodes: tuple[Node, ...], fn) -> None:
         with ThreadPoolExecutor(max_workers=max(1, len(nodes))) as pool:
             futures = {pool.submit(fn, n): n for n in nodes}
@@ -167,3 +191,19 @@ class Remote:
                     future.result()
                 except Exception as exc:
                     raise RuntimeError(f"node {node.id}: {exc}") from exc
+
+def discover_ipoib(interfaces):
+    """Require exactly one usable address on an InfiniBand link in 10.10.1/24."""
+    network = ipaddress.ip_network("10.10.1.0/24")
+    found = set()
+    for dev in interfaces:
+        if dev.get("link_type") != "infiniband" or "UP" not in dev.get("flags", []):
+            continue
+        for a in dev.get("addr_info", []):
+            if a.get("family") == "inet":
+                ip = ipaddress.ip_address(a["local"])
+                if ip in network and ip not in (network.network_address, network.broadcast_address):
+                    found.add(str(ip))
+    if len(found) != 1:
+        raise ValueError(f"expected exactly one UP IPoIB 10.10.1.x address, found {sorted(found)}; configure network or explicit tcp_ip")
+    return next(iter(found))
