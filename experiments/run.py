@@ -52,7 +52,7 @@ def cases(suite, topo):
     ]:
         integer(suite,key,lo,hi)
     keys = ("pipeline_lanes","consensus_workers","consensus_batches","transport_batches","total_clients")
-    for key, lo, hi in zip(keys, (1,1,1,0,len(topo.clients)), (64,64,32,64,4096)):
+    for key, lo, hi in zip(keys, (1,1,1,0,len(topo.clients)), (64,64,64,64,4096)):
         values = suite[key]
         if not isinstance(values,list) or not values or any(type(v) is not int or not lo<=v<=hi for v in values) or len(set(values))!=len(values):
             raise ValueError(f"{key} must be a nonempty distinct integer list in {lo}..{hi}")

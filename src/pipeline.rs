@@ -1,7 +1,7 @@
 //! Verified routing arithmetic and bounded decision reorder buffer.
 //! The buffer accepts already-authentic decisions; it does not establish
 //! consensus provenance or the distributed worker/channel refinement.
-use crate::rules::{Command, ExactEq, Value};
+use crate::rules::{Command, ExactEq, MAX_BATCH_TAIL, Value};
 use vstd::prelude::*;
 
 verus! {
@@ -49,13 +49,13 @@ pub fn join(lane:u16,round:u64,lanes:u16)->(r:Option<u64>)
 pub open spec fn idle_spec(c:Command,lane:u16)->bool {
     c.proxy==u16::MAX && c.proxy_sequence==lane && c.client==0 && c.sequence==0
     && c.operation==0 && c.key==0 && c.value==0
-    && forall|i:int|0<=i<31 ==> (#[trigger] c.tail@[i]).is_none()
+    && forall|i:int|0<=i<MAX_BATCH_TAIL as int ==> (#[trigger] c.tail@[i]).is_none()
 }
 pub fn idle_command(lane:u16)->(r:Command)
     ensures idle_spec(r,lane)
 {
     Command{client:0,sequence:0,proxy_sequence:lane as u64,proxy:u16::MAX,
-        operation:0,key:0,value:0,tail:[None;31]}
+        operation:0,key:0,value:0,tail:[None;MAX_BATCH_TAIL]}
 }
 
 pub fn is_idle(c:Command,lane:u16)->(r:bool)

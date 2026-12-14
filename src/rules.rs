@@ -4,7 +4,8 @@ use vstd::prelude::*;
 
 verus! {
 
-pub const MAX_BATCH:usize=32;
+pub const MAX_BATCH:usize=64;
+pub const MAX_BATCH_TAIL:usize=MAX_BATCH-1;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub struct BatchItem {
@@ -26,12 +27,12 @@ pub struct Command {
     pub operation:u8,
     pub key:u32,
     pub value:u64,
-    pub tail:[Option<BatchItem>;31],
+    pub tail:[Option<BatchItem>;MAX_BATCH_TAIL],
 }
 impl Command {
     /// Test fixture, never used by the production request admission path.
     pub fn sample(v:u64) -> Self {
-        Self {client:0,sequence:v,proxy_sequence:v,proxy:0,operation:1,key:0,value:v,tail:[None;31]}
+        Self {client:0,sequence:v,proxy_sequence:v,proxy:0,operation:1,key:0,value:v,tail:[None;MAX_BATCH_TAIL]}
     }
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -231,13 +232,13 @@ fn item_eq(a:Option<BatchItem>,b:Option<BatchItem>)->(r:bool)
         _=>false,
     }
 }
-fn tail_eq(a:&[Option<BatchItem>;31],b:&[Option<BatchItem>;31])->(r:bool)
+fn tail_eq(a:&[Option<BatchItem>;MAX_BATCH_TAIL],b:&[Option<BatchItem>;MAX_BATCH_TAIL])->(r:bool)
     ensures r==(*a==*b)
 {
     let mut i=0usize;
-    while i<31
-        invariant i<=31,forall|j:int|0<=j<i ==> #[trigger] a@[j]==b@[j]
-        decreases 31-i
+    while i<MAX_BATCH_TAIL
+        invariant i<=MAX_BATCH_TAIL,forall|j:int|0<=j<i ==> #[trigger] a@[j]==b@[j]
+        decreases MAX_BATCH_TAIL-i
     {
         if !item_eq(a[i],b[i]) {
             assert(a@[i as int]!=b@[i as int]);

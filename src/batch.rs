@@ -2,6 +2,7 @@
 //! to the entire batch. Every replica proposes the exact same batch bytes.
 use crate::kv::{Machine, Request, RequestId, Response};
 use crate::ledger::{command_from, first_request_of, request_of};
+use crate::rules::MAX_BATCH_TAIL;
 use crate::{BatchItem, Command, MAX_BATCH, PeerId, Value};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -42,7 +43,7 @@ pub fn requests(c: Command) -> Option<Vec<Request>> {
                     operation: e.operation,
                     key: e.key,
                     value: e.value,
-                    tail: [None; 31],
+                    tail: [None; MAX_BATCH_TAIL],
                     ..c
                 };
                 out.push(request_of(singleton)?);

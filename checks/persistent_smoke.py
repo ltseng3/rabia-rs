@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Persistent and batch sessions against real release/debug server processes."""
+import os
 import pathlib
 import socket
 import struct
@@ -53,8 +54,8 @@ def main():
         config = pathlib.Path(tmp)/"cluster.conf"
         config.write_text("987654\n42\n" + "".join(
             f"127.0.0.1:{ports[2*i]} 127.0.0.1:{ports[2*i+1]}\n" for i in range(3)))
-        import os
-        env = dict(os.environ, RABIA_PEER_BATCH="8", RABIA_CONSENSUS_BATCH="32", RABIA_STATS="1", RABIA_CLIENT_WORKERS="2", RABIA_PEER_WORKERS="2", RABIA_APP_WINDOW="1", RABIA_PIPELINE_LANES=os.environ.get("RABIA_PIPELINE_LANES","1"), RABIA_CONSENSUS_WORKERS=os.environ.get("RABIA_CONSENSUS_WORKERS","1"))
+        batch_size = os.environ.get("RABIA_CONSENSUS_BATCH", "32")
+        env = dict(os.environ, RABIA_PEER_BATCH="8", RABIA_CONSENSUS_BATCH=batch_size, RABIA_STATS="1", RABIA_CLIENT_WORKERS="2", RABIA_PEER_WORKERS="2", RABIA_APP_WINDOW="1", RABIA_PIPELINE_LANES=os.environ.get("RABIA_PIPELINE_LANES","1"), RABIA_CONSENSUS_WORKERS=os.environ.get("RABIA_CONSENSUS_WORKERS","1"))
         procs = [subprocess.Popen([SERVER,config,str(i)],env=env) for i in range(3)]
         try:
             def connect(i):
@@ -86,11 +87,20 @@ def main():
                 with connect(1) as oversized:
                     oversized.sendall(frame(struct.pack(">BH",6,65)))
                     assert oversized.recv(1)==b""
+                if batch_size == "64":
+                    writes = [req(6, i, 1, 10, i) for i in range(1, 65)]
+                    expected = [None, *range(1, 64)]
+                    assert group(a, writes) == expected
                 procs[0].kill()
                 procs[0].wait(timeout=5)
                 assert group(c,[req(3,4,1,7,101),req(3,5,0,8)])==[100,200]
                 b.sendall(req(2,3,0,7))
                 assert result(b)==101
+                if batch_size == "64":
+                    assert group(b, writes) == expected
+                    c.sendall(req(7, 1, 0, 10))
+                    assert result(c) == 64
+                    print("PASS: 64 ordered writes in one group and exact replay after a crash")
             assert all(p.poll() is None for p in procs[1:])
             print("PASS: persistent sessions, bounded client groups, peer write coalescing, malformed group rejection, retry and crash")
         finally:

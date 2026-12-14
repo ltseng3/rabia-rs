@@ -61,8 +61,8 @@ counts = [int(n) for n in os.environ['REPLICAS'].split()]
 batches = [int(b) for b in os.environ['BATCHES'].split()]
 peer_batch = int(os.environ['RABIA_PEER_BATCH'])
 consensus_batches = [int(b) for b in os.environ['CONSENSUS_BATCHES'].split()]
-if not consensus_batches or len(set(consensus_batches)) != len(consensus_batches) or any(not 1 <= b <= 32 for b in consensus_batches):
-    raise SystemExit('CONSENSUS_BATCHES must be distinct integers 1..32')
+if not consensus_batches or len(set(consensus_batches)) != len(consensus_batches) or any(not 1 <= b <= 64 for b in consensus_batches):
+    raise SystemExit('CONSENSUS_BATCHES must be distinct integers 1..64')
 if not batches or len(set(batches)) != len(batches) or any(b<0 or b>64 for b in batches) or not 1<=peer_batch<=64:
     raise SystemExit('BATCHES must be distinct integers 0..64; RABIA_PEER_BATCH 1..64')
 trials = int(os.environ['TRIALS'])

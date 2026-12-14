@@ -1,12 +1,14 @@
-# Rabia-RS — experimental sparse decision recovery (V7)
+# Rabia-RS — experimental 64-operation consensus batches (V8)
 
 Research implementation of Rabia's value-carrying Weak-MVC and in-memory state-machine replication. The original SOSP 2021 Rabia paper and [2024 errata](https://cs.nyu.edu/~apanda/classes/sp26/papers/rabia-errata.pdf) are the protocol references. V7 builds on V6 indexed application and parallel peer I/O. It retains out-of-window decisions and installs them in order as gaps close. Earlier branches remain available as baselines. **End-to-end verification and independent review remain open.**
 
 For a distributed run, follow the [CloudLab guide](docs/cloudlab.md). After collection, `python3 experiments/run.py` prints client and recovery metrics, packages the results in a `.tar.gz` archive, and prints its SHA-256 digest and an `scp` command to run on your local machine.
 
+V8 raises the consensus batch cap to 64 and uses peer protocol RB06. The [batching comparison](docs/cloudlab.md#compare-consensus-batches-of-32-and-64) pairs batches of 32 and 64 at each supported test lane count on the same build.
+
 ## Scope
 
-- Static odd n=2f+1, q=f+1, crash-stop, one active Weak-MVC instance per lane, immutable batches of 1–32 requests per nonempty proposal, all reads ordered.
+- Static odd n=2f+1, q=f+1, crash-stop, one active Weak-MVC instance per lane, immutable batches of 1–64 requests per nonempty proposal, all reads ordered.
 - Full inline value-carrying commands (client ID, sequence, proxy sequence, proxy ID, operation, u32 key, u64 value). The singleton request body is 39 bytes before framing; RB04 peer batches add a count and 29 bytes per additional request. No payload hashes or FINDRETURNVALUE. Larger payloads amplify communication; compact IDs require separate identity and availability proof.
 - Persistent TCP/Tokio on a private, trusted experiment network; no cryptographic peer or client authentication. Never expose to untrusted networks. A cluster ID, common coin seed, membership size, sender, recipient and configured source IP are checked at handshake; these checks do not establish authentication against malicious peers.
 - No disk durability, restarting crashed replicas, snapshots or reconfiguration. One new cluster identity per fresh deployment. No probabilistic liveness claim.

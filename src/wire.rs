@@ -1,11 +1,15 @@
 //! Canonical, bounded binary peer codec. Tested, not yet formally verified.
 //! Transport binds sender and cluster; decoded bytes alone are not authentic.
 use crate::request::request_of;
+use crate::rules::MAX_BATCH_TAIL;
 use crate::smr::PeerMessage;
 use crate::{BatchItem, Command, MAX_BATCH, Message, Phase, Slot, Value, Vote};
 
 pub const COMMAND_LEN: usize = 39;
-pub const MAX_FRAME: usize = 64 + 31 * 29;
+const BATCH_ITEM_LEN: usize = 29;
+// The largest fixed prefix is the known-vote header plus the batch head.
+pub const MAX_FRAME: usize = 64 + MAX_BATCH_TAIL * BATCH_ITEM_LEN;
+const _: () = assert!(MAX_BATCH <= u8::MAX as usize && MAX_FRAME <= u16::MAX as usize);
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DecodeError {
     Truncated,
@@ -125,7 +129,7 @@ impl Reader<'_> {
             operation: self.u8()?,
             key: u32::from_be_bytes(self.take()?),
             value: self.u64()?,
-            tail: [None; 31],
+            tail: [None; MAX_BATCH_TAIL],
         };
         request_of(c).ok_or(DecodeError::Invalid)?;
         Ok(c)

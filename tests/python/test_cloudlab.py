@@ -106,6 +106,25 @@ class TestFiveHost(unittest.TestCase):
         self.five=Topology.load(ROOT/"experiments/topologies/apt5_five.json")
         self.suite=json.loads((ROOT/"experiments/suites/quick.json").read_text())
 
+    def test_batch64_suite_compares_both_batches_at_each_lane_count(self):
+        suite = json.loads((ROOT/"experiments/suites/batch64.json").read_text())
+        for topo in (self.three, self.five):
+            with self.subTest(replicas=len(topo.replicas)):
+                plan = cases(suite, topo)
+                self.assertEqual(
+                    [(c["pipeline_lanes"], c["consensus_batch"]) for c in plan],
+                    [(32, 32), (32, 64), (64, 32), (64, 64)],
+                )
+                for case in plan:
+                    self.assertEqual(case["inflight"], 12_288)
+                    self.assertLessEqual(case["max_inflight_per_replica"], 4096)
+                    self.assertEqual(server_env(case)["RABIA_CONSENSUS_BATCH"],
+                                     str(case["consensus_batch"]))
+        with self.assertRaisesRegex(ValueError, "4096 waiters"):
+            cases(dict(suite, total_clients=[193]), self.three)
+        with self.assertRaisesRegex(ValueError, "consensus_batches"):
+            cases(dict(suite, consensus_batches=[65]), self.three)
+
     def test_exact_ssh_hosts_and_roles(self):
         self.assertEqual([n.ssh_host for n in self.five.nodes],[
             "apt036.apt.emulab.net","apt033.apt.emulab.net","apt031.apt.emulab.net",

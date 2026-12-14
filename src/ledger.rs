@@ -1,7 +1,7 @@
 //! Verified ordered log application. Historical snapshots are ghost-only.
 //! Decision authenticity is an obligation of the surrounding SMR engine.
 use crate::kv::{Applied, Cell, Machine, Operation, Request, RequestId, Response};
-use crate::rules::{Command, Value};
+use crate::rules::{Command, MAX_BATCH_TAIL, Value};
 use vstd::prelude::*;
 
 verus! {
@@ -31,7 +31,7 @@ pub fn first_request_of(c:Command)->(r:Option<Request>)
     Some(Request{id:RequestId{client:c.client,sequence:c.sequence},operation:op})
 }
 pub open spec fn singleton(c:Command)->bool {
-    forall|i:int|0<=i<31 ==> (#[trigger] c.tail@[i]).is_none()
+    forall|i:int|0<=i<MAX_BATCH_TAIL as int ==> (#[trigger] c.tail@[i]).is_none()
 }
 pub open spec fn request_spec(c:Command)->Option<Request> {
     if singleton(c) {first_request_spec(c)} else {None}
@@ -41,9 +41,9 @@ pub fn request_of(c:Command)->(r:Option<Request>)
     ensures r==request_spec(c)
 {
     let mut i=0usize;
-    while i<31
-        invariant i<=31,forall|j:int|0<=j<i ==> (#[trigger] c.tail@[j]).is_none()
-        decreases 31-i
+    while i<MAX_BATCH_TAIL
+        invariant i<=MAX_BATCH_TAIL,forall|j:int|0<=j<i ==> (#[trigger] c.tail@[j]).is_none()
+        decreases MAX_BATCH_TAIL-i
     {
         if c.tail[i].is_some() {return None;}
         i+=1;
@@ -58,7 +58,7 @@ pub fn command_from(r:Request,proxy:u16,proxy_sequence:u64)->(c:Command)
         Operation::Put{key,value}=>(1u8,key,value),
         Operation::Delete{key}=>(2u8,key,0u64),
     };
-    Command{client:r.id.client,sequence:r.id.sequence,proxy_sequence,proxy,operation,key,value,tail:[None;31]}
+    Command{client:r.id.client,sequence:r.id.sequence,proxy_sequence,proxy,operation,key,value,tail:[None;MAX_BATCH_TAIL]}
 }
 
 pub struct Snapshot {

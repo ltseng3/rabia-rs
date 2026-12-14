@@ -1,7 +1,7 @@
 use rabia_rs::request::{Operation, Request, RequestId, Response};
 use rabia_rs::smr::{Effect, Engine, Event, Limits, PeerMessage};
-use rabia_rs::wire::{MAX_FRAME, decode, encode};
-use rabia_rs::{Config, Message, PeerId, Phase, Slot, Value, Vote};
+use rabia_rs::wire::{COMMAND_LEN, MAX_FRAME, decode, encode};
+use rabia_rs::{Config, MAX_BATCH, Message, PeerId, Phase, Slot, Value, Vote};
 use std::collections::VecDeque;
 
 fn request(seq: u64, op: Operation) -> Request {
@@ -300,8 +300,40 @@ fn batch_is_one_slot_and_replay_is_per_request() {
 }
 
 #[test]
+fn full_batch_is_one_slot_and_catches_up_with_last_write_intact() {
+    let mut cluster = Cluster::new();
+    for node in &mut cluster.nodes {
+        assert!(node.set_batch_size(MAX_BATCH + 1).is_err());
+        node.set_batch_size(MAX_BATCH).unwrap();
+    }
+    cluster.dead = Some(2);
+    let last = MAX_BATCH as u64;
+    let requests = (1..=last)
+        .map(|value| request(value, Operation::Put { key: 7, value }))
+        .collect();
+    cluster.event(0, Event::ClientBatch(requests));
+    cluster.run();
+    assert_eq!(cluster.replies.len(), MAX_BATCH);
+    for (i, (_, id, response)) in cluster.replies.iter().enumerate() {
+        assert_eq!(id.sequence, i as u64 + 1);
+        assert_eq!(*response, Response::Value((i > 0).then_some(i as u64)));
+    }
+    assert!(cluster.nodes[2].log().is_empty());
+    cluster.dead = None;
+    cluster.event(2, Event::Tick);
+    cluster.run();
+    cluster.assert_prefix();
+    for node in &cluster.nodes {
+        assert_eq!(node.log().len(), 1);
+        assert_eq!(node.stats().new_requests, last);
+        assert_eq!(node.local_value(7), Some(last));
+    }
+    assert_eq!(cluster.nodes[2].stats().learned, 1);
+}
+
+#[test]
 fn full_batch_codec_rejects_truncation_and_preserves_tail() {
-    let reqs: Vec<_> = (0..32)
+    let mut reqs: Vec<_> = (0..MAX_BATCH as u64)
         .map(|i| {
             request(
                 i,
@@ -313,12 +345,26 @@ fn full_batch_codec_rejects_truncation_and_preserves_tail() {
         })
         .collect();
     let c = rabia_rs::batch::build(&reqs, PeerId(1), 0).unwrap();
-    let msg = PeerMessage::Decision {
+    assert_eq!(rabia_rs::batch::requests(c), Some(reqs.clone()));
+    reqs.push(reqs[0]);
+    assert!(rabia_rs::batch::build(&reqs, PeerId(1), 0).is_none());
+
+    let msg = PeerMessage::Consensus {
         slot: Slot(1),
-        value: Value::Command(c),
+        message: Message::Vote {
+            phase: Phase(2),
+            vote: Vote::Known(Value::Command(c)),
+        },
     };
-    let bytes = encode(msg);
+    let mut bytes = encode(msg);
+    assert!(bytes.len() <= MAX_FRAME);
     assert_eq!(decode(&bytes), Ok(msg));
-    assert_eq!(rabia_rs::batch::requests(c), Some(reqs));
     assert!(decode(&bytes[..bytes.len() - 1]).is_err());
+    // Type tag, slot, phase, known-vote tag, command tag, command head.
+    let count_index = 1 + 8 + 8 + 1 + 1 + COMMAND_LEN;
+    assert_eq!(bytes[count_index] as usize, MAX_BATCH);
+    for count in [0, MAX_BATCH as u8 + 1] {
+        bytes[count_index] = count;
+        assert_eq!(decode(&bytes), Err(rabia_rs::wire::DecodeError::Invalid));
+    }
 }

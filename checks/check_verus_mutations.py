@@ -57,6 +57,7 @@ CASES=[
     ("ledger_out_of_order","ledger.rs","if slot!=self.log.len() as u64 {return Commit::WrongSlot;}","if false {return Commit::WrongSlot;}"),
     ("wrong_request_tag","ledger.rs","Operation::Get{key}=>(0u8,key,0u64),","Operation::Get{key}=>(1u8,key,0u64),"),
     ("ignore_batch_tail","rules.rs","&& tail_eq(&self.tail,&other.tail)","&& true"),
+    ("ignore_last_batch_entry","rules.rs","while i<MAX_BATCH_TAIL","while i<MAX_BATCH_TAIL-1"),
     ("reverse_batch_execution","batch_apply.rs","let request=requests[i];","let request=requests[requests.len()-1-i];"),
     ("discard_batch_tail_at_singleton_ledger","ledger.rs","if c.tail[i].is_some() {return None;}","if false {return None;}"),
     ("application_skip_slot","batch_apply.rs","if slot!=self.next || slot==u64::MAX {return None;}","if slot==u64::MAX {return None;}"),

@@ -45,7 +45,22 @@ Longer concurrency/batching sweep (32/96/192 total clients, batch sizes 4/8/16/3
 
 Use --max-trials 1 for a first trial per count, --duration-seconds 5 and --warmup-seconds 2 for overrides. --repetitions overrides the suite. Copy/edit a suite JSON (an untracked /tmp file is fine) to change lanes, workers, CPU allocation, transport group, consensus batch, peer coalescing, key count, write percentage or time. The default server allocation of four cores still oversubscribes V6 scheduling domains; try more server cores separately. One Python event loop per client host. The harness checks maximum possible in-flight requests using the actual remote target assignments against the 4096 waiter bound. It skips incompatible worker/lane and consensus/transport batch combinations.
 
-Legacy topology JSON files for the previous eight-host reservation remain available with --topology; they are not defaults. The new apt5_three.json and apt5_five.json also support explicit selection via --topology (one replica count).
+### Compare consensus batches of 32 and 64
+
+Use the `dev/v8-batch64` branch and run from node4. All replicas in a run need the RB06 build. The peer handshake rejects older RB05 builds, which can decode up to 32 operations per decision. The controller deploys the same commit to every replica.
+
+```bash
+git fetch origin
+git switch dev/v8-batch64
+git pull --ff-only
+python3 experiments/run.py --replicas 3 --suite experiments/suites/batch64.json
+```
+
+The suite runs four five-second trials, one for each pairing of 32 and 64 consensus operations with 32 and 64 lanes. It uses four consensus workers, four server cores, 192 clients, and a 64-operation client group throughout. For each lane count, batch 32 splits each group into two consensus batches, and batch 64 puts the group into one. Compare throughput, p99, drain, and mean operations per nonempty slot (`sampled_r0_mean_batch` in the CSV) at the same lane count.
+
+The 32-lane, batch-32 result is the control on the new build. Comparing it with an earlier V7 build also changes the in-memory command layout. The 64-lane cases double the number of slots in the merge window because the suite holds the window at two rounds. They measure that lane configuration as a separate factor. With three replicas, this suite reaches the 4,096 waiter limit per replica. Use `--total-clients 96` for a lighter comparison or `--replicas 5` to run the same matrix on five replicas.
+
+Legacy topology JSON files are available with `--topology`. The two current topology files also support explicit selection of a single replica count.
 
 ## Lifecycle and metrics
 

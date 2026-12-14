@@ -43,6 +43,7 @@ jobs:
           python3 experiments/run.py --dry-run --setup
           python3 experiments/run.py --dry-run --smoke
           python3 experiments/run.py --dry-run --replicas 3 5 --max-trials 1
+          python3 experiments/run.py --dry-run --replicas 3 5 --suite experiments/suites/batch64.json
           python3 experiments/run.py --dry-run --topology experiments/topologies/apt8_five.json --max-trials 1
       - name: Test debug
         run: cargo test --locked
@@ -55,6 +56,7 @@ jobs:
           python3 checks/tcp_smoke.py
           python3 checks/persistent_smoke.py
           RABIA_PIPELINE_LANES=4 RABIA_CONSENSUS_WORKERS=2 python3 checks/persistent_smoke.py
+          RABIA_PIPELINE_LANES=64 RABIA_CONSENSUS_WORKERS=4 RABIA_CONSENSUS_BATCH=64 python3 checks/persistent_smoke.py
           RABIA_PIPELINE_LANES=4 RABIA_CONSENSUS_WORKERS=1 python3 checks/tcp_smoke.py
           python3 checks/pipeline_smoke.py
           python3 checks/recovery_smoke.py

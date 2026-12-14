@@ -30,7 +30,9 @@ const MAX_WAITERS: usize = 4096;
 const MAX_CLIENT_BATCH: usize = 64;
 const CLIENT_BATCH_TAG: u8 = 6;
 const IO_TIMEOUT: Duration = Duration::from_secs(10);
-const MAGIC: [u8; 4] = *b"RB05";
+// RB06 peers accept up to 64 operations in one decision. An RB05 peer
+// cannot decode such a decision, even though shorter frames keep their format.
+const MAGIC: [u8; 4] = *b"RB06";
 #[derive(Clone, Debug)]
 pub struct Node {
     pub peer: SocketAddr,
