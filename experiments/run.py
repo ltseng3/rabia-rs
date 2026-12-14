@@ -23,6 +23,7 @@ import uuid
 from concurrent.futures import ThreadPoolExecutor
 
 from cluster import Remote, Topology, discover_ipoib
+from bootstrap import TOOLCHAIN, bootstrap
 from metrics import summarize, protocol_samples, queue_drops
 from client import FMT, frame
 
@@ -238,7 +239,10 @@ def preflight(remote,topologies,suite,output):
                   "  s.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1)\n"
                   "  s.bind((sys.argv[1],int(port)))")
             remote.command(node,shlex.join(["python3","-c",code,node.tcp_ip,*map(str,ports)]))
-            info["rust"]=remote.command(node,"\"$HOME/.cargo/bin/rustc\" +1.99.1 --version && \"$HOME/.cargo/bin/cargo\" +1.99.1 --version")
+            try:
+                info["rust"]=remote.command(node,f"\"$HOME/.cargo/bin/rustc\" +{TOOLCHAIN} --version && \"$HOME/.cargo/bin/cargo\" +{TOOLCHAIN} --version")
+            except RuntimeError as exc:
+                raise RuntimeError(f"node {node.id}: pinned Rust {TOOLCHAIN} unavailable; run experiments/run.py --setup with the same topology; {exc}") from exc
         return node.id,info
     inventory=dict(parallel(nodes,check))
     if len({x["boot_id"] for x in inventory.values()})!=len(inventory):
@@ -466,6 +470,7 @@ def main():
     p.add_argument("--out",type=pathlib.Path)
     p.add_argument("--dry-run",action="store_true")
     p.add_argument("--preflight-only",action="store_true",help="discover addresses and validate all hosts without deploying")
+    p.add_argument("--setup",action="store_true",help="install missing Ubuntu/Debian packages and pinned Rust, run preflight, then exit")
     p.add_argument("--smoke",action="store_true")
     p.add_argument("--max-trials",type=int)
     p.add_argument("--repetitions",type=int)
@@ -474,6 +479,8 @@ def main():
     p.add_argument("--total-clients",type=int)
     p.add_argument("--clock-tolerance-ms",type=int,default=100)
     a=p.parse_args()
+    if a.setup and a.smoke:
+        p.error("--setup installs prerequisites only; run --smoke separately")
     paths=[a.topology] if a.topology else [ROOT/"experiments/topologies"/f"apt5_{'three' if n==3 else 'five'}.json" for n in dict.fromkeys(a.replicas or [3,5])]
     topologies=[Topology.load(path) for path in paths]
     if a.controller_node is not None:
@@ -496,6 +503,8 @@ def main():
     for t,cs in zip(topologies,plans):
         print(f"PLAN replicas={t.replicas} clients={t.clients} controller={t.controller_node_id} trials={len(cs)}",flush=True)
     if a.dry_run:
+        if a.setup:
+            print(f"SETUP PLAN (no SSH or installation): Rust {TOOLCHAIN} on replica hosts; missing system packages on active hosts/controller",flush=True)
         for case in plan: print(json.dumps(case),flush=True)
         return 0
     commit=subprocess.check_output(["git","rev-parse","HEAD"],cwd=ROOT,text=True).strip()
@@ -513,12 +522,27 @@ def main():
     print("PREFLIGHT",flush=True)
     topologies=resolve_topologies(remote,topologies)
     (output/"topology.json").write_text(json.dumps([dataclasses.asdict(t) for t in topologies],indent=2)+"\n")
+    if a.setup:
+        # Before sudo, validate every management-to-data mapping, including
+        # the local controller. No guess based on the machine hostname.
+        setup_nodes=tuple({n.id:n for t in topologies for n in t.nodes}.values())
+        def check_setup_host(n):
+            info=json.loads(remote.command(n,"ip -j address"))
+            if not any(a.get("family")=="inet" and a.get("local")==n.tcp_ip
+                       for dev in info if "UP" in dev.get("flags",[]) for a in dev.get("addr_info",[])):
+                raise ValueError(f"node {n.id}: {n.tcp_ip} not assigned to an UP interface; check controller/topology before setup")
+            return remote.command(n,"cat /proc/sys/kernel/random/boot_id").strip()
+        boots=parallel(setup_nodes,check_setup_host)
+        if len(set(boots))!=len(boots):
+            raise ValueError("topology maps multiple entries to the same machine")
+        print("SETUP missing prerequisites and pinned Rust",flush=True)
+        bootstrap(remote,topologies,output)
     inventory=preflight(remote,topologies,suite,output)
     nodes=tuple({n.id:n for t in topologies for n in t.active()}.values())
     replica_nodes=tuple({i:t.by_id(i) for t in topologies for i in t.replicas}.values())
     print("DATA NETWORK",json.dumps({n.id:{"ip":n.tcp_ip,"interface":inventory[n.id]["data_interface"],
         "link_type":inventory[n.id]["data_link_type"]} for n in nodes}),flush=True)
-    if a.preflight_only:
+    if a.preflight_only or a.setup:
         print("OUTPUT",output,flush=True)
         return 0
     # Deploy a committed source snapshot, never rsync credentials or
@@ -534,7 +558,7 @@ def main():
         parallel(nodes,lambda n:remote.deploy(n,source,remote_dir))
     print("BUILD",flush=True)
     def build(n):
-        command=f"cd {Q(remote_dir)} && \"$HOME/.cargo/bin/cargo\" +1.99.1 build --locked --release --bin rabia-server"
+        command=f"cd {Q(remote_dir)} && \"$HOME/.cargo/bin/cargo\" +{TOOLCHAIN} build --locked --release --bin rabia-server"
         log=remote.command(n,command+" 2>&1",timeout=900)
         (output/f"build-{n.id}.log").write_text(log)
         checksum=remote.command(n,"sha256sum "+Q(remote_dir+"/target/release/rabia-server")).split()[0]
