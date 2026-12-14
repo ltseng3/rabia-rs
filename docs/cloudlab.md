@@ -6,19 +6,19 @@ Adapted from the Python experiment workflow in [ltseng3/lock](https://github.com
 
 - Run from the Rabia checkout on **node4, apt030.apt.emulab.net**, by default. The controller uses local subprocesses on node4 and SSH to the other four public management hostnames. The default SSH user is tsengle. Set --controller-node to the actual node ID if running on another listed machine, and --identity if needed. Do not run from an unrelated machine with a local controller ID.
 - All active nodes need Linux, Python 3.11+, rsync, coreutils (timeout), util-linux (taskset/lscpu), iproute2 and working network connectivity. The controller needs git, tar, OpenSSH and rsync. Replica nodes need Rustup with Rust 1.99.1 and the linker/build dependencies required by cargo. Install these prerequisites before running; no privileged provisioning or SSH-key changes are performed by this harness. In particular older Ubuntu images may need a newer Python installation.
-- Rabia data traffic uses **TCP over IPoIB**, not RDMA verbs. The five-host topology sets tcp_ip to auto: on each host, the controller obtains ip -j address over SSH (locally for itself), requires exactly one IPv4 address in 10.10.1.0/24 on an UP InfiniBand link, checks that addresses/boot IDs are distinct, and verifies the selected source address for every peer/client route. No guessed mapping from node index to IP suffix, and no automatic address or interface reconfiguration. If discovery is ambiguous, configure the network or supply a topology with explicit validated addresses. ssh_host and tcp_ip are independent.
+- Rabia data traffic uses **TCP over the private experiment network**, not RDMA verbs. On the current reservation the user confirmed that 10.10.1.1–5 are assigned to Ethernet interfaces (enp3s0f0 on node0, enp5s0f0 on nodes1–4); the active InfiniBand mlx4_0/1 port is separate. The default topology files now use these explicit addresses. The controller validates that each address belongs to one UP interface, checks distinct addresses/boot IDs, and verifies source address and outgoing interface for each peer/client route. Preflight prints DATA NETWORK and records actual interface names/link types in inventory.json. Label these runs TCP/Ethernet, not IPoIB. For a separately configured IPoIB network, use a custom topology with explicit IPoIB addresses or tcp_ip set to auto (strict discovery on an UP InfiniBand link in 10.10.1.0/24). No automatic network reconfiguration. SSH and data addresses are independent.
 - The controller requires a clean tracked working tree (untracked result files are fine). It deploys an exact git archive of HEAD into a new /tmp/rabia-* directory on every active node, then builds release server binaries on replicas in parallel. It does not delete existing remote directories, install packages, or restart a crashed replica inside a trial. A custom --remote-dir must not exist on any active node. Builds happen once per invocation.
 - The default clock check uses three short SSH date samples per client and requires the tightest offset interval to be within 100 ms of the controller clock. Synchronize the experiment clocks (NTP/chrony) before running. Slow SSH or clock offsets can fail this check even when servers are healthy. --clock-tolerance-ms is configurable (recorded in the manifest as actual offset bounds); do not relax it silently for published measurements.
 
 ## Current five-machine reservation
 
-| CloudLab node | SSH host | Three-replica run | Five-replica run |
-|---|---|---|---|
-| node0 | apt036.apt.emulab.net | Replica 0 | Replica 0 |
-| node1 | apt033.apt.emulab.net | Replica 1 | Replica 1 |
-| node2 | apt031.apt.emulab.net | Replica 2 | Replica 2 |
-| node3 | apt029.apt.emulab.net | Client | Replica 3 + client |
-| node4 | apt030.apt.emulab.net | Controller + client | Controller + replica 4 + client |
+| CloudLab node | SSH host | Private data IP | Three-replica run | Five-replica run |
+|---|---|---|---|---|
+| node0 | apt036.apt.emulab.net | 10.10.1.1 | Replica 0 | Replica 0 |
+| node1 | apt033.apt.emulab.net | 10.10.1.2 | Replica 1 | Replica 1 |
+| node2 | apt031.apt.emulab.net | 10.10.1.3 | Replica 2 | Replica 2 |
+| node3 | apt029.apt.emulab.net | 10.10.1.4 | Client | Replica 3 + client |
+| node4 | apt030.apt.emulab.net | 10.10.1.5 | Controller + client | Controller + replica 4 + client |
 
 Both configurations use the same two client hosts, the same total logical client count and the same client CPU assignment within a combined run. With five machines there is no dedicated client-only host in the five-replica case. Four physical cores per replica plus one disjoint physical core per client host is the default; in a combined sweep both roles' CPU sets are reserved on nodes 3 and 4 even for the three-replica phase. This avoids pinning a client on a server core but not shared NIC/memory resource contention. Target assignment is deterministic least-loaded among nonlocal replica destinations, so measured client requests cross machines even when their host also runs a replica. Actual assignments and maximum inflight per replica are recorded.
 

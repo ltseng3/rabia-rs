@@ -201,12 +201,16 @@ def preflight(remote,topologies,suite,output):
     client_ids={i for t in topologies for i in t.clients}
     def check(node):
         ips=json.loads(remote.command(node,"ip -j address"))
-        if not any(a.get("local")==node.tcp_ip for dev in ips for a in dev.get("addr_info",[])):
-            raise ValueError(f"node {node.id}: {node.tcp_ip} not assigned locally (controller/SSH mapping?)")
+        matching=[dev for dev in ips if "UP" in dev.get("flags",[]) and
+                  any(a.get("family")=="inet" and a.get("local")==node.tcp_ip for a in dev.get("addr_info",[]))]
+        if len(matching)!=1:
+            raise ValueError(f"node {node.id}: {node.tcp_ip} must be assigned to exactly one UP interface (controller/SSH mapping?)")
+        interface=matching[0]
         info=dict(hostname=remote.command(node,"hostname").strip(),
                   boot_id=remote.command(node,"cat /proc/sys/kernel/random/boot_id").strip(),
                   cpu_info=remote.command(node,"lscpu"),uname=remote.command(node,"uname -a").strip(),
-                  interfaces=ips,tcp_ip=node.tcp_ip,ssh_host=node.ssh_host)
+                  interfaces=ips,tcp_ip=node.tcp_ip,ssh_host=node.ssh_host,
+                  data_interface=interface["ifname"],data_link_type=interface.get("link_type","unknown"))
         if node.id in replica_ids or node.id in client_ids:
             cores=physical_cores(remote,node)
             # Reserve the same physical client core(s) across the whole sweep.
@@ -223,8 +227,9 @@ def preflight(remote,topologies,suite,output):
             destinations={t.by_id(i).tcp_ip for t in topologies for i in t.replicas if i!=node.id}
             for dest in sorted(destinations):
                 route=json.loads(remote.command(node,"ip -j route get "+Q(dest)))
-                if route[0].get("prefsrc",route[0].get("src"))!=node.tcp_ip:
-                    raise ValueError(f"node {node.id}: wrong source address for {dest}")
+                if (route[0].get("prefsrc",route[0].get("src"))!=node.tcp_ip
+                        or route[0].get("dev")!=info["data_interface"]):
+                    raise ValueError(f"node {node.id}: wrong source/interface for {dest}: {route[0]}")
         if node.id in replica_ids:
             ports=sorted({p for t in topologies if node.id in t.replicas for p in (t.peer_port,t.client_port)})
             code=("import socket,sys\n"
@@ -511,7 +516,8 @@ def main():
     inventory=preflight(remote,topologies,suite,output)
     nodes=tuple({n.id:n for t in topologies for n in t.active()}.values())
     replica_nodes=tuple({i:t.by_id(i) for t in topologies for i in t.replicas}.values())
-    print("IPoIB",json.dumps({n.id:n.tcp_ip for n in nodes}),flush=True)
+    print("DATA NETWORK",json.dumps({n.id:{"ip":n.tcp_ip,"interface":inventory[n.id]["data_interface"],
+        "link_type":inventory[n.id]["data_link_type"]} for n in nodes}),flush=True)
     if a.preflight_only:
         print("OUTPUT",output,flush=True)
         return 0

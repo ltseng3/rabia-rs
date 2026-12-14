@@ -1,4 +1,5 @@
 import json
+import dataclasses
 import pathlib
 import subprocess
 import sys
@@ -115,7 +116,12 @@ class TestFiveHost(unittest.TestCase):
         self.assertEqual(len(self.five.active()),5)
         self.assertEqual(self.five.by_id(4).role,"both")
         self.assertEqual(self.five.controller_node_id,4)
-        with self.assertRaises(ValueError): self.five.config(1,2)
+        for t in (self.three,self.five):
+            self.assertEqual([n.tcp_ip for n in t.nodes],[f"10.10.1.{i}" for i in range(1,6)])
+            self.assertEqual(t.config(1,2).splitlines(),["1","2"]+[f"10.10.1.{i+1}:7000 10.10.1.{i+1}:8000" for i in t.replicas])
+        remote=mock.Mock()
+        self.assertEqual(resolve_topologies(remote,[self.three,self.five]),[self.three,self.five])
+        remote.command.assert_not_called()
 
     @staticmethod
     def interfaces(ip):
@@ -129,7 +135,9 @@ class TestFiveHost(unittest.TestCase):
             discover_ipoib(self.interfaces("10.10.1.27")+self.interfaces("10.10.1.28"))
         remote=mock.Mock()
         remote.command.side_effect=lambda n,cmd:json.dumps(self.interfaces(f"10.10.1.{25-n.id}"))
-        t3,t5=resolve_topologies(remote,[self.three,self.five])
+        auto=[dataclasses.replace(t,nodes=tuple(dataclasses.replace(n,tcp_ip="auto") for n in t.nodes)) for t in (self.three,self.five)]
+        with self.assertRaises(ValueError): auto[1].config(1,2)
+        t3,t5=resolve_topologies(remote,auto)
         self.assertEqual(remote.command.call_count,5)
         self.assertEqual(t3.by_id(0).tcp_ip,"10.10.1.25")
         self.assertEqual(t5.by_id(4).tcp_ip,"10.10.1.21")

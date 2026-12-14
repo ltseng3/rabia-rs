@@ -19,31 +19,31 @@
     {
       "id": 0,
       "ssh_host": "apt036.apt.emulab.net",
-      "tcp_ip": "auto",
+      "tcp_ip": "10.10.1.1",
       "role": "replica"
     },
     {
       "id": 1,
       "ssh_host": "apt033.apt.emulab.net",
-      "tcp_ip": "auto",
+      "tcp_ip": "10.10.1.2",
       "role": "replica"
     },
     {
       "id": 2,
       "ssh_host": "apt031.apt.emulab.net",
-      "tcp_ip": "auto",
+      "tcp_ip": "10.10.1.3",
       "role": "replica"
     },
     {
       "id": 3,
       "ssh_host": "apt029.apt.emulab.net",
-      "tcp_ip": "auto",
+      "tcp_ip": "10.10.1.4",
       "role": "both"
     },
     {
       "id": 4,
       "ssh_host": "apt030.apt.emulab.net",
-      "tcp_ip": "auto",
+      "tcp_ip": "10.10.1.5",
       "role": "both"
     }
   ]
