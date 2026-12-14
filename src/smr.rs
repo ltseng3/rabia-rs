@@ -1,7 +1,7 @@
 //! Single-owner, sans-I/O, one-active-slot SMR prototype.
 //! This module is tested but NOT yet mechanically refined to the V2 theorem.
 //! Peer messages must have authentic origin; process restart is forbidden.
-use crate::batch::{self, BatchLedger};
+use crate::batch::{self, BatchLedger, DecodedBatch};
 use crate::decided_log::DecidedLog;
 use crate::request::{Request, RequestId, Response};
 use crate::sparse_decisions::{Learn, SparseDecisions};
@@ -34,12 +34,12 @@ pub enum Effect {
     Broadcast(PeerMessage),
     Reply(RequestId, Response),
 }
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 #[allow(clippy::large_enum_variant)]
 pub(crate) enum OrderEffect {
     Send(PeerId, PeerMessage),
     Broadcast(PeerMessage),
-    Apply(Slot, Value),
+    Apply(Slot, Value, DecodedBatch),
     Lookup(Request),
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -81,6 +81,13 @@ impl Default for Limits {
     }
 }
 
+type BatchKey = (u64, u16);
+
+struct PendingBatch {
+    command: Command,
+    decoded: DecodedBatch,
+}
+
 /// The ordering owner has no KV state or application response cache.
 pub(crate) struct Orderer {
     config: Config,
@@ -88,8 +95,8 @@ pub(crate) struct Orderer {
     seed: u64,
     limits: Limits,
     proxy_seq: u64,
-    pending: BTreeMap<(u64, u16), Command>,
-    known: BTreeMap<(u64, u16), Command>,
+    pending: BTreeMap<BatchKey, PendingBatch>,
+    known: BTreeMap<BatchKey, Command>,
     log: DecidedLog,
     ordered: BTreeSet<RequestId>,
     batch_size: usize,
@@ -126,6 +133,9 @@ pub struct Stats {
     pub catchup_requests: u64,
     pub catchup_decisions: u64,
     pub idle: u64,
+    pub batch_decodes: u64,
+    pub batch_decode_reuses: u64,
+    pub pending_batches_examined: u64,
 }
 impl Orderer {
     pub fn set_batch_size(&mut self, size: usize) -> Result<(), Error> {
@@ -213,20 +223,36 @@ impl Orderer {
         }
         Ok(out)
     }
-    fn validate(&self, c: Command) -> Result<Vec<Request>, Error> {
+    fn validate(&mut self, c: Command) -> Result<DecodedBatch, Error> {
         if self.idle(c) {
-            return Ok(Vec::new());
+            return Ok(DecodedBatch::default());
         }
         if c.proxy >= self.config.replicas()
             || crate::pipeline::partition(c.proxy_sequence, c.proxy, self.lanes) != self.lane
         {
             return Err(Error::InvalidCommand);
         }
-        batch::requests(c).ok_or(Error::InvalidCommand)
+        if let Some(pending) = self.pending.get(&(c.proxy_sequence, c.proxy))
+            && pending.command == c
+        {
+            self.stats.batch_decode_reuses = self.stats.batch_decode_reuses.saturating_add(1);
+            return Ok(pending.decoded.clone());
+        }
+        self.stats.batch_decodes = self.stats.batch_decodes.saturating_add(1);
+        DecodedBatch::decode(c).ok_or(Error::InvalidCommand)
+    }
+    fn decode_value(&mut self, value: Value) -> Result<DecodedBatch, Error> {
+        match value {
+            Value::Empty => Ok(DecodedBatch::default()),
+            Value::Command(c) => self.validate(c),
+        }
     }
     fn remember(&mut self, c: Command) -> Result<(), Error> {
-        let requests = self.validate(c)?;
-        if self.idle(c) {
+        let decoded = self.validate(c)?;
+        self.remember_validated(c, decoded)
+    }
+    fn remember_validated(&mut self, c: Command, decoded: DecodedBatch) -> Result<(), Error> {
+        if decoded.as_slice().is_empty() {
             return Ok(());
         }
         let key = (c.proxy_sequence, c.proxy);
@@ -242,13 +268,22 @@ impl Orderer {
             }
             self.known.insert(key, c);
         }
-        if requests.iter().any(|r| !self.ordered.contains(&r.id))
-            && !self.pending.contains_key(&key)
+        if !self.pending.contains_key(&key)
+            && decoded
+                .as_slice()
+                .iter()
+                .any(|r| !self.ordered.contains(&r.id))
         {
             if self.pending.len() >= self.limits.max_pending {
                 return Err(Error::Capacity);
             }
-            self.pending.insert(key, c);
+            self.pending.insert(
+                key,
+                PendingBatch {
+                    command: c,
+                    decoded,
+                },
+            );
         }
         Ok(())
     }
@@ -280,6 +315,9 @@ impl Orderer {
                             return Ok(());
                         }
                         match message {
+                            Message::Proposal(c) if slot.0 >= self.next_slot().0 => {
+                                self.remember(c)?;
+                            }
                             Message::Proposal(c)
                             | Message::State {
                                 value: Value::Command(c),
@@ -302,9 +340,6 @@ impl Orderer {
                                 },
                             ));
                         } else {
-                            if let Message::Proposal(c) = message {
-                                self.remember(c)?;
-                            }
                             if slot == self.next_slot()
                                 && self.active.is_none()
                                 && let Message::Proposal(c) = message
@@ -325,15 +360,13 @@ impl Orderer {
                         if slot.0 >= self.limits.max_log as u64 {
                             return Err(Error::Capacity);
                         }
-                        if let Value::Command(c) = value {
-                            self.validate(c)?;
-                        }
+                        let decoded = self.decode_value(value)?;
                         if slot.0 < self.next_slot().0 {
                             if self.log.as_slice()[slot.0 as usize] != value {
                                 return Err(Error::ConflictingDecision);
                             }
                         } else if slot == self.next_slot() && slot.0 < self.ceiling {
-                            self.finish(value, true, out)?;
+                            self.finish(value, Some(decoded), true, out)?;
                         } else {
                             // Learning is independent of the active/merge window.
                             // Retain every valid position, without overwriting.
@@ -389,8 +422,10 @@ impl Orderer {
                     }));
                 }
                 // Re-disseminate a bounded prefix of pending requests.
-                for &c in self.pending.values().take(32) {
-                    out.push(OrderEffect::Broadcast(PeerMessage::Request(c)));
+                for pending in self.pending.values().take(32) {
+                    out.push(OrderEffect::Broadcast(PeerMessage::Request(
+                        pending.command,
+                    )));
                 }
             }
         }
@@ -438,7 +473,7 @@ impl Orderer {
         if let Some(c) = self
             .pending
             .first_key_value()
-            .map(|(_, v)| *v)
+            .map(|(_, v)| v.command)
             .or(fallback)
             .or(idle)
         {
@@ -490,7 +525,7 @@ impl Orderer {
                     } else {
                         self.stats.local_slow = self.stats.local_slow.saturating_add(1);
                     }
-                    self.finish(value, false, out)?;
+                    self.finish(value, None, false, out)?;
                 }
             }
         }
@@ -499,6 +534,7 @@ impl Orderer {
     fn finish(
         &mut self,
         value: Value,
+        validated: Option<DecodedBatch>,
         announce: bool,
         out: &mut Vec<OrderEffect>,
     ) -> Result<(), Error> {
@@ -517,28 +553,32 @@ impl Orderer {
         {
             return Err(Error::ConflictingDecision);
         }
+        let decoded = match validated {
+            Some(batch) => batch,
+            None => self.decode_value(value)?,
+        };
+        let requests = decoded.as_slice();
         if let Value::Command(c) = value {
-            self.remember(c)?;
-            let reqs = self.validate(c)?;
-            if reqs.is_empty() {
+            self.remember_validated(c, decoded.clone())?;
+        }
+        if requests.is_empty() {
+            self.stats.empty = self.stats.empty.saturating_add(1);
+            if matches!(value, Value::Command(_)) {
                 self.stats.idle = self.stats.idle.saturating_add(1);
-                self.stats.empty = self.stats.empty.saturating_add(1);
-            } else {
-                self.stats.nonempty = self.stats.nonempty.saturating_add(1);
-                self.stats.batch_entries =
-                    self.stats.batch_entries.saturating_add(reqs.len() as u64);
             }
         } else {
-            self.stats.empty = self.stats.empty.saturating_add(1);
+            self.stats.nonempty = self.stats.nonempty.saturating_add(1);
+            self.stats.batch_entries = self
+                .stats
+                .batch_entries
+                .saturating_add(requests.len() as u64);
         }
         // Mark ordering, not execution. The application owns the cache.
         let mut ids = BTreeSet::new();
-        if let Value::Command(c) = value {
-            for r in self.validate(c)? {
-                ids.insert(r.id);
-                if self.ordered.insert(r.id) {
-                    self.stats.new_requests = self.stats.new_requests.saturating_add(1);
-                }
+        for r in requests {
+            ids.insert(r.id);
+            if self.ordered.insert(r.id) {
+                self.stats.new_requests = self.stats.new_requests.saturating_add(1);
             }
         }
         if !self.log.append(slot.0, value) {
@@ -549,13 +589,17 @@ impl Orderer {
             self.stats.learned = self.stats.learned.saturating_add(1);
         }
         if !ids.is_empty() {
-            self.pending.retain(|_, c| {
-                let rs = batch::requests(*c).expect("validated pending batch");
+            self.stats.pending_batches_examined = self
+                .stats
+                .pending_batches_examined
+                .saturating_add(self.pending.len() as u64);
+            self.pending.retain(|_, pending| {
+                let rs = pending.decoded.as_slice();
                 !rs.iter().any(|r| ids.contains(&r.id))
                     || !rs.iter().all(|r| self.ordered.contains(&r.id))
             });
         }
-        out.push(OrderEffect::Apply(slot, value));
+        out.push(OrderEffect::Apply(slot, value, decoded));
         self.active = None;
         self.sent.clear();
         self.deferred.retain(|(_, s, _)| s.0 > slot.0);
@@ -572,7 +616,7 @@ impl Orderer {
                 return Ok(());
             }
             if let Some(v) = self.future.take(self.next_slot().0) {
-                self.finish(v, true, out)?;
+                self.finish(v, None, true, out)?;
                 continue;
             }
             if self.active.is_none() {
@@ -669,10 +713,10 @@ impl Engine {
             match e {
                 OrderEffect::Send(p, m) => out.push(Effect::Send(p, m)),
                 OrderEffect::Broadcast(m) => out.push(Effect::Broadcast(m)),
-                OrderEffect::Apply(slot, value) => {
+                OrderEffect::Apply(slot, value, decoded) => {
                     for (id, result) in self
                         .ledger
-                        .commit(slot.0, value)
+                        .commit_decoded(slot.0, value, decoded.as_slice())
                         .map_err(|_| Error::InvalidCommand)?
                     {
                         out.push(Effect::Reply(id, result));
@@ -700,6 +744,136 @@ fn coin(seed: u64, slot: Slot, phase: Phase) -> bool {
 #[cfg(test)]
 mod recovery_tests {
     use super::*;
+    use crate::request::Operation;
+
+    fn put(sequence: u64) -> Request {
+        Request {
+            id: RequestId {
+                client: 7,
+                sequence,
+            },
+            operation: Operation::Put {
+                key: 0,
+                value: sequence,
+            },
+        }
+    }
+
+    #[test]
+    fn overlapping_pending_batches_reuse_decodes_and_retire_only_when_covered() {
+        let mut o = Orderer::new(Config::new(3).unwrap(), PeerId(0), 1, Limits::default()).unwrap();
+        o.set_window(0, 0);
+        let (a, b, c, d) = (put(1), put(2), put(3), put(4));
+        let covered = batch::build(&[a], PeerId(1), 0).unwrap();
+        let overlapping = batch::build(&[a, b], PeerId(1), 1).unwrap();
+        let unrelated = batch::build(&[d], PeerId(1), 2).unwrap();
+        for command in [covered, overlapping, unrelated] {
+            o.step(Event::Peer(PeerId(1), PeerMessage::Request(command)))
+                .unwrap();
+        }
+        assert_eq!(o.stats().batch_decodes, 3);
+        let installed = batch::build(&[a, c], PeerId(2), 0).unwrap();
+        o.set_window(1, 0);
+        let effects = o
+            .step(Event::Peer(
+                PeerId(2),
+                PeerMessage::Decision {
+                    slot: Slot(0),
+                    value: Value::Command(installed),
+                },
+            ))
+            .unwrap();
+        assert!(effects.iter().any(|e| matches!(e,
+            OrderEffect::Apply(Slot(0), Value::Command(value), batch)
+                if *value == installed && batch.as_slice() == [a, c]
+        )));
+        assert_eq!(o.stats().batch_decodes, 4);
+        assert_eq!(o.stats().pending_batches_examined, 4);
+        assert_eq!(
+            o.pending.keys().copied().collect::<Vec<_>>(),
+            [(1, 1), (2, 1)]
+        );
+
+        o.set_window(2, 0);
+        let effects = o
+            .step(Event::Peer(
+                PeerId(1),
+                PeerMessage::Decision {
+                    slot: Slot(1),
+                    value: Value::Command(overlapping),
+                },
+            ))
+            .unwrap();
+        assert!(effects.iter().any(|e| matches!(e,
+            OrderEffect::Apply(Slot(1), Value::Command(c), batch)
+                if *c == overlapping && batch.as_slice() == [a, b]
+        )));
+        let stats = o.stats();
+        assert_eq!(stats.batch_decodes, 4);
+        assert_eq!(stats.batch_decode_reuses, 1);
+        assert_eq!(stats.pending_batches_examined, 6);
+        assert_eq!(stats.new_requests, 3);
+        assert_eq!(o.pending.keys().copied().collect::<Vec<_>>(), [(2, 1)]);
+    }
+
+    #[test]
+    fn a_cached_order_key_cannot_validate_a_different_payload() {
+        let config = Config::new(3).unwrap();
+        let good = batch::build(&[put(1)], PeerId(1), 0).unwrap();
+        let conflict = batch::build(&[put(2)], PeerId(1), 0).unwrap();
+        let malformed = Command {
+            operation: 255,
+            ..good
+        };
+        for (bad, expected) in [
+            (malformed, Error::InvalidCommand),
+            (conflict, Error::ConflictingOrder),
+        ] {
+            let mut o = Orderer::new(config, PeerId(0), 1, Limits::default()).unwrap();
+            o.set_window(0, 0);
+            o.step(Event::Peer(PeerId(1), PeerMessage::Request(good)))
+                .unwrap();
+            assert_eq!(
+                o.step(Event::Peer(PeerId(1), PeerMessage::Request(bad))),
+                Err(expected)
+            );
+            assert_eq!(o.stats().batch_decode_reuses, 0);
+        }
+    }
+
+    #[test]
+    fn formerly_future_command_is_decoded_as_it_drains_without_pending_metadata() {
+        let mut o = Orderer::new(Config::new(3).unwrap(), PeerId(0), 1, Limits::default()).unwrap();
+        o.set_window(2, 0);
+        let request = put(1);
+        let command = batch::build(&[request], PeerId(1), 0).unwrap();
+        let future = Event::Peer(
+            PeerId(1),
+            PeerMessage::Decision {
+                slot: Slot(1),
+                value: Value::Command(command),
+            },
+        );
+        assert!(o.step(future).unwrap().is_empty());
+        assert_eq!(o.stats().batch_decodes, 1);
+        assert_eq!(o.stats().future_buffered, 1);
+        let effects = o
+            .step(Event::Peer(
+                PeerId(1),
+                PeerMessage::Decision {
+                    slot: Slot(0),
+                    value: Value::Empty,
+                },
+            ))
+            .unwrap();
+        assert!(effects.iter().any(|e| matches!(e,
+            OrderEffect::Apply(Slot(1), Value::Command(c), batch)
+                if *c == command && batch.as_slice() == [request]
+        )));
+        assert_eq!(o.stats().batch_decodes, 2);
+        assert_eq!(o.stats().future_buffered, 0);
+        assert_eq!(o.log(), &[Value::Empty, Value::Command(command)]);
+    }
     #[test]
     fn learns_far_future_beyond_active_window_and_drains_in_order() {
         let mut o = Orderer::new(Config::new(3).unwrap(), PeerId(0), 1, Limits::default()).unwrap();
@@ -739,7 +913,7 @@ mod recovery_tests {
         let slots: Vec<_> = effects
             .iter()
             .filter_map(|e| match e {
-                OrderEffect::Apply(s, _) => Some(s.0),
+                OrderEffect::Apply(s, _, _) => Some(s.0),
                 _ => None,
             })
             .collect();

@@ -1,6 +1,7 @@
 //! Trusted Tokio I/O adapter. Only the Engine owns consensus/application state.
 //! Connection identity is checked against static configuration; this is NOT
 //! cryptographic authentication. Use only a private trusted experiment LAN.
+use crate::batch::DecodedBatch;
 use crate::batch_apply::OrderedMachine;
 use crate::pipeline::{self, Offer, Window};
 use crate::request::{Request, RequestId, Response};
@@ -392,16 +393,15 @@ struct PendingReply {
     _credit: Arc<OwnedSemaphorePermit>,
 }
 type Waiters = BTreeMap<RequestId, Vec<PendingReply>>;
-#[allow(clippy::large_enum_variant)]
 enum AppWork {
     Register(ClientGroup),
-    Apply(Slot, Value, Option<Instant>),
+    Apply(Slot, DecodedBatch, Option<Instant>),
     Tick,
 }
 enum ReplyWork {
     Register(ClientGroup),
     Applied {
-        requests: Vec<Request>,
+        requests: DecodedBatch,
         replies: Vec<(RequestId, Response)>,
         queued: Option<Instant>,
     },
@@ -493,22 +493,16 @@ fn application_loop(
                 group.queued = metrics.stamp();
                 ReplyWork::Register(group)
             }
-            AppWork::Apply(slot, value, queued) => {
+            AppWork::Apply(slot, requests, queued) => {
                 metrics.observe(Handoff::Apply, queued);
-                let requests = match value {
-                    Value::Empty => Vec::new(),
-                    Value::Command(c) => {
-                        crate::batch::requests(c).ok_or(invalid("invalid decided batch"))?
-                    }
-                };
                 let replies = app
-                    .apply(slot.0, &requests)
+                    .apply(slot.0, requests.as_slice())
                     .ok_or(invalid("application slot out of order"))?;
                 metrics.applied.store(app.next(), Ordering::Relaxed);
                 metrics
                     .executed
                     .store(app.completed_count() as u64, Ordering::Relaxed);
-                if requests.is_empty() {
+                if requests.as_slice().is_empty() {
                     continue;
                 }
                 ReplyWork::Applied {
@@ -554,10 +548,10 @@ fn reply_loop(mut rx: mpsc::Receiver<ReplyWork>, metrics: &Metrics) -> io::Resul
                 queued,
             } => {
                 metrics.observe(Handoff::Reply, queued);
-                if requests.len() != replies.len() {
+                if requests.as_slice().len() != replies.len() {
                     return Err(invalid("wrong apply reply count"));
                 }
-                for (applied, (id, response)) in requests.into_iter().zip(replies) {
+                for (&applied, (id, response)) in requests.as_slice().iter().zip(replies) {
                     if applied.id != id {
                         return Err(invalid("wrong apply reply ID"));
                     }
@@ -599,7 +593,7 @@ enum LaneWork {
 }
 #[allow(clippy::large_enum_variant)]
 enum MergeWork {
-    Decision(u64, Value, Option<Instant>),
+    Decision(u64, Value, DecodedBatch, Option<Instant>),
     Snapshot(u16, Stats),
 }
 #[derive(Default)]
@@ -798,11 +792,16 @@ impl LaneWorker {
             .ok_or(invalid("wrong lane worker"))?;
         for effect in owner.step(event).map_err(io::Error::other)? {
             match effect {
-                OrderEffect::Apply(slot, value) => {
+                OrderEffect::Apply(slot, value, decoded) => {
                     let global = pipeline::join(lane, slot.0, self.lanes)
                         .ok_or(invalid("global slot overflow"))?;
                     self.merge
-                        .blocking_send(MergeWork::Decision(global, value, self.metrics.stamp()))
+                        .blocking_send(MergeWork::Decision(
+                            global,
+                            value,
+                            decoded,
+                            self.metrics.stamp(),
+                        ))
                         .map_err(io::Error::other)?;
                 }
                 OrderEffect::Send(peer, m) => self
@@ -865,9 +864,43 @@ impl LaneWorker {
         Err(invalid("lane channel closed"))
     }
 }
+/// Pair the local decoded projection with the exact slot chosen by Window.
+/// The sidecar has the same capacity and modulo indexing as the value ring.
+struct MergeBuffer {
+    window: Window,
+    decoded: Vec<Option<(u64, DecodedBatch)>>,
+}
+impl MergeBuffer {
+    fn new(capacity: usize) -> Self {
+        Self {
+            window: Window::new(capacity),
+            decoded: vec![None; capacity],
+        }
+    }
+
+    fn offer(&mut self, slot: u64, value: Value, batch: DecodedBatch) -> io::Result<()> {
+        let index = (slot % self.decoded.len() as u64) as usize;
+        if self.decoded[index].is_some() || self.window.offer(slot, value) != Offer::Inserted {
+            return Err(invalid("duplicate/conflicting/outside decision from lane"));
+        }
+        self.decoded[index] = Some((slot, batch));
+        Ok(())
+    }
+
+    fn pop(&mut self) -> io::Result<Option<(u64, Value, DecodedBatch)>> {
+        let Some((slot, value)) = self.window.pop() else {
+            return Ok(None);
+        };
+        let index = (slot % self.decoded.len() as u64) as usize;
+        match self.decoded[index].take() {
+            Some((tag, batch)) if tag == slot => Ok(Some((slot, value, batch))),
+            _ => Err(invalid("missing decoded decision for merged slot")),
+        }
+    }
+}
 struct Merger {
     lanes: u16,
-    window: Window,
+    buffer: MergeBuffer,
     workers: LaneSenders,
     progress: Arc<Progress>,
     metrics: Arc<Metrics>,
@@ -892,14 +925,12 @@ impl Merger {
         };
         while let Some(work) = rx.blocking_recv() {
             match work {
-                MergeWork::Decision(slot, value, queued) => {
+                MergeWork::Decision(slot, value, batch, queued) => {
                     self.metrics.observe(Handoff::Decide, queued);
-                    if self.window.offer(slot, value) != Offer::Inserted {
-                        return Err(invalid("duplicate/conflicting/outside decision from lane"));
-                    }
+                    self.buffer.offer(slot, value, batch)?;
                     buffered += 1;
                     peak = peak.max(buffered);
-                    if slot != self.window.next() {
+                    if slot != self.buffer.window.next() {
                         out_of_order += 1;
                     }
                     let (lane, _) = pipeline::split(slot, self.lanes);
@@ -911,14 +942,17 @@ impl Merger {
                             changed = true;
                         }
                     }
-                    while let Some((s, v)) = self.window.pop() {
+                    while let Some((s, v, batch)) = self.buffer.pop()? {
                         let (lane, _) = pipeline::split(s, self.lanes);
                         if matches!(v,Value::Command(c) if pipeline::is_idle(c,lane)) {
                             idle += 1;
                         }
                         let v = pipeline::normalize(v, lane);
+                        if matches!(v, Value::Empty) != batch.as_slice().is_empty() {
+                            return Err(invalid("decoded decision disagrees with slot kind"));
+                        }
                         self.app
-                            .blocking_send(AppWork::Apply(Slot(s), v, self.metrics.stamp()))
+                            .blocking_send(AppWork::Apply(Slot(s), batch, self.metrics.stamp()))
                             .map_err(io::Error::other)?;
                         buffered -= 1;
                         self.progress.merged.store(s + 1, Ordering::Release);
@@ -951,7 +985,7 @@ impl Merger {
                         let merged = self.progress.merged.load(Ordering::Relaxed);
                         let applied = self.metrics.applied.load(Ordering::Relaxed);
                         eprintln!(
-                            "rabia_stats replica={} installed={} nonempty={} empty={} batch_entries={} new_requests={} local_decisions={} local_fast={} local_slow={} local_phases={} coin_requests={} learned={} applied={} executed={} merged={} buffered={} peak_buffered={} out_of_order={} idle={} lanes={} future_buffered={} catchup_requests={} catchup_decisions={} ingress_waits={} outbound_drops={} admitted_ops={} rejected_ops={} reserved_ops={} pending_batches={} submitted_batches={} submitted_ops={} full_batches={} batch_oldest_ns={}{}",
+                            "rabia_stats replica={} installed={} nonempty={} empty={} batch_entries={} new_requests={} local_decisions={} local_fast={} local_slow={} local_phases={} coin_requests={} learned={} applied={} executed={} merged={} buffered={} peak_buffered={} out_of_order={} idle={} lanes={} future_buffered={} catchup_requests={} catchup_decisions={} ingress_waits={} outbound_drops={} admitted_ops={} rejected_ops={} reserved_ops={} pending_batches={} submitted_batches={} submitted_ops={} full_batches={} batch_oldest_ns={} batch_decodes={} batch_decode_reuses={} pending_batches_examined={}{}",
                             self.own.0,
                             sum(|s| s.installed),
                             sum(|s| s.nonempty),
@@ -985,6 +1019,9 @@ impl Merger {
                             self.metrics.submitted_ops.load(Ordering::Relaxed),
                             self.metrics.full_batches.load(Ordering::Relaxed),
                             self.metrics.batch_oldest_ns.load(Ordering::Relaxed),
+                            sum(|s| s.batch_decodes),
+                            sum(|s| s.batch_decode_reuses),
+                            sum(|s| s.pending_batches_examined),
                             self.metrics.profile_fields(),
                         );
                         last = std::time::Instant::now();
@@ -1250,7 +1287,7 @@ pub async fn serve(mut c: Cluster, own: PeerId) -> io::Result<()> {
     })?;
     let merger = Merger {
         lanes,
-        window: Window::new(window),
+        buffer: MergeBuffer::new(window),
         workers: workers.clone(),
         progress,
         metrics: metrics.clone(),
@@ -1345,6 +1382,27 @@ mod tests {
     }
 
     #[test]
+    fn merge_pairs_decoded_requests_with_the_exact_slot_across_gaps_and_wrap() {
+        let mut merge = MergeBuffer::new(2);
+        let a = test_request(1);
+        let b = test_request(2);
+        let ac = crate::batch::build(&[a], PeerId(0), 0).unwrap();
+        let bc = crate::batch::build(&[b], PeerId(0), 1).unwrap();
+        let a_batch = DecodedBatch::decode(ac).unwrap();
+        let b_batch = DecodedBatch::decode(bc).unwrap();
+        merge.offer(1, Value::Command(ac), a_batch.clone()).unwrap();
+        assert!(merge.pop().unwrap().is_none());
+        assert!(merge.offer(1, Value::Command(bc), b_batch.clone()).is_err());
+        assert!(merge.offer(2, Value::Command(bc), b_batch.clone()).is_err());
+        let empty = DecodedBatch::default();
+        merge.offer(0, Value::Empty, empty.clone()).unwrap();
+        assert_eq!(merge.pop().unwrap(), Some((0, Value::Empty, empty)));
+        merge.offer(2, Value::Command(bc), b_batch.clone()).unwrap();
+        assert_eq!(merge.pop().unwrap(), Some((1, Value::Command(ac), a_batch)));
+        assert_eq!(merge.pop().unwrap(), Some((2, Value::Command(bc), b_batch)));
+    }
+
+    #[test]
     fn handoff_metrics_are_opt_in_and_count_only_stamped_work() {
         let plain = Metrics::default();
         assert!(plain.stamp().is_none());
@@ -1400,8 +1458,9 @@ mod tests {
         );
         assert!(accepted.try_recv().is_err());
 
-        let value = Value::Command(crate::batch::build(&requests, PeerId(0), 0).unwrap());
-        app.blocking_send(AppWork::Apply(Slot(0), value, None))
+        let command = crate::batch::build(&requests, PeerId(0), 0).unwrap();
+        let decoded = DecodedBatch::decode(command).unwrap();
+        app.blocking_send(AppWork::Apply(Slot(0), decoded, None))
             .unwrap();
         drop(app);
         assert!(thread.join().unwrap().is_err());
@@ -1526,16 +1585,24 @@ mod tests {
             Err(oneshot::error::TryRecvError::Empty)
         ));
         let c = crate::batch::build(&[put, conflict], PeerId(0), 0).unwrap();
-        tx.blocking_send(AppWork::Apply(Slot(0), Value::Command(c), None))
-            .unwrap();
+        tx.blocking_send(AppWork::Apply(
+            Slot(0),
+            DecodedBatch::decode(c).unwrap(),
+            None,
+        ))
+        .unwrap();
         let (late, late_rx) = oneshot::channel();
         let (late_conflict, late_conflict_rx) = oneshot::channel();
         tx.blocking_send(register(vec![(put, late), (conflict, late_conflict)]))
             .unwrap();
-        tx.blocking_send(AppWork::Apply(Slot(1), Value::Empty, None))
+        tx.blocking_send(AppWork::Apply(Slot(1), DecodedBatch::default(), None))
             .unwrap();
-        tx.blocking_send(AppWork::Apply(Slot(0), Value::Command(c), None))
-            .unwrap();
+        tx.blocking_send(AppWork::Apply(
+            Slot(0),
+            DecodedBatch::decode(c).unwrap(),
+            None,
+        ))
+        .unwrap();
         assert_eq!(
             thread.join().unwrap().unwrap_err().to_string(),
             "application slot out of order"

@@ -4,6 +4,7 @@ use crate::kv::{Machine, Request, RequestId, Response};
 use crate::ledger::{command_from, first_request_of, request_of};
 use crate::rules::MAX_BATCH_TAIL;
 use crate::{BatchItem, Command, MAX_BATCH, PeerId, Value};
+use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum BatchError {
@@ -57,6 +58,21 @@ pub fn len(c: &Command) -> usize {
     1 + c.tail.iter().take_while(|e| e.is_some()).count()
 }
 
+/// Local projection of a validated command, shared only while work is live.
+/// Empty slots carry no allocation.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) struct DecodedBatch(Option<Arc<Vec<Request>>>);
+
+impl DecodedBatch {
+    pub(crate) fn decode(command: Command) -> Option<Self> {
+        requests(command).map(|requests| Self(Some(Arc::new(requests))))
+    }
+
+    pub(crate) fn as_slice(&self) -> &[Request] {
+        self.0.as_deref().map_or(&[], Vec::as_slice)
+    }
+}
+
 /// Experimental batch-level composition. The actual per-request Machine
 /// is verified; this wrapper's batch-level refinement remains open.
 #[derive(Default)]
@@ -94,11 +110,24 @@ impl BatchLedger {
         if slot != self.log.len() as u64 {
             return Err(BatchError::WrongSlot);
         }
-        let mut replies = Vec::new();
-        if let Value::Command(c) = value {
-            let requests = requests(c).ok_or(BatchError::Invalid)?;
-            replies = crate::batch_apply::execute_requests(&mut self.machine, &requests);
+        let requests = match value {
+            Value::Empty => Vec::new(),
+            Value::Command(c) => requests(c).ok_or(BatchError::Invalid)?,
+        };
+        self.commit_decoded(slot, value, &requests)
+    }
+
+    /// The ordering adapter pairs this slice with the original decided value.
+    pub(crate) fn commit_decoded(
+        &mut self,
+        slot: u64,
+        value: Value,
+        requests: &[Request],
+    ) -> Result<Vec<(RequestId, Response)>, BatchError> {
+        if slot != self.log.len() as u64 {
+            return Err(BatchError::WrongSlot);
         }
+        let replies = crate::batch_apply::execute_requests(&mut self.machine, requests);
         self.log.push(value);
         Ok(replies)
     }
