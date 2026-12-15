@@ -49,6 +49,7 @@ def cases(suite, topo):
     suite.setdefault("batch_wait_us", [0])
     suite.setdefault("batch_spreader", [0])
     suite.setdefault("idle_grace_us", [0])
+    suite.setdefault("idle_proposals", [1])
     suite.setdefault("offered_ops_s", [0])
     suite.setdefault("send_lag_us", 5000)
     suite.setdefault("profile", False)
@@ -66,16 +67,19 @@ def cases(suite, topo):
         integer(suite,key,lo,hi)
     keys = ("pipeline_lanes","consensus_workers","consensus_batches","transport_batches",
             "total_clients","batch_wait_us","offered_ops_s","batch_spreader")
-    for key, lo, hi in zip((*keys, "idle_grace_us"), (1,1,1,0,len(topo.clients),0,0,0,0),
-                           (64,64,64,64,4096,100000,MAX_OFFERED_OPS_S,1,100000), strict=True):
+    for key, lo, hi in zip((*keys, "idle_grace_us", "idle_proposals"), (1,1,1,0,len(topo.clients),0,0,0,0,0),
+                           (64,64,64,64,4096,100000,MAX_OFFERED_OPS_S,1,100000,1), strict=True):
         values = suite[key]
         if not isinstance(values,list) or not values or any(type(v) is not int or not lo<=v<=hi for v in values) or len(set(values))!=len(values):
             raise ValueError(f"{key} must be a nonempty distinct integer list in {lo}..{hi}")
     if any(suite["offered_ops_s"]) and 0 in suite["transport_batches"]:
         raise ValueError("open-loop runs require persistent transport groups of size 1..64")
     out=[]
-    for lanes,workers,cb,batch,clients,wait,rate,spreader,repeat,delay in itertools.product(
-        *(suite[k] for k in keys), range(suite["repetitions"]), suite["idle_grace_us"]):
+    modes = suite["idle_proposals"]
+    paired_modes = [(repeat, mode) for repeat in range(suite["repetitions"])
+                    for mode in (modes if repeat % 2 == 0 else reversed(modes))]
+    for lanes,workers,cb,batch,clients,wait,rate,spreader,(repeat,mode),delay in itertools.product(
+        *(suite[k] for k in keys), paired_modes, suite["idle_grace_us"]):
         if workers>lanes:
             continue
         targets=target_plan(topo,clients)
@@ -83,7 +87,8 @@ def cases(suite, topo):
         out.append(dict(replicas=len(topo.replicas),client_hosts=len(topo.clients),
             pipeline_lanes=lanes,consensus_workers=workers,consensus_batch=cb,
             transport_batch=batch,total_clients=clients,inflight=clients*max(1,batch),
-            batch_wait_us=wait,offered_ops_s=rate,batch_spreader=spreader,idle_grace_us=delay,repeat=repeat,max_inflight_per_replica=max(loads)*max(1,batch),**{k:suite[k] for k in (
+            batch_wait_us=wait,offered_ops_s=rate,batch_spreader=spreader,idle_grace_us=delay,idle_proposals=mode,
+            repeat=repeat,max_inflight_per_replica=max(loads)*max(1,batch),**{k:suite[k] for k in (
                 "server_cores","client_cores","client_workers","peer_workers","peer_batch",
                 "pipeline_rounds","app_window","queue_capacity","admission_operations","client_connections",
                 "keys","write_pct","warmup_seconds","send_lag_us",
@@ -127,6 +132,7 @@ def server_env(case):
         ("BATCH_WAIT_US","batch_wait_us"))} | {"RABIA_STATS":"1"}
     settings["RABIA_BATCH_SPREADER"] = str(case.get("batch_spreader", 0))
     settings["RABIA_IDLE_GRACE_US"] = str(case.get("idle_grace_us", 0))
+    settings["RABIA_IDLE_PROPOSALS"] = str(case.get("idle_proposals", 1))
     if case.get("profile"):
         settings["RABIA_PROFILE"] = "1"
     return settings
@@ -321,6 +327,8 @@ def run_case(remote,topo,case,remote_dir,output,inventory,tolerance):
         name += "-spreader"
     if case.get("idle_grace_us"):
         name += f"-grace{case['idle_grace_us']}"
+    if not case.get("idle_proposals", 1):
+        name += "-no-idle"
     result_dir=output/name
     result_dir.mkdir()
     folder=remote_dir+"/runs/"+trial_id
@@ -646,6 +654,7 @@ def main():
     fields=list(plan[0])+["status","completed","ops_per_second","p50_ms","p95_ms","p99_ms","late","reads","writes",
                          "min_client_ops_s","max_client_ops_s","max_client_cpu_seconds","max_start_late_ms","max_drain_ms","reported_drops","sampled_r0_slots","sampled_r0_empty_pct",
                          "sampled_r0_mean_batch","sampled_r0_local_fast_pct","sampled_r0_peak_buffered",
+                         "sampled_r0_idle_pct","sampled_r0_mvc_empty_pct","sampled_r0_demand_gap",
                          "scheduled_ops_s","sent_ops_s","sent_groups_s","rejected_ops_s","unsent","unknown",
                          "pool_missed","pacing_missed","pre_send_failed","max_client_worker_cpu_seconds",
                          "max_dispatch_lag_ms","rejected","sampled_batch_size","sampled_batch_oldest_ms",

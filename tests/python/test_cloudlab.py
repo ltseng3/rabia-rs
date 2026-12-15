@@ -86,6 +86,18 @@ class TestExperiments(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "idle_grace_us"):
             cases(dict(suite, idle_grace_us=[-1]), self.topo)
 
+    def test_idle_proposal_suite_counterbalances_pairs(self):
+        suite = json.loads((ROOT / "experiments/suites/no-idle-proposals.json").read_text())
+        plan = cases(suite, self.topo)
+        self.assertEqual([(c["repeat"], c["idle_proposals"]) for c in plan],
+                         [(0, 1), (0, 0), (1, 0), (1, 1)])
+        for a, b in zip(plan[::2], plan[1::2], strict=True):
+            self.assertEqual(dict(a, idle_proposals=b["idle_proposals"]), b)
+        for case in plan:
+            self.assertEqual(server_env(case)["RABIA_IDLE_PROPOSALS"], str(case["idle_proposals"]))
+        with self.assertRaisesRegex(ValueError, "idle_proposals"):
+            cases(dict(suite, idle_proposals=[2]), self.topo)
+
     def test_pooled_histogram(self):
         case=cases(self.suite,self.topo)[0]
         def record(n,h):

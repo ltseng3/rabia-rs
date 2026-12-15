@@ -6,6 +6,24 @@ For a distributed run, follow the [CloudLab guide](docs/cloudlab.md). After coll
 
 V8 raised the consensus batch cap to 64 and used peer protocol RB06. The [batching comparison](docs/cloudlab.md#compare-consensus-batches-of-32-and-64) pairs batches of 32 and 64 at each supported test lane count on the same build.
 
+## Experiment without explicit idle proposals
+
+Set `RABIA_IDLE_PROPOSALS=0` on every replica to suppress explicit idle-marker proposals in the partitioned TCP runtime. The default `1` preserves the existing policy. A lane can still join with a real peer proposal, order a ready batch, or install a learned decision. Weak-MVC can still decide `Empty` when real proposals disagree. The idle grace timer is inactive when explicit idle proposals are disabled. The RB08 handshake checks the proposal mode using an extra bit in the existing byte. Replicas with different modes reject one another's handshake. The enabled setting retains the previous wire encoding.
+
+**Progress can halt with every replica healthy.** For example, if lane 2 decides `[A]` while lanes 0 and 1 have no proposals, the global merge waits at slot 0. `[A]` can execute and reply only once decisions fill those earlier slots. The merge stall can exhaust the pipeline window and in-flight client pool. The recovery path can fetch an existing decision, and an unresolved lane still needs a real proposal. The experiment keeps routing, window bounds, and ordered application in place, so it measures that stall as part of the result.
+
+The CloudLab suite holds the spreader on and idle grace at zero. It compares both settings twice, reversing their order in the second pair. It uses 20 lanes, two rounds, 192 connections, batch and group size 64, and 1.3M offered ops/s. Each trial measures one ten-second open-loop phase after the readiness probes. There is no warmup phase because an unfilled slot could block its drain and prevent measurement from starting. At the end of measurement, requests with a timed-out response count as unknown. Latency percentiles cover completed responses. The harness archives the data for both arms and prints the `scp` download command.
+
+```bash
+python3 experiments/run.py --replicas 3 --suite experiments/suites/no-idle-proposals.json
+```
+
+The `Slot progress` table separates explicit-idle decisions from Weak-MVC empty decisions. `Demand gap` is the distance from the merged prefix to the highest observed nonempty decision, in slots. `Peak buffered` counts decisions buffered at the merger. The table uses replica 0 cumulative counters. Compare these with delivered and completed ops/s, unknown outcomes, and p99. A flat `merged` counter in the raw samples alongside a sustained demand gap shows where the merge stopped advancing.
+
+### No-idle verification
+
+Rust 1.99.1 passed 62 tests in debug and release, rustfmt, and Clippy with warnings denied. The 54 Python tests and the four-trial dry run passed. The tests cover the local and peer idle paths, deferred real join, learned empty decisions, and handshake rejection of mixed settings. `python3 checks/pipeline_smoke.py --no-idle` verified over TCP that a real gap holds later replies until earlier lanes receive real work, with the spreader both enabled and disabled. The existing localhost crash, recovery, and admission checks passed with the default policy. The SMT checks returned all 26 expected results before and after the change, the eight existing Verus proof roots passed, and all 37 proof mutations were rejected. The new liveness trade-off is covered by executable tests. CloudLab performance and end-to-end refinement remain open.
+
 ## Idle proposal grace
 
 Set `RABIA_IDLE_GRACE_US` to a duration in microseconds from `0` to `100000`. The default is `0`. A positive value takes effect only with `RABIA_BATCH_SPREADER=1` on the TCP runtime's partitioned consensus path. Use the same value on every replica for an experiment. The peer wire format, readiness quorum, Weak-MVC rules, pipeline window, and application order are unchanged.

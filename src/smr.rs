@@ -189,6 +189,7 @@ pub(crate) struct Orderer {
     lanes: u16,
     ceiling: u64,
     demand: u64,
+    idle_proposals: bool,
     idle_grace: Duration,
     // A wait belongs to next_slot(). Starting or installing that slot clears it.
     idle_wait: Option<IdleWait>,
@@ -259,6 +260,11 @@ impl Orderer {
         self.idle_grace = grace;
     }
 
+    pub(crate) fn configure_idle_proposals(&mut self, enabled: bool) {
+        assert!(self.log.is_empty() && self.active.is_none() && self.idle_wait.is_none());
+        self.idle_proposals = enabled;
+    }
+
     pub(crate) fn idle_deadline(&self) -> Option<Instant> {
         self.idle_wait.as_ref().map(|wait| wait.deadline)
     }
@@ -319,6 +325,7 @@ impl Orderer {
             lanes: 1,
             ceiling: u64::MAX,
             demand: 0,
+            idle_proposals: true,
             idle_grace: Duration::ZERO,
             idle_wait: None,
         })
@@ -858,7 +865,7 @@ impl Orderer {
         if self.active.is_some() || self.next_slot().0 >= self.ceiling {
             return Ok(());
         }
-        let idle = if self.lanes > 1 && self.next_slot().0 < self.demand {
+        let idle = if self.idle_proposals && self.lanes > 1 && self.next_slot().0 < self.demand {
             Some(crate::pipeline::idle_command(self.lane))
         } else {
             None
@@ -867,7 +874,7 @@ impl Orderer {
             .pending
             .first_key_value()
             .map(|(_, v)| v.command)
-            .or(fallback)
+            .or(fallback.filter(|&c| self.idle_proposals || !self.idle(c)))
             .or(idle)
         {
             let idle = self.idle(c);
@@ -1087,6 +1094,7 @@ impl Orderer {
                 let fallback = self.deferred.iter().find_map(|(_, s, m)| {
                     if *s == self.next_slot()
                         && let Message::Proposal(c) = m
+                        && (self.idle_proposals || !self.idle(*c))
                     {
                         Some(*c)
                     } else {
@@ -1329,6 +1337,85 @@ mod recovery_tests {
         o.configure_idle_grace(Duration::from_micros(50));
         o.set_window(4, 0);
         o
+    }
+
+    #[test]
+    fn disabled_idle_proposals_wait_for_a_real_batch() {
+        let mut o = grace_orderer();
+        o.configure_idle_proposals(false);
+        o.set_window(4, 1);
+        let marker = crate::pipeline::idle_command(0);
+        assert!(o.step(Event::Wake).unwrap().is_empty());
+        assert!(
+            remote(
+                &mut o,
+                2,
+                PeerMessage::Consensus {
+                    slot: Slot(0),
+                    message: Message::Proposal(marker),
+                },
+            )
+            .is_empty()
+        );
+        assert_eq!(o.next_slot(), Slot(0));
+
+        let (key, command) = spreader_test_batch(0);
+        remote(&mut o, 0, PeerMessage::Request(command));
+        assert_eq!(o.idle_deadline(), None);
+        assert!(launched(
+            &remote(&mut o, 0, PeerMessage::BatchReady(key)),
+            command
+        ));
+    }
+
+    #[test]
+    fn disabled_idle_proposals_preserve_empty_learning_and_deferred_real_join() {
+        let mut o = grace_orderer();
+        o.configure_idle_proposals(false);
+        o.set_window(4, 2);
+        let (key, command) = spreader_test_batch(0);
+        let marker = crate::pipeline::idle_command(0);
+        remote(&mut o, 0, PeerMessage::Request(command));
+        assert!(launched(
+            &remote(&mut o, 0, PeerMessage::BatchReady(key)),
+            command
+        ));
+        for (sender, proposal) in [(2, marker), (0, command)] {
+            assert!(
+                remote(
+                    &mut o,
+                    sender,
+                    PeerMessage::Consensus {
+                        slot: Slot(1),
+                        message: Message::Proposal(proposal),
+                    },
+                )
+                .is_empty()
+            );
+        }
+        let effects = remote(
+            &mut o,
+            0,
+            PeerMessage::Decision {
+                slot: Slot(0),
+                value: Value::Command(command),
+            },
+        );
+        // Applying the batch retires it from the ready queue. The deferred real
+        // proposal can still join the next slot when an idle proposal precedes it.
+        assert!(launched(&effects, command));
+        assert!(!launched(&effects, marker));
+        let effects = remote(
+            &mut o,
+            2,
+            PeerMessage::Decision {
+                slot: Slot(1),
+                value: Value::Empty,
+            },
+        );
+        assert!(effects.iter().any(|effect| matches!(effect,
+            OrderEffect::Apply(Slot(1), Value::Empty, batch) if batch.as_slice().is_empty())));
+        assert_eq!(o.log(), &[Value::Command(command), Value::Empty]);
     }
 
     fn grace_event(o: &mut Orderer, now: Instant, event: Event) -> Vec<OrderEffect> {

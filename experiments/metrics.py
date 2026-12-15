@@ -161,9 +161,14 @@ def replica_summary(replicas, samples, drops):
             summary["sampled_r0_" + name] = r0[field]
     for name, numerator, denominator, scale in (
         ("empty_pct", "empty", "installed", 100),
+        ("idle_pct", "idle", "installed", 100),
         ("mean_batch", "batch_entries", "nonempty", 1),
         ("local_fast_pct", "local_fast", "local_decisions", 100),
     ):
         if numerator in r0 and r0.get(denominator):
             summary["sampled_r0_" + name] = scale * r0[numerator] / r0[denominator]
+    if {"idle", "empty"} <= r0.keys() and r0.get("installed"):
+        summary["sampled_r0_mvc_empty_pct"] = 100 * (r0["empty"] - r0["idle"]) / r0["installed"]
+    if {"demand", "merged"} <= r0.keys():
+        summary["sampled_r0_demand_gap"] = max(0, r0["demand"] - r0["merged"])
     return summary

@@ -37,7 +37,7 @@ const OVERLOADED: &[u8] = &[3];
 const MAX_CLIENT_BATCH: usize = 64;
 const CLIENT_BATCH_TAG: u8 = 6;
 const IO_TIMEOUT: Duration = Duration::from_secs(10);
-// RB08 includes the batch spreader mode in the peer handshake.
+// RB08 includes proposal-mode flags in the peer handshake.
 const MAGIC: [u8; 4] = *b"RB08";
 #[derive(Clone, Debug)]
 pub struct Node {
@@ -51,6 +51,7 @@ pub struct Cluster {
     pub nodes: Vec<Node>,
     lanes: u16,
     spreader: bool,
+    idle_proposals: bool,
 }
 fn invalid(s: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, s)
@@ -94,7 +95,13 @@ impl Cluster {
             nodes,
             lanes: 1,
             spreader: false,
+            idle_proposals: true,
         })
+    }
+
+    fn proposal_mode(&self) -> u8 {
+        // Keep the RB08 encoding for clusters with idle proposals enabled.
+        u8::from(self.spreader) | (u8::from(!self.idle_proposals) << 1)
     }
 }
 enum Input {
@@ -130,7 +137,7 @@ async fn outbound_connect(c: &Cluster, own: PeerId, peer: PeerId) -> io::Result<
     s.write_u64(c.seed).await?;
     s.write_u16(c.nodes.len() as u16).await?;
     s.write_u16(c.lanes).await?;
-    s.write_u8(u8::from(c.spreader)).await?;
+    s.write_u8(c.proposal_mode()).await?;
     s.write_u16(own.0).await?;
     s.write_u16(peer.0).await?;
     Ok(s)
@@ -142,7 +149,7 @@ async fn inbound_hello(c: &Cluster, own: PeerId, s: &mut TcpStream) -> io::Resul
     let seed = s.read_u64().await?;
     let n = s.read_u16().await?;
     let lanes = s.read_u16().await?;
-    let spreader = s.read_u8().await?;
+    let proposal_mode = s.read_u8().await?;
     let sender = PeerId(s.read_u16().await?);
     let recipient = s.read_u16().await?;
     if magic != MAGIC
@@ -150,7 +157,7 @@ async fn inbound_hello(c: &Cluster, own: PeerId, s: &mut TcpStream) -> io::Resul
         || seed != c.seed
         || n as usize != c.nodes.len()
         || lanes != c.lanes
-        || spreader != u8::from(c.spreader)
+        || proposal_mode != c.proposal_mode()
         || recipient != own.0
         || sender == own
     {
@@ -1092,7 +1099,7 @@ impl Merger {
                         let merged = self.progress.merged.load(Ordering::Relaxed);
                         let applied = self.metrics.applied.load(Ordering::Relaxed);
                         eprintln!(
-                            "rabia_stats replica={} installed={} nonempty={} empty={} batch_entries={} new_requests={} local_decisions={} local_fast={} local_slow={} local_phases={} coin_requests={} learned={} applied={} executed={} merged={} buffered={} peak_buffered={} out_of_order={} idle={} lanes={} future_buffered={} catchup_requests={} catchup_decisions={} ingress_waits={} outbound_drops={} admitted_ops={} rejected_ops={} reserved_ops={} pending_batches={} submitted_batches={} submitted_ops={} full_batches={} batch_oldest_ns={} batch_decodes={} batch_decode_reuses={} pending_batches_examined={} batch_replays={} staged_batches={} spreader_acks={} spreader_released={} spreader_fetches={} spreader_ready_ns={} idle_grace_started={} idle_grace_ready={} idle_grace_early_ready={} idle_grace_expired={} idle_grace_learned={} idle_grace_wait_ns={} idle_grace_overrun_ns={}{}",
+                            "rabia_stats replica={} installed={} nonempty={} empty={} batch_entries={} new_requests={} local_decisions={} local_fast={} local_slow={} local_phases={} coin_requests={} learned={} applied={} executed={} merged={} demand={} buffered={} peak_buffered={} out_of_order={} idle={} lanes={} future_buffered={} catchup_requests={} catchup_decisions={} ingress_waits={} outbound_drops={} admitted_ops={} rejected_ops={} reserved_ops={} pending_batches={} submitted_batches={} submitted_ops={} full_batches={} batch_oldest_ns={} batch_decodes={} batch_decode_reuses={} pending_batches_examined={} batch_replays={} staged_batches={} spreader_acks={} spreader_released={} spreader_fetches={} spreader_ready_ns={} idle_grace_started={} idle_grace_ready={} idle_grace_early_ready={} idle_grace_expired={} idle_grace_learned={} idle_grace_wait_ns={} idle_grace_overrun_ns={}{}",
                             self.own.0,
                             sum(|s| s.installed),
                             sum(|s| s.nonempty),
@@ -1108,6 +1115,7 @@ impl Merger {
                             applied,
                             self.metrics.executed.load(Ordering::Relaxed),
                             merged,
+                            self.progress.demand.load(Ordering::Relaxed),
                             buffered,
                             peak,
                             out_of_order,
@@ -1350,9 +1358,10 @@ pub async fn serve(mut c: Cluster, own: PeerId) -> io::Result<()> {
     let report = profile || std::env::var_os("RABIA_STATS").is_some_and(|v| v == "1");
     c.lanes = lanes;
     c.spreader = setting_range("RABIA_BATCH_SPREADER", 0, 0, 1)? == 1;
+    c.idle_proposals = setting_range("RABIA_IDLE_PROPOSALS", 1, 0, 1)? == 1;
     let idle_grace =
         Duration::from_micros(setting_range("RABIA_IDLE_GRACE_US", 0, 0, 100_000)? as u64);
-    let (idle_timers, alarms) = if c.spreader && !idle_grace.is_zero() {
+    let (idle_timers, alarms) = if c.idle_proposals && c.spreader && !idle_grace.is_zero() {
         let (timers, alarms) = IdleTimers::new(worker_count);
         (Some(timers), alarms)
     } else {
@@ -1389,6 +1398,7 @@ pub async fn serve(mut c: Cluster, own: PeerId) -> io::Result<()> {
                 Orderer::new_stateless(config, own, c.seed, limits).map_err(io::Error::other)?;
             o.configure_lane(lane as u16, lanes);
             o.configure_spreader(c.spreader, profile);
+            o.configure_idle_proposals(c.idle_proposals);
             o.configure_idle_grace(idle_grace);
             owned.insert(lane as u16, o);
         }
@@ -1526,6 +1536,44 @@ mod tests {
                 key: sequence as u32,
                 value: sequence,
             },
+        }
+    }
+
+    #[tokio::test]
+    async fn peer_handshake_requires_matching_idle_mode() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut enabled = Cluster::parse(
+            "1\n2\n127.0.0.1:10000 127.0.0.1:10001\n127.0.0.1:10002 127.0.0.1:10003\n127.0.0.1:10004 127.0.0.1:10005\n",
+        )
+        .unwrap();
+        enabled.nodes[1].peer = listener.local_addr().unwrap();
+        enabled.spreader = true;
+        let mut disabled = enabled.clone();
+        disabled.idle_proposals = false;
+        assert_eq!(enabled.proposal_mode(), 1);
+        assert_eq!(disabled.proposal_mode(), 3);
+
+        for (sender, receiver) in [
+            (&enabled, &disabled),
+            (&disabled, &enabled),
+            (&disabled, &disabled),
+        ] {
+            let (sent, accepted) =
+                tokio::join!(outbound_connect(sender, PeerId(0), PeerId(1)), async {
+                    let (mut socket, _) = listener.accept().await.unwrap();
+                    inbound_hello(receiver, PeerId(1), &mut socket).await
+                });
+            assert!(sent.is_ok());
+            match accepted {
+                Ok(peer) => {
+                    assert_eq!(sender.idle_proposals, receiver.idle_proposals);
+                    assert_eq!(peer, PeerId(0));
+                }
+                Err(error) => {
+                    assert_ne!(sender.idle_proposals, receiver.idle_proposals);
+                    assert_eq!(error.to_string(), "bad handshake");
+                }
+            }
         }
     }
 

@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
 """Exercise a genuinely idle earlier lane and cross-lane retry semantics."""
+import argparse
+import concurrent.futures
 import os
 import pathlib
 import re
@@ -10,7 +12,7 @@ import time
 
 from persistent_smoke import SERVER, req, result
 
-def main():
+def main(*, idle_proposals=True):
     sockets = [socket.socket() for _ in range(6)]
     try:
         for s in sockets:
@@ -28,7 +30,8 @@ def main():
         logs = [p.open("w") for p in paths]
         env = dict(os.environ, RABIA_PIPELINE_LANES="4", RABIA_CONSENSUS_WORKERS="2",
                    RABIA_PIPELINE_ROUNDS="1", RABIA_CONSENSUS_BATCH="1",
-                   RABIA_APP_WINDOW="1", RABIA_STATS="1")
+                   RABIA_APP_WINDOW="1", RABIA_STATS="1",
+                   RABIA_IDLE_PROPOSALS=str(int(idle_proposals)))
         procs = [subprocess.Popen([SERVER, config, str(i)], env=env, stdout=logs[i], stderr=logs[i])
                  for i in range(3)]
         def call(i, payload):
@@ -53,6 +56,25 @@ def main():
                         time.sleep(.02)
             # Proxy 2's first batch maps to lane 2 / global slot 2.
             # Lanes 0 and 1 have no client work at all.
+            if not idle_proposals:
+                with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+                    later = pool.submit(call, 2, req(100, 1, 1, 9, 123))
+                    end = time.monotonic() + 8
+                    while True:
+                        stats = [samples(i) for i in range(3)]
+                        assert not later.done()
+                        assert all(p.poll() is None for p in procs)
+                        if all(x and x[-1]["demand"] == 3 and x[-1]["merged"] == 0 for x in stats):
+                            break
+                        assert time.monotonic() < end, stats
+                        time.sleep(.1)
+                    assert all(x[-1]["idle"] == 0 and x[-1]["executed"] == 0 for x in stats)
+                    assert call(0, req(101, 1, 0, 9)) is None
+                    assert call(1, req(102, 1, 0, 9)) is None
+                    assert later.result(timeout=5) is None
+                assert call(2, req(103, 1, 0, 9)) == 123
+                print("PASS: a real gap blocks later replies until earlier lanes receive real work")
+                return
             assert call(2,req(100,1,1,9,123)) is None
             end = time.monotonic()+8
             while True:
@@ -83,4 +105,6 @@ def main():
             for p in paths:
                 print(p.name, p.read_text(errors="replace")[-3000:])
 if __name__=="__main__":
-    main()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--no-idle", action="store_true", help="exercise a blocked merge and deliver work to the missing lanes")
+    main(idle_proposals=not parser.parse_args().no_idle)

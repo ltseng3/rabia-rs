@@ -135,6 +135,22 @@ class TestReporting(unittest.TestCase):
         self.assertIn("Early real", stream.getvalue())
         self.assertIn("35.0", stream.getvalue())
 
+    def test_idle_proposal_report_separates_idle_and_mvc_empty(self):
+        stats = replica_summary((0, 1), [
+            dict(node=0, installed=40, empty=8, idle=2, merged=38, demand=42, peak_buffered=6),
+            dict(node=1, installed=40, empty=8, idle=2, merged=39, demand=42, peak_buffered=7),
+        ], {})
+        self.assertEqual(stats["sampled_r0_idle_pct"], 5)
+        self.assertEqual(stats["sampled_r0_mvc_empty_pct"], 15)
+        self.assertEqual(stats["sampled_r0_demand_gap"], 4)
+        stream = io.StringIO()
+        with contextlib.redirect_stdout(stream):
+            print_summary([dict(status="OK", idle_proposals=1, **stats),
+                           dict(status="OK", idle_proposals=0)], 2)
+        self.assertIn("Idle on", stream.getvalue())
+        self.assertIn("MVC empty %", stream.getvalue())
+        self.assertIn("15.00", stream.getvalue())
+
     def test_queue_capacity(self):
         t=Topology.load(ROOT/"experiments/topologies/apt5_three.json")
         suite=json.loads((ROOT/"experiments/suites/quick.json").read_text())
