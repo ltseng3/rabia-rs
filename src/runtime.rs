@@ -1063,7 +1063,7 @@ impl Merger {
                         }
                         let id = match v {
                             Value::Empty => None,
-                            Value::Command(command) => Some(BatchId::of(command)),
+                            Value::Command(command) => Some(BatchId::of(&command)),
                         };
                         self.app
                             .blocking_send(AppWork {
@@ -1104,7 +1104,7 @@ impl Merger {
                         let merged = self.progress.merged.load(Ordering::Relaxed);
                         let applied = self.metrics.applied.load(Ordering::Relaxed);
                         eprintln!(
-                            "rabia_stats replica={} installed={} nonempty={} empty={} batch_entries={} new_requests={} local_decisions={} local_fast={} local_slow={} local_phases={} coin_requests={} learned={} applied={} executed={} merged={} demand={} buffered={} peak_buffered={} out_of_order={} idle={} lanes={} future_buffered={} catchup_requests={} catchup_decisions={} ingress_waits={} outbound_drops={} admitted_ops={} rejected_ops={} reserved_ops={} pending_batches={} submitted_batches={} submitted_ops={} full_batches={} batch_oldest_ns={} batch_decodes={} batch_decode_reuses={} pending_batches_examined={} batch_replays={} staged_batches={} spreader_acks={} spreader_released={} spreader_fetches={} spreader_ready_ns={} idle_grace_started={} idle_grace_ready={} idle_grace_early_ready={} idle_grace_expired={} idle_grace_learned={} idle_grace_wait_ns={} idle_grace_overrun_ns={} future_consensus_buffered={} future_consensus_received={} future_consensus_retained={} future_consensus_duplicates={} future_consensus_dropped={} future_consensus_replayed={} future_consensus_superseded={}{}",
+                            "rabia_stats replica={} installed={} nonempty={} empty={} batch_entries={} new_requests={} local_decisions={} local_fast={} local_slow={} local_phases={} coin_requests={} learned={} applied={} executed={} merged={} demand={} buffered={} peak_buffered={} out_of_order={} idle={} lanes={} future_buffered={} catchup_requests={} catchup_decisions={} ingress_waits={} outbound_drops={} admitted_ops={} rejected_ops={} reserved_ops={} pending_batches={} submitted_batches={} submitted_ops={} full_batches={} batch_oldest_ns={} batch_decodes={} batch_decode_reuses={} decision_decode_skips={} pending_batches_examined={} batch_replays={} staged_batches={} spreader_acks={} spreader_released={} spreader_fetches={} spreader_ready_ns={} idle_grace_started={} idle_grace_ready={} idle_grace_early_ready={} idle_grace_expired={} idle_grace_learned={} idle_grace_wait_ns={} idle_grace_overrun_ns={} future_consensus_buffered={} future_consensus_received={} future_consensus_retained={} future_consensus_duplicates={} future_consensus_dropped={} future_consensus_replayed={} future_consensus_superseded={}{}",
                             self.own.0,
                             sum(|s| s.installed),
                             sum(|s| s.nonempty),
@@ -1141,6 +1141,7 @@ impl Merger {
                             self.metrics.batch_oldest_ns.load(Ordering::Relaxed),
                             sum(|s| s.batch_decodes),
                             sum(|s| s.batch_decode_reuses),
+                            sum(|s| s.decision_decode_skips),
                             sum(|s| s.pending_batches_examined),
                             self.metrics.batch_replays.load(Ordering::Relaxed),
                             sum(|s| s.staged_batches),
@@ -1882,7 +1883,7 @@ mod tests {
                 panic!("expected admission")
             };
             let id = origin.batch(sequence as u64);
-            assert_eq!(BatchId::of(command), id);
+            assert_eq!(BatchId::of(&command), id);
             assert_eq!(
                 batch::requests(command)
                     .unwrap()

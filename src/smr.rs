@@ -228,6 +228,7 @@ pub struct Stats {
     pub idle: u64,
     pub batch_decodes: u64,
     pub batch_decode_reuses: u64,
+    pub decision_decode_skips: u64,
     pub pending_batches_examined: u64,
     pub staged_batches: u64,
     pub spreader_acks: u64,
@@ -293,8 +294,8 @@ impl Orderer {
             .idle_grace_overrun_ns
             .saturating_add(nanos(wait.deadline));
     }
-    fn idle(&self, c: Command) -> bool {
-        self.lanes > 1 && crate::pipeline::is_idle(c, self.lane)
+    fn idle(&self, c: &Command) -> bool {
+        self.lanes > 1 && c.proxy == u16::MAX && crate::pipeline::is_idle(*c, self.lane)
     }
     pub fn stats(&self) -> Stats {
         Stats {
@@ -388,7 +389,7 @@ impl Orderer {
         Ok(orderer)
     }
 
-    fn batch_key(&self, c: Command) -> BatchId {
+    fn batch_key(&self, c: &Command) -> BatchId {
         let mut key = BatchId::of(c);
         if self.ordered.is_some() {
             key.incarnation = RequestId {
@@ -399,7 +400,7 @@ impl Orderer {
         key
     }
 
-    fn validate(&mut self, c: Command) -> Result<DecodedBatch, Error> {
+    fn validate(&mut self, c: &Command) -> Result<DecodedBatch, Error> {
         if self.idle(c) {
             return Ok(DecodedBatch::default());
         }
@@ -410,7 +411,7 @@ impl Orderer {
         }
         let key = self.batch_key(c);
         if let Some(pending) = self.pending.get(&key)
-            && pending.command == c
+            && &pending.command == c
         {
             self.stats.batch_decode_reuses = self.stats.batch_decode_reuses.saturating_add(1);
             return Ok(pending.decoded.clone());
@@ -420,7 +421,7 @@ impl Orderer {
             .as_ref()
             .and_then(|s| s.staged.get(&key))
             .and_then(|entry| entry.decoded.as_ref())
-            && self.known.get(&key).is_some_and(|known| known.command == c)
+            && self.known.get(&key).is_some_and(|known| &known.command == c)
         {
             self.stats.batch_decode_reuses = self.stats.batch_decode_reuses.saturating_add(1);
             return Ok(decoded.clone());
@@ -432,14 +433,14 @@ impl Orderer {
         }
         Ok(decoded)
     }
-    fn decode_value(&mut self, value: Value) -> Result<DecodedBatch, Error> {
+    fn decode_value(&mut self, value: &Value) -> Result<DecodedBatch, Error> {
         match value {
             Value::Empty => Ok(DecodedBatch::default()),
             Value::Command(c) => self.validate(c),
         }
     }
     fn remember(&mut self, c: Command) -> Result<(), Error> {
-        let decoded = self.validate(c)?;
+        let decoded = self.validate(&c)?;
         self.remember_validated(c, decoded)
     }
     fn remember_identity(&mut self, key: BatchId, c: Command) -> Result<bool, Error> {
@@ -469,7 +470,7 @@ impl Orderer {
         if decoded.as_slice().is_empty() {
             return Ok(());
         }
-        let key = self.batch_key(c);
+        let key = self.batch_key(&c);
         let installed = self.remember_identity(key, c)?;
         let needed = match &self.ordered {
             Some(ordered) => decoded.as_slice().iter().any(|r| !ordered.contains(&r.id)),
@@ -503,7 +504,7 @@ impl Orderer {
     }
 
     fn stage_payload(&mut self, command: Command, from_proposal: bool) -> Result<(), Error> {
-        let decoded = self.validate(command)?;
+        let decoded = self.validate(&command)?;
         if decoded.as_slice().is_empty() {
             return if from_proposal {
                 Ok(())
@@ -511,7 +512,7 @@ impl Orderer {
                 Err(Error::InvalidCommand)
             };
         }
-        let key = BatchId::of(command);
+        let key = BatchId::of(&command);
         if self.remember_identity(key, command)? || self.pending.contains_key(&key) {
             return Ok(());
         }
@@ -642,12 +643,12 @@ impl Orderer {
         match event {
             Event::Wake => {}
             Event::Admit(c) => {
-                if c.proxy != self.id.0 || self.idle(c) {
+                if c.proxy != self.id.0 || self.idle(&c) {
                     return Err(Error::InvalidCommand);
                 }
                 if self.spreader.is_some() {
                     self.stage_payload(c, false)?;
-                    let key = BatchId::of(c);
+                    let key = BatchId::of(&c);
                     if let Some(entry) = self.spreader.as_mut().unwrap().staged.get_mut(&key)
                         && entry.acknowledgments.is_none()
                     {
@@ -677,12 +678,12 @@ impl Orderer {
                 }
                 match m {
                     PeerMessage::Request(c) => {
-                        if self.idle(c) {
+                        if self.idle(&c) {
                             return Err(Error::InvalidCommand);
                         }
                         if self.spreader.is_some() {
                             self.stage_payload(c, false)?;
-                            let key = BatchId::of(c);
+                            let key = BatchId::of(&c);
                             if c.proxy != self.id.0
                                 && self.spreader.as_ref().unwrap().staged.contains_key(&key)
                             {
@@ -736,7 +737,7 @@ impl Orderer {
                                 vote: crate::Vote::Known(Value::Command(c)),
                                 ..
                             } => {
-                                self.validate(c)?;
+                                self.validate(&c)?;
                             }
                             _ => {}
                         }
@@ -769,11 +770,18 @@ impl Orderer {
                         if slot.0 >= self.limits.max_log as u64 {
                             return Err(Error::Capacity);
                         }
-                        let decoded = self.decode_value(value)?;
+                        // A log entry was validated before installation. Only
+                        // exact full-value equality can bypass re-decoding.
+                        if slot.0 < self.next_slot().0
+                            && self.log.as_slice()[slot.0 as usize] == value
+                        {
+                            self.stats.decision_decode_skips =
+                                self.stats.decision_decode_skips.saturating_add(1);
+                            return Ok(());
+                        }
+                        let decoded = self.decode_value(&value)?;
                         if slot.0 < self.next_slot().0 {
-                            if self.log.as_slice()[slot.0 as usize] != value {
-                                return Err(Error::ConflictingDecision);
-                            }
+                            return Err(Error::ConflictingDecision);
                         } else if slot == self.next_slot() && slot.0 < self.ceiling {
                             self.finish(value, Some(decoded), true, out, clock)?;
                         } else {
@@ -882,7 +890,7 @@ impl Orderer {
                 vote: crate::Vote::Known(Value::Command(c)),
                 ..
             } => {
-                self.validate(c)?;
+                self.validate(&c)?;
             }
             _ => {}
         }
@@ -947,10 +955,10 @@ impl Orderer {
             .pending
             .first_key_value()
             .map(|(_, v)| v.command)
-            .or(fallback.filter(|&c| self.idle_proposals || !self.idle(c)))
+            .or(fallback.filter(|c| self.idle_proposals || !self.idle(c)))
             .or(idle)
         {
-            let idle = self.idle(c);
+            let idle = self.idle(&c);
             if idle
                 && self.idle_wait.is_none()
                 && !self.idle_grace.is_zero()
@@ -994,7 +1002,7 @@ impl Orderer {
             if self.trace_proposals && sample_slot(global) {
                 out.push(OrderEffect::ProposalSample {
                     slot,
-                    batch: BatchId::of(c),
+                    batch: BatchId::of(&c),
                     pending: self.pending.len(),
                     staged: self.spreader.as_ref().map_or(0, |s| s.staged.len()),
                     idle,
@@ -1075,7 +1083,7 @@ impl Orderer {
         }
         let decoded = match validated {
             Some(batch) => batch,
-            None => self.decode_value(value)?,
+            None => self.decode_value(&value)?,
         };
         let requests = decoded.as_slice();
         if let Value::Command(c) = value {
@@ -1125,7 +1133,7 @@ impl Orderer {
         } else if let Value::Command(c) = value
             && !requests.is_empty()
         {
-            let key = BatchId::of(c);
+            let key = BatchId::of(&c);
             let known = self.known.get_mut(&key).ok_or(Error::ConflictingOrder)?;
             if !known.installed {
                 self.stats.new_requests = self
@@ -1182,7 +1190,7 @@ impl Orderer {
                 let fallback = self.deferred.iter().find_map(|(_, s, m)| {
                     if *s == self.next_slot()
                         && let Message::Proposal(c) = m
-                        && (self.idle_proposals || !self.idle(*c))
+                        && (self.idle_proposals || !self.idle(c))
                     {
                         Some(*c)
                     } else {
@@ -1926,6 +1934,49 @@ mod recovery_tests {
                 Err(expected)
             );
             assert_eq!(o.stats().batch_decode_reuses, 0);
+        }
+    }
+
+    #[test]
+    fn installed_exact_decision_skips_decode_but_conflicting_tail_does_not() {
+        let config = Config::new(3).unwrap();
+        let command = batch::build(&[put(1), put(2)], PeerId(1), 0).unwrap();
+        for malformed in [false, true] {
+            let mut o = Orderer::new(config, PeerId(0), 1, Limits::default()).unwrap();
+            let decision = PeerMessage::Decision {
+                slot: Slot(0),
+                value: Value::Command(command),
+            };
+            remote(&mut o, 1, decision);
+            let decodes = o.stats().batch_decodes;
+            assert!(remote(&mut o, 2, decision).is_empty());
+            assert_eq!(o.stats().batch_decodes, decodes);
+            assert_eq!(o.stats().decision_decode_skips, 1);
+            let mut bad = command;
+            let mut tail = bad.tail[0].unwrap();
+            if malformed {
+                tail.operation = 255;
+            } else {
+                tail.value ^= 1;
+            }
+            bad.tail[0] = Some(tail);
+            assert_eq!(
+                o.step(Event::Peer(
+                    PeerId(2),
+                    PeerMessage::Decision {
+                        slot: Slot(0),
+                        value: Value::Command(bad),
+                    },
+                )),
+                Err(if malformed {
+                    Error::InvalidCommand
+                } else {
+                    Error::ConflictingDecision
+                })
+            );
+            assert_eq!(o.stats().decision_decode_skips, 1);
+            assert_eq!(o.stats().batch_decodes, decodes + 1);
+            assert_eq!(o.log(), &[Value::Command(command)]);
         }
     }
 

@@ -2,9 +2,8 @@
 //! to the entire batch. Every replica proposes the exact same batch bytes.
 use crate::batch_apply::OrderedMachine;
 use crate::kv::{Operation, Request, RequestId, Response};
-use crate::ledger::{command_from, first_request_of, request_of};
-use crate::rules::MAX_BATCH_TAIL;
-use crate::{BatchItem, Command, MAX_BATCH, PeerId, Value};
+use crate::ledger::{batch_item_from, command_from, request_from_fields};
+use crate::{Command, MAX_BATCH, PeerId, Value};
 use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -22,7 +21,7 @@ pub struct BatchId {
 }
 
 impl BatchId {
-    pub(crate) fn of(command: Command) -> Self {
+    pub(crate) fn of(command: &Command) -> Self {
         Self {
             sequence: command.proxy_sequence,
             proxy: command.proxy,
@@ -64,42 +63,50 @@ fn build_requests(
     }
     let mut c = command_from(requests.next()?, proxy.0, sequence);
     for (i, r) in requests.enumerate() {
-        let e = command_from(r, proxy.0, sequence);
-        c.tail[i] = Some(BatchItem {
-            client: e.client,
-            sequence: e.sequence,
-            operation: e.operation,
-            key: e.key,
-            value: e.value,
-        });
+        c.tail[i] = Some(batch_item_from(r));
     }
     Some(c)
 }
-/// Validate the entire batch before applying anything. All padding must be
-/// canonical. Repeated request IDs are allowed and resolved by Machine.
-pub fn requests(c: Command) -> Option<Vec<Request>> {
-    let mut out = Vec::with_capacity(MAX_BATCH);
-    out.push(first_request_of(c)?);
+// One canonical-tail walk for validation and materialization. No singleton
+// Command construction and no per-item scan of a full padding array.
+fn visit_tail(c: &Command, mut visit: impl FnMut(Request)) -> Option<()> {
     let mut ended = false;
-    for entry in c.tail {
+    for entry in &c.tail {
         match entry {
             None => ended = true,
             Some(e) if !ended => {
-                let singleton = Command {
-                    client: e.client,
-                    sequence: e.sequence,
-                    operation: e.operation,
-                    key: e.key,
-                    value: e.value,
-                    tail: [None; MAX_BATCH_TAIL],
-                    ..c
-                };
-                out.push(request_of(singleton)?);
+                visit(request_from_fields(
+                    e.client,
+                    e.sequence,
+                    e.operation,
+                    e.key,
+                    e.value,
+                )?);
             }
             Some(_) => return None,
         }
     }
+    Some(())
+}
+
+// The wire reader already validates the head while reading it. It needs
+// canonical tail validation, not a heap-allocated Vec it will discard.
+pub(crate) fn validate_tail(c: &Command) -> Option<()> {
+    visit_tail(c, |_| {})
+}
+
+fn requests_ref(c: &Command) -> Option<Vec<Request>> {
+    let head = request_from_fields(c.client, c.sequence, c.operation, c.key, c.value)?;
+    let mut out = Vec::with_capacity(len(c));
+    out.push(head);
+    visit_tail(c, |request| out.push(request))?;
     Some(out)
+}
+
+/// Validate the entire batch before applying anything. All padding must be
+/// canonical. Repeated request IDs are allowed and resolved by Machine.
+pub fn requests(c: Command) -> Option<Vec<Request>> {
+    requests_ref(&c)
 }
 pub fn len(c: &Command) -> usize {
     1 + c.tail.iter().take_while(|e| e.is_some()).count()
@@ -111,8 +118,8 @@ pub fn len(c: &Command) -> usize {
 pub(crate) struct DecodedBatch(Option<Arc<Vec<Request>>>);
 
 impl DecodedBatch {
-    pub(crate) fn decode(command: Command) -> Option<Self> {
-        requests(command).map(|requests| Self(Some(Arc::new(requests))))
+    pub(crate) fn decode(command: &Command) -> Option<Self> {
+        requests_ref(command).map(|requests| Self(Some(Arc::new(requests))))
     }
 
     pub(crate) fn as_slice(&self) -> &[Request] {
@@ -159,7 +166,7 @@ impl BatchLedger {
         }
         let requests = match value {
             Value::Empty => Vec::new(),
-            Value::Command(c) => requests(c).ok_or(BatchError::Invalid)?,
+            Value::Command(ref c) => requests_ref(c).ok_or(BatchError::Invalid)?,
         };
         self.commit_decoded(slot, value, &requests)
     }
@@ -177,5 +184,77 @@ impl BatchLedger {
             .ok_or(BatchError::WrongSlot)?;
         self.log.push(value);
         Ok(replies)
+    }
+}
+
+#[cfg(test)]
+mod projection_tests {
+    use super::*;
+    use crate::ledger::request_of;
+
+    #[test]
+    fn scalar_batch_projection_matches_singleton_conversion() {
+        let operations = [
+            Operation::Get { key: u32::MAX },
+            Operation::Put {
+                key: 0,
+                value: u64::MAX,
+            },
+            Operation::Delete { key: 7 },
+        ];
+        for count in [1, 2, 64, MAX_BATCH] {
+            let expected: Vec<_> = (0..count)
+                .map(|i| Request {
+                    id: RequestId {
+                        client: u64::MAX,
+                        sequence: (i / 2) as u64,
+                    },
+                    operation: operations[i % operations.len()],
+                })
+                .collect();
+            let command = build(&expected, PeerId(2), u64::MAX).unwrap();
+            assert_eq!(len(&command), count);
+            assert_eq!(requests(command).unwrap(), expected);
+            assert_eq!(validate_tail(&command), Some(()));
+            for (entry, request) in command.tail.iter().flatten().zip(&expected[1..]) {
+                let singleton = command_from(*request, 2, u64::MAX);
+                assert_eq!(entry.client, singleton.client);
+                assert_eq!(entry.sequence, singleton.sequence);
+                assert_eq!(entry.operation, singleton.operation);
+                assert_eq!(entry.key, singleton.key);
+                assert_eq!(entry.value, singleton.value);
+                assert_eq!(request_of(singleton), Some(*request));
+            }
+            assert_eq!(DecodedBatch::decode(&command).unwrap().as_slice(), expected);
+        }
+    }
+
+    #[test]
+    fn scalar_projection_rejects_bad_tags_values_and_noncanonical_padding() {
+        let request = Request {
+            id: RequestId {
+                client: 4,
+                sequence: 9,
+            },
+            operation: Operation::Put { key: 1, value: 2 },
+        };
+        let command = build(&[request, request, request], PeerId(0), 0).unwrap();
+        for (operation, value) in [(0, 1), (2, 1), (3, 0), (255, u64::MAX)] {
+            let mut bad = command;
+            let mut tail = bad.tail[1].unwrap();
+            tail.operation = operation;
+            tail.value = value;
+            bad.tail[1] = Some(tail);
+            assert!(requests(bad).is_none());
+            assert!(validate_tail(&bad).is_none());
+            let mut bad_head = command;
+            bad_head.operation = operation;
+            bad_head.value = value;
+            assert!(requests(bad_head).is_none());
+        }
+        let mut gap = command;
+        gap.tail[0] = None;
+        assert!(requests(gap).is_none());
+        assert!(validate_tail(&gap).is_none());
     }
 }

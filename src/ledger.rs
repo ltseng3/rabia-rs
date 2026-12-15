@@ -1,34 +1,43 @@
 //! Verified ordered log application. Historical snapshots are ghost-only.
 //! Decision authenticity is an obligation of the surrounding SMR engine.
 use crate::kv::{Applied, Cell, Machine, Operation, Request, RequestId, Response};
-use crate::rules::{Command, MAX_BATCH_TAIL, Value};
+use crate::rules::{BatchItem, Command, MAX_BATCH_TAIL, Value};
 use vstd::prelude::*;
 
 verus! {
 
 
-pub open spec fn first_request_spec(c:Command)->Option<Request> {
-    let op=match c.operation {
-        0 if c.value==0=>Some(Operation::Get{key:c.key}),
-        1=>Some(Operation::Put{key:c.key,value:c.value}),
-        2 if c.value==0=>Some(Operation::Delete{key:c.key}),
+/// Scalar projection shared by the inline head and each present tail item.
+pub open spec fn request_fields_spec(client:u64,sequence:u64,operation:u8,key:u32,value:u64)->Option<Request> {
+    let op=match operation {
+        0 if value==0=>Some(Operation::Get{key}),
+        1=>Some(Operation::Put{key,value}),
+        2 if value==0=>Some(Operation::Delete{key}),
         _=>None,
     };
     match op {
-        Some(operation)=>Some(Request{id:RequestId{client:c.client,sequence:c.sequence},operation}),
+        Some(operation)=>Some(Request{id:RequestId{client,sequence},operation}),
         None=>None,
     }
+}
+pub fn request_from_fields(client:u64,sequence:u64,operation:u8,key:u32,value:u64)->(r:Option<Request>)
+    ensures r==request_fields_spec(client,sequence,operation,key,value)
+{
+    let op=match operation {
+        0 if value==0=>Operation::Get{key},
+        1=>Operation::Put{key,value},
+        2 if value==0=>Operation::Delete{key},
+        _=>return None,
+    };
+    Some(Request{id:RequestId{client,sequence},operation:op})
+}
+pub open spec fn first_request_spec(c:Command)->Option<Request> {
+    request_fields_spec(c.client,c.sequence,c.operation,c.key,c.value)
 }
 pub fn first_request_of(c:Command)->(r:Option<Request>)
     ensures r==first_request_spec(c)
 {
-    let op=match c.operation {
-        0 if c.value==0=>Operation::Get{key:c.key},
-        1=>Operation::Put{key:c.key,value:c.value},
-        2 if c.value==0=>Operation::Delete{key:c.key},
-        _=>return None,
-    };
-    Some(Request{id:RequestId{client:c.client,sequence:c.sequence},operation:op})
+    request_from_fields(c.client,c.sequence,c.operation,c.key,c.value)
 }
 pub open spec fn singleton(c:Command)->bool {
     forall|i:int|0<=i<MAX_BATCH_TAIL as int ==> (#[trigger] c.tail@[i]).is_none()
@@ -50,15 +59,22 @@ pub fn request_of(c:Command)->(r:Option<Request>)
     }
     first_request_of(c)
 }
-pub fn command_from(r:Request,proxy:u16,proxy_sequence:u64)->(c:Command)
-    ensures request_spec(c)==Some(r),c.proxy==proxy,c.proxy_sequence==proxy_sequence
+/// Encode one request without constructing or initializing a full Command.
+pub fn batch_item_from(r:Request)->(item:BatchItem)
+    ensures request_fields_spec(item.client,item.sequence,item.operation,item.key,item.value)==Some(r)
 {
     let (operation,key,value)=match r.operation {
         Operation::Get{key}=>(0u8,key,0u64),
         Operation::Put{key,value}=>(1u8,key,value),
         Operation::Delete{key}=>(2u8,key,0u64),
     };
-    Command{client:r.id.client,sequence:r.id.sequence,proxy_sequence,proxy,operation,key,value,tail:[None;MAX_BATCH_TAIL]}
+    BatchItem{client:r.id.client,sequence:r.id.sequence,operation,key,value}
+}
+pub fn command_from(r:Request,proxy:u16,proxy_sequence:u64)->(c:Command)
+    ensures request_spec(c)==Some(r),c.proxy==proxy,c.proxy_sequence==proxy_sequence
+{
+    let item=batch_item_from(r);
+    Command{client:item.client,sequence:item.sequence,proxy_sequence,proxy,operation:item.operation,key:item.key,value:item.value,tail:[None;MAX_BATCH_TAIL]}
 }
 
 pub struct Snapshot {

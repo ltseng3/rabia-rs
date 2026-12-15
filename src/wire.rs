@@ -1,7 +1,8 @@
 //! Canonical, bounded binary peer codec. Tested, not yet formally verified.
 //! Transport binds sender and cluster; decoded bytes alone are not authentic.
 use crate::batch::BatchId;
-use crate::request::{Operation, RequestId, request_of};
+use crate::ledger::request_from_fields;
+use crate::request::{Operation, Request, RequestId};
 use crate::rules::MAX_BATCH_TAIL;
 use crate::smr::PeerMessage;
 use crate::{BatchItem, Command, MAX_BATCH, Message, Phase, Slot, Value, Vote};
@@ -145,7 +146,7 @@ impl Reader<'_> {
             sequence: self.u64()?,
         })
     }
-    fn command(&mut self) -> Result<Command, DecodeError> {
+    fn command(&mut self) -> Result<(Command, Request), DecodeError> {
         let c = Command {
             client: self.u64()?,
             sequence: self.u64()?,
@@ -156,11 +157,12 @@ impl Reader<'_> {
             value: self.u64()?,
             tail: [None; MAX_BATCH_TAIL],
         };
-        request_of(c).ok_or(DecodeError::Invalid)?;
-        Ok(c)
+        let head = request_from_fields(c.client, c.sequence, c.operation, c.key, c.value)
+            .ok_or(DecodeError::Invalid)?;
+        Ok((c, head))
     }
     fn batch(&mut self) -> Result<Command, DecodeError> {
-        let mut c = self.command()?;
+        let (mut c, _) = self.command()?;
         let count = self.u8()? as usize;
         if count == 0 || count > MAX_BATCH {
             return Err(DecodeError::Invalid);
@@ -174,7 +176,7 @@ impl Reader<'_> {
                 value: self.u64()?,
             });
         }
-        crate::batch::requests(c).ok_or(DecodeError::Invalid)?;
+        crate::batch::validate_tail(&c).ok_or(DecodeError::Invalid)?;
         Ok(c)
     }
     fn value(&mut self) -> Result<Value, DecodeError> {
@@ -246,11 +248,11 @@ pub fn decode_client(bytes: &[u8]) -> Result<crate::request::Request, DecodeErro
     if r.u8()? != 0 {
         return Err(DecodeError::Invalid);
     }
-    let c = r.command()?;
+    let (c, head) = r.command()?;
     if c.proxy != 0 || c.proxy_sequence != 0 || !r.bytes.is_empty() {
         return Err(DecodeError::Invalid);
     }
-    request_of(c).ok_or(DecodeError::Invalid)
+    Ok(head)
 }
 
 pub fn encode_submission(operation: Operation) -> [u8; 14] {
@@ -349,9 +351,9 @@ mod framing_tests {
                 value: Value::Empty,
             },
             PeerMessage::CatchUp { from: Slot(5) },
-            PeerMessage::BatchAck(BatchId::of(c)),
-            PeerMessage::BatchReady(BatchId::of(c)),
-            PeerMessage::BatchFetch(BatchId::of(c)),
+            PeerMessage::BatchAck(BatchId::of(&c)),
+            PeerMessage::BatchReady(BatchId::of(&c)),
+            PeerMessage::BatchFetch(BatchId::of(&c)),
         ] {
             let bytes = encode_framed(&m);
             assert_eq!(
@@ -362,6 +364,29 @@ mod framing_tests {
             assert_eq!(decode(&bytes[2..]), Ok(m));
         }
     }
+    #[test]
+    fn batch_wire_validation_rejects_bad_tail_without_materializing_requests() {
+        let mut c = Command::sample(17);
+        c.tail[0] = Some(BatchItem {
+            client: 8,
+            sequence: 9,
+            operation: 1,
+            key: 10,
+            value: 11,
+        });
+        c.tail[1] = c.tail[0];
+        let valid = encode(PeerMessage::Request(c));
+        assert_eq!(decode(&valid), Ok(PeerMessage::Request(c)));
+        for (operation, value) in [(0u8, 1u64), (2, 1), (3, 0), (255, u64::MAX)] {
+            let mut bad = valid.clone();
+            let tail = 1 + COMMAND_LEN + 1 + BATCH_ITEM_LEN;
+            bad[tail + 16] = operation;
+            bad[tail + 21..tail + 29].copy_from_slice(&value.to_be_bytes());
+            assert_eq!(decode(&bad), Err(DecodeError::Invalid));
+            assert_eq!(decode(&bad[..bad.len() - 1]), Err(DecodeError::Truncated));
+        }
+    }
+
     #[test]
     fn spreader_controls_use_exact_keys_and_reject_trailing_or_truncated_frames() {
         let id = BatchId {

@@ -110,6 +110,15 @@ def print_summary(rows, selected):
         "Spread is the difference between highest and lowest applied slot counts.",
         "Samples are asynchronous. A dash means unavailable.",
     ]
+    if any("sampled_decision_decode_skips" in row for row in rows):
+        lines += ["", "Batch projection   |   Last cumulative totals across replicas"]
+        lines += _table(
+            ["Run", "Decoded batches", "Cached projections", "Exact installed decision skips"],
+            ([str(i), number(row, "sampled_batch_decodes"),
+              number(row, "sampled_batch_decode_reuses"),
+              number(row, "sampled_decision_decode_skips")]
+             for i, row in enumerate(rows, 1)),
+        )
     if any("sampled_future_consensus_received" in row for row in rows):
         lines += ["", "Future consensus   |   Last cumulative totals, peak sampled at one replica"]
         lines += _table(

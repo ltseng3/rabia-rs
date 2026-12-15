@@ -677,6 +677,7 @@ def main():
                          "sampled_idle_grace_started","sampled_idle_grace_ready","sampled_idle_grace_early_ready",
                          "sampled_idle_grace_expired","sampled_idle_grace_learned",
                          "sampled_idle_grace_wait_us","sampled_idle_grace_overrun_us",
+                         "sampled_batch_decodes","sampled_batch_decode_reuses","sampled_decision_decode_skips",
                          "sampled_future_consensus_received","sampled_future_consensus_retained",
                          "sampled_future_consensus_duplicates","sampled_future_consensus_dropped",
                          "sampled_future_consensus_replayed","sampled_future_consensus_superseded",

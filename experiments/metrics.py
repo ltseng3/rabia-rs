@@ -119,6 +119,7 @@ def replica_summary(replicas, samples, drops):
     for field, aggregate in (
         ("ingress_waits", sum), ("outbound_drops", sum), ("catchup_requests", sum),
         ("catchup_decisions", sum), ("future_buffered", max),
+        ("batch_decodes", sum), ("batch_decode_reuses", sum), ("decision_decode_skips", sum),
         ("future_consensus_received", sum),
         ("future_consensus_retained", sum),
         ("future_consensus_duplicates", sum),
