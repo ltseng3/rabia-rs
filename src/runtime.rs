@@ -1729,8 +1729,8 @@ mod tests {
         let b = test_request(2);
         let ac = crate::batch::build(&[a], PeerId(0), 0).unwrap();
         let bc = crate::batch::build(&[b], PeerId(0), 1).unwrap();
-        let a_batch = DecodedBatch::decode(ac).unwrap();
-        let b_batch = DecodedBatch::decode(bc).unwrap();
+        let a_batch = DecodedBatch::decode(&ac).unwrap();
+        let b_batch = DecodedBatch::decode(&bc).unwrap();
         merge.offer(1, Value::Command(ac), a_batch.clone()).unwrap();
         assert!(merge.pop().unwrap().is_none());
         assert!(merge.offer(1, Value::Command(bc), b_batch.clone()).is_err());
@@ -1776,7 +1776,7 @@ mod tests {
         AppWork {
             slot: Slot(slot),
             batch: Some(id),
-            requests: DecodedBatch::decode(command).unwrap(),
+            requests: DecodedBatch::decode(&command).unwrap(),
             queued: None,
         }
     }

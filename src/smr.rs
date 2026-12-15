@@ -421,7 +421,10 @@ impl Orderer {
             .as_ref()
             .and_then(|s| s.staged.get(&key))
             .and_then(|entry| entry.decoded.as_ref())
-            && self.known.get(&key).is_some_and(|known| &known.command == c)
+            && self
+                .known
+                .get(&key)
+                .is_some_and(|known| &known.command == c)
         {
             self.stats.batch_decode_reuses = self.stats.batch_decode_reuses.saturating_add(1);
             return Ok(decoded.clone());
