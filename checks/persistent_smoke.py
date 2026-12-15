@@ -37,8 +37,11 @@ def result(s):
     assert len(b) == 9 and b[0] == 1, b
     return struct.unpack(">Q", b[1:])[0]
 
+def group_frame(requests):
+    return frame(struct.pack(">BH", 6, len(requests))) + b"".join(requests)
+
 def group(s, requests):
-    s.sendall(frame(struct.pack(">BH", 6, len(requests))) + b"".join(requests))
+    s.sendall(group_frame(requests))
     return [result(s) for _ in requests]
 
 def main():

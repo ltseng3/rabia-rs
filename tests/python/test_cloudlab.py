@@ -158,8 +158,23 @@ class TestFiveHost(unittest.TestCase):
                                      str(case["consensus_batch"]))
         self.assertEqual(cases(dict(suite, total_clients=[193]), self.three)[0]
                          ["max_inflight_per_replica"], 4160)
+    def test_batch128_suite_changes_the_consensus_cap_only(self):
+        suite = json.loads((ROOT / "experiments/suites/batch128.json").read_text())
+        plan = cases(suite, self.three)
+        self.assertEqual([(c["consensus_batch"], c["repeat"]) for c in plan],
+                         [(64, 0), (64, 1), (128, 0), (128, 1)])
+        for control, treatment in zip(plan[:2], plan[2:], strict=True):
+            self.assertEqual(dict(control, consensus_batch=128), treatment)
+            self.assertEqual(treatment["transport_batch"], 64)
+            self.assertGreater(treatment["batch_wait_us"], 0)
+            self.assertEqual(server_env(treatment)["RABIA_CONSENSUS_BATCH"], "128")
+        for size in (65, 127, 128):
+            self.assertEqual(cases(dict(suite, consensus_batches=[size]), self.three)[0]
+                             ["consensus_batch"], size)
         with self.assertRaisesRegex(ValueError, "consensus_batches"):
-            cases(dict(suite, consensus_batches=[65]), self.three)
+            cases(dict(suite, consensus_batches=[129]), self.three)
+        with self.assertRaisesRegex(ValueError, "transport_batches"):
+            cases(dict(suite, transport_batches=[65]), self.three)
 
     def test_open_throughput_plan_uses_persistent_groups_and_generator_cores(self):
         suite = json.loads((ROOT/"experiments/suites/open-throughput.json").read_text())

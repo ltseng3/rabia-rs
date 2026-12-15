@@ -6,9 +6,37 @@ For a distributed run, follow the [CloudLab guide](docs/cloudlab.md). After coll
 
 V8 raised the consensus batch cap to 64 and used peer protocol RB06. The [batching comparison](docs/cloudlab.md#compare-consensus-batches-of-32-and-64) pairs batches of 32 and 64 at each supported test lane count on the same build.
 
+## V14 consensus batches up to 128 operations
+
+`RABIA_CONSENSUS_BATCH` and the experiment suite's `consensus_batches` accept `1..128`. The standalone engine uses the same maximum for local submissions and individual consensus batches. A command has one inline head and up to 127 tail entries. Consensus still compares the complete ordered command. The router's default batch setting is 1, and client transport groups are capped at 64 operations.
+
+Peers use `RB09` to advertise the larger decoder. Start a fresh cluster with matching builds and proposal modes. A receiver rejects the old `RB08` preamble before reading the other handshake fields. The batch count remains one byte and the frame length remains two bytes. The peer frame length guard is 3,747 payload bytes. The stateless wire format still carries the same identity fields in each inline entry.
+
+**Example.** Two clients can each submit a group of 64 operations to replica 0. With a batch size of 128 and a positive `RABIA_BATCH_WAIT_US`, the router can combine both groups in arrival order into one consensus command. It registers the 128 replies with the batch ID and routes the command to one lane. The origin delivers each result to its original connection in group order after apply. When the deadline expires before the next group arrives, the router flushes the operations it has. With zero wait, one 64-operation input group flushes immediately.
+
+### Throughput and latency trade-offs
+
+- Full batches of 128 need about 8,600 useful slots per second to complete 1.1M operations per second, compared with about 17,200 at 64. This can amortize consensus round trips, per-batch registration, and slot handoffs when the router fills batches.
+- The encoded batch body grows from 1,867 to 3,723 bytes. Full proposals, states, votes, and decisions each carry that body where applicable. At a fixed operation rate, larger batches amortize framing and message processing. The operation payload bytes per second stay roughly proportional to throughput. With the existing 256-slot catch-up page, a full page of decision frames can grow from about 481 KB to 956 KB before transport overhead.
+- The larger inline command affects Rust value sizes even when the configured batch remains 64 or a slot is empty. On the x86-64 test build, `Command` and `Value` grew from 2,560 to 5,120 bytes each. Consensus state, deferred messages, retained commands, logs, and queues can use more memory or move more bytes per value. Window limits count slots and admission limits count operations. A 32-slot window can hold up to 4,096 operations at batch size 128, up from 2,048 at 64. Waiting for the next group and processing larger batches can raise p99, especially at lower load or during recovery.
+
+On node4, compare two repetitions each at batch sizes 64 and 128 on the same build. The suite fixes group size at 64, batch wait at 500 µs, and lanes at 16 with four consensus workers. It keeps idle proposals enabled and the spreader off. The harness prints the per-trial profiles, archives the results, and prints the local download command.
+
+```bash
+python3 experiments/run.py --replicas 3 --suite experiments/suites/batch128.json
+```
+
+Check `Mean batch`, `Full %`, and `Mean oldest ms` alongside throughput, p99, drain, and peer CPU. Use the `nonempty` counter delta in `protocol-samples.csv` for useful slots per second. The suite offers 1.3M operations per second. Delivered load near that figure reaches the suite's offer limit. For an old-build comparison, include a separate V13 trial at batch size 64 with the same parameters. That comparison exposes the cost of the larger inline representation even when the configured batch size is 64 on both builds.
+
+### V14 verification
+
+Rust 1.99.1 passed 63 tests in debug and release, rustfmt, and Clippy with warnings denied. The 55 Python tests and the four-trial harness dry run passed. The executable tests exercise partial batches of 65 and 127, a full batch of 128, oversized and truncated frames, the peer version check, a full batch replay, and a timeout flush of a partial batch. Three real localhost TCP replicas accepted 128-operation consensus batches formed from two 64-operation transport groups with the spreader both enabled and disabled. A separate pause/resume test verified one full decision, ordered replies to both connections, and catch-up through its final writes before issuing further work to the lagging replica.
+
+The SMT suite returned all 26 expected results before and after the change. All eight existing Verus proof roots passed with the enlarged command, and all 37 existing proof mutations were rejected. Independent review, end-to-end refinement, and CloudLab throughput and p99 for V14 remain open.
+
 ## Experiment without explicit idle proposals
 
-Set `RABIA_IDLE_PROPOSALS=0` on every replica to suppress explicit idle-marker proposals in the partitioned TCP runtime. The default `1` preserves the existing policy. A lane can still join with a real peer proposal, order a ready batch, or install a learned decision. Weak-MVC can still decide `Empty` when real proposals disagree. The idle grace timer is inactive when explicit idle proposals are disabled. The RB08 handshake checks the proposal mode using an extra bit in the existing byte. Replicas with different modes reject one another's handshake. The enabled setting retains the previous wire encoding.
+Set `RABIA_IDLE_PROPOSALS=0` on every replica to suppress explicit idle-marker proposals in the partitioned TCP runtime. The default `1` preserves the existing policy. A lane can still join with a real peer proposal, order a ready batch, or install a learned decision. Weak-MVC can still decide `Empty` when real proposals disagree. The idle grace timer is inactive when explicit idle proposals are disabled. The peer handshake checks the proposal mode using a bit in the mode byte. Replicas with different modes reject one another's handshake.
 
 **Progress can halt with every replica healthy.** For example, if lane 2 decides `[A]` while lanes 0 and 1 have no proposals, the global merge waits at slot 0. `[A]` can execute and reply only once decisions fill those earlier slots. The merge stall can exhaust the pipeline window and in-flight client pool. The recovery path can fetch an existing decision, and an unresolved lane still needs a real proposal. The experiment keeps routing, window bounds, and ordered application in place, so it measures that stall as part of the result.
 
@@ -51,7 +79,7 @@ The SMT checks returned all 26 expected results before and after the change. The
 
 ## Quorum-ready batch spreader
 
-The TCP runtime can now separate receiving a batch from making it eligible for proposal. Set `RABIA_BATCH_SPREADER=1` on every replica to enable the experiment. Default `0` preserves immediate proposal eligibility as a same-build control. Peer protocol `RB08` checks the mode in the connection handshake. Use the same version and mode on all replicas. Client framing and the submission contract described below apply to both modes.
+The TCP runtime can now separate receiving a batch from making it eligible for proposal. Set `RABIA_BATCH_SPREADER=1` on every replica to enable the experiment. Default `0` preserves immediate proposal eligibility as a same-build control. The peer handshake checks the spreader mode. Use the same version and mode on all replicas. Client framing and the submission contract described below apply to both modes.
 
 1. **Store and acknowledge.** The origin creates an immutable batch once and retains it before counting itself. It spreads the full batch using the existing `Request` message. A peer validates and retains a received batch, then responds to the origin with a compact `BatchAck`. Until release, the batch sits in a staging map outside that lane's proposal queue. The origin uses the existing verified sender-indexed receipt row and requires the configured majority of distinct replicas, including itself.
 2. **Release and propose.** At quorum, the origin promotes the batch locally and broadcasts `BatchReady`. A peer promotes once it has both the payload and readiness. An authenticated full proposal in the same gated mode also carries evidence of readiness. It supplies the body and can repair a missing `BatchReady`, even when the sender is a different replica from the origin. The proposer itself must have passed the gate. The ready queue keeps the existing batch-key ordering and Weak-MVC continues to compare complete commands. Idle markers and authentic learned decisions follow the existing paths. Installing a learned decision clears its staging and pending entries even if readiness traffic is still in flight.

@@ -351,6 +351,16 @@ fn full_batch_codec_rejects_truncation_and_preserves_tail() {
             )
         })
         .collect();
+    for count in [65, MAX_BATCH - 1] {
+        let requests = &reqs[..count];
+        let partial = rabia_rs::batch::build(requests, PeerId(1), 0).unwrap();
+        let msg = PeerMessage::Request(partial);
+        assert_eq!(decode(&encode(msg)), Ok(msg));
+        assert_eq!(
+            rabia_rs::batch::requests(partial).as_deref(),
+            Some(requests)
+        );
+    }
     let c = rabia_rs::batch::build(&reqs, PeerId(1), 0).unwrap();
     assert_eq!(rabia_rs::batch::requests(c), Some(reqs.clone()));
     reqs.push(reqs[0]);

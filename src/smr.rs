@@ -834,7 +834,7 @@ impl Orderer {
         requests: Vec<Request>,
         out: &mut Vec<OrderEffect>,
     ) -> Result<(), Error> {
-        if requests.is_empty() || requests.len() > 64 {
+        if requests.is_empty() || requests.len() > MAX_BATCH {
             return Err(Error::InvalidCommand);
         }
         let ordered = self.ordered.as_ref().ok_or(Error::InvalidCommand)?;

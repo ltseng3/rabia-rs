@@ -91,6 +91,11 @@ def main(replicas, *, lanes, workers, batch, group, rate=0, wait_us=0, client_co
                     time.sleep(.02)
                 samples = [dict(node=i, **sample) for i in sources
                            for sample in protocol_samples((p / f"r{i}.log").read_text())]
+                if batch > group:
+                    full = {i: max(s["full_batches"] for s in samples if s["node"] == i) for i in sources}
+                    assert all(full.values()), full
+                    assert result["unknown"] == result["rejected"] == 0, result
+                    print(f"PASS: full {batch}-operation consensus batches from {group}-operation client groups", full)
                 for i in sources:
                     work = [s for s in samples if s["node"] == i and
                             {"batch_decodes", "batch_decode_reuses", "pending_batches_examined"} <= s.keys()]
@@ -128,13 +133,18 @@ if __name__=="__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--batch64", action="store_true",
                         help="compare 32 and 64 consensus operations with group 64 on three replicas")
+    parser.add_argument("--batch128", action="store_true",
+                        help="verify full 128-operation consensus batches formed from group 64")
     parser.add_argument("--open-loop", action="store_true",
                         help="run fixed-rate single requests with server-side coalescing")
     parser.add_argument("--open-throughput", action="store_true",
                         help="exercise group 64 with multiple load-generator processes")
     parser.add_argument("--profile", action="store_true", help="collect timed thread and queue profiles over TCP")
     args = parser.parse_args()
-    if args.profile:
+    if args.batch128:
+        main(3, lanes=4, workers=2, batch=128, group=64, rate=12800,
+             wait_us=50_000, client_cores=2, profile=True)
+    elif args.profile:
         main(3, lanes=4, workers=2, batch=64, group=64, rate=6400, client_cores=2, profile=True)
     elif args.open_throughput:
         main(3, lanes=4, workers=2, batch=64, group=64, rate=6400, client_cores=2)

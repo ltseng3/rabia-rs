@@ -4,7 +4,7 @@ use vstd::prelude::*;
 
 verus! {
 
-pub const MAX_BATCH:usize=64;
+pub const MAX_BATCH:usize=128;
 pub const MAX_BATCH_TAIL:usize=MAX_BATCH-1;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]

@@ -37,8 +37,8 @@ const OVERLOADED: &[u8] = &[3];
 const MAX_CLIENT_BATCH: usize = 64;
 const CLIENT_BATCH_TAG: u8 = 6;
 const IO_TIMEOUT: Duration = Duration::from_secs(10);
-// RB08 includes proposal-mode flags in the peer handshake.
-const MAGIC: [u8; 4] = *b"RB08";
+// RB09 peers can decode a consensus batch containing up to 128 operations.
+const MAGIC: [u8; 4] = *b"RB09";
 #[derive(Clone, Debug)]
 pub struct Node {
     pub peer: SocketAddr,
@@ -100,7 +100,6 @@ impl Cluster {
     }
 
     fn proposal_mode(&self) -> u8 {
-        // Keep the RB08 encoding for clusters with idle proposals enabled.
         u8::from(self.spreader) | (u8::from(!self.idle_proposals) << 1)
     }
 }
@@ -145,6 +144,9 @@ async fn outbound_connect(c: &Cluster, own: PeerId, peer: PeerId) -> io::Result<
 async fn inbound_hello(c: &Cluster, own: PeerId, s: &mut TcpStream) -> io::Result<PeerId> {
     let mut magic = [0; 4];
     s.read_exact(&mut magic).await?;
+    if magic != MAGIC {
+        return Err(invalid("bad handshake"));
+    }
     let cluster = s.read_u64().await?;
     let seed = s.read_u64().await?;
     let n = s.read_u16().await?;
@@ -152,8 +154,7 @@ async fn inbound_hello(c: &Cluster, own: PeerId, s: &mut TcpStream) -> io::Resul
     let proposal_mode = s.read_u8().await?;
     let sender = PeerId(s.read_u16().await?);
     let recipient = s.read_u16().await?;
-    if magic != MAGIC
-        || cluster != c.id
+    if cluster != c.id
         || seed != c.seed
         || n as usize != c.nodes.len()
         || lanes != c.lanes
@@ -1540,6 +1541,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn peer_handshake_rejects_the_64_operation_protocol() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cluster = Cluster::parse("1\n2\n127.0.0.1:10000 127.0.0.1:10001\n").unwrap();
+        let mut older = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        older.write_all(b"RB08").await.unwrap();
+        let (mut accepted, _) = listener.accept().await.unwrap();
+        let error = timeout(
+            Duration::from_secs(2),
+            inbound_hello(&cluster, PeerId(0), &mut accepted),
+        )
+        .await
+        .unwrap()
+        .unwrap_err();
+        assert_eq!(error.to_string(), "bad handshake");
+    }
+
+    #[tokio::test]
     async fn peer_handshake_requires_matching_idle_mode() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let mut enabled = Cluster::parse(
@@ -1806,29 +1826,31 @@ mod tests {
         let metrics = Arc::new(Metrics::default());
         let admission = Admission {
             input,
-            credits: Arc::new(Semaphore::new(4)),
+            credits: Arc::new(Semaphore::new(crate::MAX_BATCH + 1)),
             metrics: metrics.clone(),
         };
-        let first = Operation::Get { key: 1 };
-        let second = Operation::Delete { key: 2 };
+        let full: Vec<_> = (0..crate::MAX_BATCH)
+            .map(|i| test_request(i as u64).operation)
+            .collect();
         let third = Operation::Put { key: 3, value: 4 };
-        let _first = admission.try_submit(vec![first]).unwrap().unwrap();
-        let _second = admission.try_submit(vec![second]).unwrap().unwrap();
+        for group in full.chunks(MAX_CLIENT_BATCH) {
+            assert!(admission.try_submit(group.to_vec()).unwrap().is_some());
+        }
         let origin = test_origin();
         let owner = Router {
             workers: vec![worker],
             reply,
             origin,
             lanes: 1,
-            batch_size: 2,
+            batch_size: crate::MAX_BATCH,
             wait: Duration::from_millis(250),
             metrics,
             sequence: 0,
-            pending: Vec::with_capacity(2),
+            pending: Vec::with_capacity(crate::MAX_BATCH),
             opened: None,
         };
         let task = tokio::spawn(owner.run(rx));
-        for (sequence, expected) in [vec![first, second], vec![third]].into_iter().enumerate() {
+        for (sequence, expected) in [full, vec![third]].into_iter().enumerate() {
             let work = timeout(Duration::from_secs(3), commands.recv())
                 .await
                 .unwrap()
@@ -1879,7 +1901,7 @@ mod tests {
         let mut old = retry;
         old.incarnation.client += 1;
         let put = Operation::Put { key: 9, value: 42 };
-        let overwrite = Operation::Put { key: 9, value: 99 };
+        let overwrite = vec![Operation::Put { key: 9, value: 99 }; crate::MAX_BATCH];
         let credits = Arc::new(Semaphore::new(3));
         let register_waiter = |batch| {
             let (tx, rx) = oneshot::channel();
@@ -1900,9 +1922,9 @@ mod tests {
         let retry_rx = register_waiter(retry);
         let read_rx = register_waiter(read);
         app.blocking_send(apply_work(0, earlier, &[put])).unwrap();
-        app.blocking_send(apply_work(1, old, &[overwrite])).unwrap();
+        app.blocking_send(apply_work(1, old, &overwrite)).unwrap();
         app.blocking_send(apply_work(2, retry, &[put])).unwrap();
-        app.blocking_send(apply_work(3, old, &[overwrite])).unwrap();
+        app.blocking_send(apply_work(3, old, &overwrite)).unwrap();
         app.blocking_send(apply_work(4, read, &[Operation::Get { key: 9 }]))
             .unwrap();
         app.blocking_send(apply_work(6, read, &[Operation::Get { key: 9 }]))
@@ -1913,7 +1935,10 @@ mod tests {
             "application slot out of order"
         );
         assert_eq!(metrics.applied.load(Ordering::Relaxed), 5);
-        assert_eq!(metrics.executed.load(Ordering::Relaxed), 4);
+        assert_eq!(
+            metrics.executed.load(Ordering::Relaxed),
+            crate::MAX_BATCH as u64 + 3
+        );
         assert_eq!(metrics.batch_replays.load(Ordering::Relaxed), 1);
         assert_eq!(credits.available_permits(), 0);
         assert_eq!(reply_rx.len(), 6);

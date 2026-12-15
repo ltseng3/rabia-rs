@@ -30,6 +30,7 @@ from client import FMT, frame
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 Q = shlex.quote
 MAX_OFFERED_OPS_S = 1_300_000
+MAX_CONSENSUS_BATCH = 128
 
 def parallel(nodes, fn):
     with ThreadPoolExecutor(max_workers=max(1, len(nodes))) as pool:
@@ -68,7 +69,7 @@ def cases(suite, topo):
     keys = ("pipeline_lanes","consensus_workers","consensus_batches","transport_batches",
             "total_clients","batch_wait_us","offered_ops_s","batch_spreader")
     for key, lo, hi in zip((*keys, "idle_grace_us", "idle_proposals"), (1,1,1,0,len(topo.clients),0,0,0,0,0),
-                           (64,64,64,64,4096,100000,MAX_OFFERED_OPS_S,1,100000,1), strict=True):
+                           (64,64,MAX_CONSENSUS_BATCH,64,4096,100000,MAX_OFFERED_OPS_S,1,100000,1), strict=True):
         values = suite[key]
         if not isinstance(values,list) or not values or any(type(v) is not int or not lo<=v<=hi for v in values) or len(set(values))!=len(values):
             raise ValueError(f"{key} must be a nonempty distinct integer list in {lo}..{hi}")
