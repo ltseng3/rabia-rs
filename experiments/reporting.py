@@ -110,6 +110,15 @@ def print_summary(rows, selected):
         "Spread is the difference between highest and lowest applied slot counts.",
         "Samples are asynchronous. A dash means unavailable.",
     ]
+    if any("sampled_future_consensus_received" in row for row in rows):
+        lines += ["", "Future consensus   |   Last cumulative totals, peak sampled at one replica"]
+        lines += _table(
+            ["Run", "Received", "Retained", "Duplicates", "Dropped", "Replayed", "Superseded", "Peak buffered"],
+            ([str(i), *(number(row, "sampled_future_consensus_" + field)
+                       for field in ("received", "retained", "duplicates", "dropped", "replayed", "superseded")),
+              number(row, "sampled_peak_future_consensus_buffered")]
+             for i, row in enumerate(rows, 1)),
+        )
     if any("sampled_reserved_ops" in row for row in rows):
         lines += ["", "Admission and batch formation   |   Sampled backlog peaks and cumulative batch statistics"]
         lines += _table(

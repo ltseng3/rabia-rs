@@ -1104,7 +1104,7 @@ impl Merger {
                         let merged = self.progress.merged.load(Ordering::Relaxed);
                         let applied = self.metrics.applied.load(Ordering::Relaxed);
                         eprintln!(
-                            "rabia_stats replica={} installed={} nonempty={} empty={} batch_entries={} new_requests={} local_decisions={} local_fast={} local_slow={} local_phases={} coin_requests={} learned={} applied={} executed={} merged={} demand={} buffered={} peak_buffered={} out_of_order={} idle={} lanes={} future_buffered={} catchup_requests={} catchup_decisions={} ingress_waits={} outbound_drops={} admitted_ops={} rejected_ops={} reserved_ops={} pending_batches={} submitted_batches={} submitted_ops={} full_batches={} batch_oldest_ns={} batch_decodes={} batch_decode_reuses={} pending_batches_examined={} batch_replays={} staged_batches={} spreader_acks={} spreader_released={} spreader_fetches={} spreader_ready_ns={} idle_grace_started={} idle_grace_ready={} idle_grace_early_ready={} idle_grace_expired={} idle_grace_learned={} idle_grace_wait_ns={} idle_grace_overrun_ns={}{}",
+                            "rabia_stats replica={} installed={} nonempty={} empty={} batch_entries={} new_requests={} local_decisions={} local_fast={} local_slow={} local_phases={} coin_requests={} learned={} applied={} executed={} merged={} demand={} buffered={} peak_buffered={} out_of_order={} idle={} lanes={} future_buffered={} catchup_requests={} catchup_decisions={} ingress_waits={} outbound_drops={} admitted_ops={} rejected_ops={} reserved_ops={} pending_batches={} submitted_batches={} submitted_ops={} full_batches={} batch_oldest_ns={} batch_decodes={} batch_decode_reuses={} pending_batches_examined={} batch_replays={} staged_batches={} spreader_acks={} spreader_released={} spreader_fetches={} spreader_ready_ns={} idle_grace_started={} idle_grace_ready={} idle_grace_early_ready={} idle_grace_expired={} idle_grace_learned={} idle_grace_wait_ns={} idle_grace_overrun_ns={} future_consensus_buffered={} future_consensus_received={} future_consensus_retained={} future_consensus_duplicates={} future_consensus_dropped={} future_consensus_replayed={} future_consensus_superseded={}{}",
                             self.own.0,
                             sum(|s| s.installed),
                             sum(|s| s.nonempty),
@@ -1155,6 +1155,13 @@ impl Merger {
                             sum(|s| s.idle_grace_learned),
                             sum(|s| s.idle_grace_wait_ns),
                             sum(|s| s.idle_grace_overrun_ns),
+                            sum(|s| s.future_consensus_buffered),
+                            sum(|s| s.future_consensus_received),
+                            sum(|s| s.future_consensus_retained),
+                            sum(|s| s.future_consensus_duplicates),
+                            sum(|s| s.future_consensus_dropped),
+                            sum(|s| s.future_consensus_replayed),
+                            sum(|s| s.future_consensus_superseded),
                             self.metrics.profile_fields(),
                         );
                         last = std::time::Instant::now();
@@ -1343,7 +1350,10 @@ pub async fn serve(mut c: Cluster, own: PeerId) -> io::Result<()> {
         .map_err(io::Error::other)?
         .with_all_members(c.weak_mvc_all);
     let recovery_ms = setting("RABIA_RECOVERY_INTERVAL_MS", 200, 60_000)?;
-    eprintln!("EXPERIMENT weak_mvc_all={} recovery_interval_ms={recovery_ms}", u8::from(c.weak_mvc_all));
+    eprintln!(
+        "EXPERIMENT weak_mvc_all={} recovery_interval_ms={recovery_ms}",
+        u8::from(c.weak_mvc_all)
+    );
     let lanes = setting("RABIA_PIPELINE_LANES", 1, 64)? as u16;
     let worker_count = setting("RABIA_CONSENSUS_WORKERS", 1, lanes as usize)?;
     let rounds = setting("RABIA_PIPELINE_ROUNDS", 2, 64)?;

@@ -677,6 +677,10 @@ def main():
                          "sampled_idle_grace_started","sampled_idle_grace_ready","sampled_idle_grace_early_ready",
                          "sampled_idle_grace_expired","sampled_idle_grace_learned",
                          "sampled_idle_grace_wait_us","sampled_idle_grace_overrun_us",
+                         "sampled_future_consensus_received","sampled_future_consensus_retained",
+                         "sampled_future_consensus_duplicates","sampled_future_consensus_dropped",
+                         "sampled_future_consensus_replayed","sampled_future_consensus_superseded",
+                         "sampled_future_consensus_buffered","sampled_peak_future_consensus_buffered",
                          "sampled_r0_merged","sampled_r0_applied","sampled_ingress_waits","sampled_outbound_drops","sampled_catchup_requests","sampled_catchup_decisions","sampled_max_future","sampled_applied_spread","error"]
     failures=execute_sweep(remote,topologies,plans,nodes,remote_dir,output,inventory,a.clock_tolerance_ms,fields)
     print("OUTPUT",output,flush=True)

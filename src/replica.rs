@@ -346,11 +346,13 @@ impl Replica {
 
     fn enabled_action(&self) -> Result<Option<Action>, Error> {
         let action = match &self.stage {
-            Stage::Proposals(r) if r.ready() => match uniform(r.entries(), self.config.mvc_quorum()) {
-                Uniform::Unanimous(command) => Action::State(Value::Command(command)),
-                Uniform::Mixed => Action::State(Value::Empty),
-                Uniform::InvalidQuorum => return Err(Error::InvalidQuorum),
-            },
+            Stage::Proposals(r) if r.ready() => {
+                match uniform(r.entries(), self.config.mvc_quorum()) {
+                    Uniform::Unanimous(command) => Action::State(Value::Command(command)),
+                    Uniform::Mixed => Action::State(Value::Empty),
+                    Uniform::InvalidQuorum => return Err(Error::InvalidQuorum),
+                }
+            }
             Stage::States(r) if r.ready() => {
                 match resolve_states(r.entries(), self.config.mvc_quorum()) {
                     StateResolution::Vote { vote, candidate } => Action::Vote { vote, candidate },
@@ -392,18 +394,39 @@ mod tests {
         let (mut replica, start) = Replica::new(config, PeerId(0), Slot(0), c).unwrap();
         assert_eq!(start.effects, vec![Effect::Broadcast(Message::Proposal(c))]);
         let mut deliver = |sender, message| {
-            replica.receive(Envelope {
-                slot: Slot(0),
-                sender: PeerId(sender),
-                message,
-            }).unwrap()
+            replica
+                .receive(Envelope {
+                    slot: Slot(0),
+                    sender: PeerId(sender),
+                    message,
+                })
+                .unwrap()
         };
         for (message, expected) in [
-            (Message::Proposal(c), Effect::Broadcast(Message::State { phase: Phase(0), value })),
-            (Message::State { phase: Phase(0), value }, Effect::Broadcast(Message::Vote {
-                phase: Phase(0), vote: Vote::Known(value),
-            })),
-            (Message::Vote { phase: Phase(0), vote: Vote::Known(value) }, Effect::Decide(value)),
+            (
+                Message::Proposal(c),
+                Effect::Broadcast(Message::State {
+                    phase: Phase(0),
+                    value,
+                }),
+            ),
+            (
+                Message::State {
+                    phase: Phase(0),
+                    value,
+                },
+                Effect::Broadcast(Message::Vote {
+                    phase: Phase(0),
+                    vote: Vote::Known(value),
+                }),
+            ),
+            (
+                Message::Vote {
+                    phase: Phase(0),
+                    vote: Vote::Known(value),
+                },
+                Effect::Decide(value),
+            ),
         ] {
             assert!(deliver(1, message).effects.is_empty());
             assert_eq!(deliver(1, message).status, Status::Duplicate);

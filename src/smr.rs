@@ -134,6 +134,8 @@ struct RetryCursor {
 }
 
 const RETRY_BATCHES_PER_TICK: usize = 32;
+// Separate from active deferred work: at most ~1.3 MiB of inline messages/lane.
+const FUTURE_CONSENSUS_LIMIT: usize = 256;
 
 pub(crate) fn sample_slot(global: u64) -> bool {
     // Spread the sample across lanes even when the lane count is a power of two.
@@ -182,6 +184,8 @@ pub(crate) struct Orderer {
     active: Option<Replica>,
     sent: Vec<Message>,
     deferred: Vec<(PeerId, Slot, Message)>,
+    future_consensus: BTreeMap<u64, Vec<(PeerId, Message)>>,
+    future_consensus_len: usize,
     future: SparseDecisions,
     recovery_peer: u16,
     failed: bool,
@@ -211,6 +215,13 @@ pub struct Stats {
     pub coin_requests: u64,
     pub learned: u64,
     pub future_buffered: u64,
+    pub future_consensus_buffered: u64,
+    pub future_consensus_received: u64,
+    pub future_consensus_retained: u64,
+    pub future_consensus_duplicates: u64,
+    pub future_consensus_dropped: u64,
+    pub future_consensus_replayed: u64,
+    pub future_consensus_superseded: u64,
     pub pending_batches: u64,
     pub catchup_requests: u64,
     pub catchup_decisions: u64,
@@ -288,6 +299,7 @@ impl Orderer {
     pub fn stats(&self) -> Stats {
         Stats {
             future_buffered: self.future.len() as u64,
+            future_consensus_buffered: self.future_consensus_len as u64,
             pending_batches: self.pending.len() as u64,
             staged_batches: self.spreader.as_ref().map_or(0, |s| s.staged.len() as u64),
             ..self.stats
@@ -318,6 +330,8 @@ impl Orderer {
             active: None,
             sent: Vec::new(),
             deferred: Vec::new(),
+            future_consensus: BTreeMap::new(),
+            future_consensus_len: 0,
             future: SparseDecisions::new(limits.max_log as u64),
             recovery_peer: (id.0 + 1) % config.replicas(),
             failed: false,
@@ -702,8 +716,8 @@ impl Orderer {
                         }
                     }
                     PeerMessage::Consensus { slot, message } => {
-                        if slot.0 >= self.ceiling {
-                            return Ok(());
+                        if slot.0 >= self.ceiling && slot.0 >= self.next_slot().0 {
+                            return self.retain_future_consensus(sender, slot, message);
                         }
                         match message {
                             Message::Proposal(c) if slot.0 >= self.next_slot().0 => {
@@ -829,6 +843,65 @@ impl Orderer {
         }
         Ok(())
     }
+    // Receipt does not confer eligibility. In particular, do not remember or
+    // stage proposals for a closed window: that would change current-slot
+    // selection and spreader readiness. Replay through the ordinary handler.
+    fn retain_future_consensus(
+        &mut self,
+        sender: PeerId,
+        slot: Slot,
+        message: Message,
+    ) -> Result<(), Error> {
+        self.stats.future_consensus_received =
+            self.stats.future_consensus_received.saturating_add(1);
+        if self
+            .future_consensus
+            .get(&slot.0)
+            .is_some_and(|row| row.contains(&(sender, message)))
+        {
+            self.stats.future_consensus_duplicates =
+                self.stats.future_consensus_duplicates.saturating_add(1);
+            return Ok(());
+        }
+        // A saturated speculative buffer must not fail the active lane.
+        // The existing replay/catch-up protocol repairs explicitly counted loss.
+        if slot.0 >= self.limits.max_log as u64
+            || self.future_consensus_len >= FUTURE_CONSENSUS_LIMIT.min(self.limits.max_deferred)
+        {
+            self.stats.future_consensus_dropped =
+                self.stats.future_consensus_dropped.saturating_add(1);
+            return Ok(());
+        }
+        match message {
+            Message::Proposal(c)
+            | Message::State {
+                value: Value::Command(c),
+                ..
+            }
+            | Message::Vote {
+                vote: crate::Vote::Known(Value::Command(c)),
+                ..
+            } => {
+                self.validate(c)?;
+            }
+            _ => {}
+        }
+        self.future_consensus
+            .entry(slot.0)
+            .or_default()
+            .push((sender, message));
+        self.future_consensus_len += 1;
+        self.stats.future_consensus_retained =
+            self.stats.future_consensus_retained.saturating_add(1);
+        Ok(())
+    }
+
+    fn take_future_consensus(&mut self, slot: Slot) -> Vec<(PeerId, Message)> {
+        let messages = self.future_consensus.remove(&slot.0).unwrap_or_default();
+        self.future_consensus_len -= messages.len();
+        messages
+    }
+
     fn admit_group(
         &mut self,
         requests: Vec<Request>,
@@ -1070,6 +1143,9 @@ impl Orderer {
         self.active = None;
         self.sent.clear();
         self.deferred.retain(|(_, s, _)| s.0 > slot.0);
+        let superseded = self.take_future_consensus(slot).len() as u64;
+        self.stats.future_consensus_superseded =
+            self.stats.future_consensus_superseded.saturating_add(superseded);
         out.push(OrderEffect::Broadcast(PeerMessage::Decision {
             slot,
             value,
@@ -1089,6 +1165,16 @@ impl Orderer {
             if let Some(v) = self.future.take(self.next_slot().0) {
                 self.finish(v, None, true, out, clock)?;
                 continue;
+            }
+            let slot = self.next_slot();
+            for (sender, message) in self.take_future_consensus(slot) {
+                self.stats.future_consensus_replayed =
+                    self.stats.future_consensus_replayed.saturating_add(1);
+                self.handle(
+                    Event::Peer(sender, PeerMessage::Consensus { slot, message }),
+                    out,
+                    clock,
+                )?;
             }
             if self.active.is_none() {
                 let fallback = self.deferred.iter().find_map(|(_, s, m)| {
@@ -1874,6 +1960,184 @@ mod recovery_tests {
         assert_eq!(o.stats().future_buffered, 0);
         assert_eq!(o.log(), &[Value::Empty, Value::Command(command)]);
     }
+    #[test]
+    fn future_consensus_replays_all_phases_without_tick_in_both_modes() {
+        for all in [false, true] {
+            let config = Config::new(3).unwrap().with_all_members(all);
+            let mut o = Orderer::new(config, PeerId(0), 1, Limits::default()).unwrap();
+            o.set_window(0, 0);
+            let command = batch::build(&[put(1)], PeerId(1), 0).unwrap();
+            let value = Value::Command(command);
+            // Deliver phases out of order, including an exact retransmission.
+            for message in [
+                Message::Vote {
+                    phase: Phase(0),
+                    vote: crate::Vote::Known(value),
+                },
+                Message::State {
+                    phase: Phase(0),
+                    value,
+                },
+                Message::Proposal(command),
+            ] {
+                for sender in [1, 2, 1] {
+                    assert!(
+                        remote(
+                            &mut o,
+                            sender,
+                            PeerMessage::Consensus {
+                                slot: Slot(0),
+                                message,
+                            },
+                        )
+                        .is_empty()
+                    );
+                }
+            }
+            assert!(o.pending.is_empty());
+            assert!(o.active.is_none());
+            assert!(o.log().is_empty());
+            assert_eq!(o.stats().future_consensus_buffered, 6);
+            assert_eq!(o.stats().future_consensus_duplicates, 3);
+            o.set_window(1, 0);
+            let effects = o.step(Event::Wake).unwrap();
+            assert_eq!(o.log(), &[value]);
+            assert!(effects.iter().any(|e| matches!(
+                e,
+                OrderEffect::Apply(Slot(0), v, _) if *v == value
+            )));
+            assert_eq!(o.stats().local_decisions, 1);
+            assert_eq!(o.stats().future_consensus_buffered, 0);
+            assert_eq!(o.stats().future_consensus_replayed, 6);
+            assert_eq!(o.stats().catchup_requests, 0);
+        }
+    }
+
+    #[test]
+    fn future_consensus_is_bounded_and_learned_slots_purge_it() {
+        let limits = Limits {
+            max_deferred: 1,
+            ..Limits::default()
+        };
+        let mut o = Orderer::new(Config::new(3).unwrap(), PeerId(0), 1, limits).unwrap();
+        o.set_window(0, 0);
+        let command = batch::build(&[put(1)], PeerId(1), 0).unwrap();
+        let message = Message::Proposal(command);
+        for slot in [0, 0, 1] {
+            assert!(
+                remote(
+                    &mut o,
+                    1,
+                    PeerMessage::Consensus {
+                        slot: Slot(slot),
+                        message,
+                    },
+                )
+                .is_empty()
+            );
+        }
+        assert_eq!(o.stats().future_consensus_buffered, 1);
+        assert_eq!(o.stats().future_consensus_retained, 1);
+        assert_eq!(o.stats().future_consensus_duplicates, 1);
+        assert_eq!(o.stats().future_consensus_dropped, 1);
+        remote(
+            &mut o,
+            1,
+            PeerMessage::Decision {
+                slot: Slot(0),
+                value: Value::Empty,
+            },
+        );
+        o.set_window(1, 0);
+        o.step(Event::Wake).unwrap();
+        assert_eq!(o.log(), &[Value::Empty]);
+        assert!(o.pending.is_empty());
+        assert_eq!(o.stats().future_consensus_buffered, 0);
+        assert_eq!(o.stats().future_consensus_superseded, 1);
+        assert_eq!(o.stats().future_consensus_replayed, 0);
+        assert!(!o.failed());
+    }
+
+    #[test]
+    fn future_consensus_later_slot_cannot_influence_current_selection() {
+        let mut o = Orderer::new(Config::new(3).unwrap(), PeerId(0), 1, Limits::default()).unwrap();
+        o.set_window(1, 0);
+        let earlier = batch::build(&[put(1)], PeerId(1), 1).unwrap();
+        let later = batch::build(&[put(2)], PeerId(1), 0).unwrap();
+        let future = PeerMessage::Consensus {
+            slot: Slot(2),
+            message: Message::Proposal(later),
+        };
+        assert!(remote(&mut o, 1, future).is_empty());
+        assert!(o.pending.is_empty());
+        let effects = remote(
+            &mut o,
+            1,
+            PeerMessage::Consensus {
+                slot: Slot(0),
+                message: Message::Proposal(earlier),
+            },
+        );
+        assert!(launched(&effects, earlier));
+        assert!(!launched(&effects, later));
+        remote(
+            &mut o,
+            1,
+            PeerMessage::Decision {
+                slot: Slot(0),
+                value: Value::Command(earlier),
+            },
+        );
+        assert_eq!(o.stats().future_consensus_buffered, 1);
+        o.set_window(3, 0);
+        assert!(o.step(Event::Wake).unwrap().is_empty());
+        assert!(o.pending.is_empty());
+        remote(
+            &mut o,
+            1,
+            PeerMessage::Decision {
+                slot: Slot(1),
+                value: Value::Empty,
+            },
+        );
+        assert_eq!(o.next_slot(), Slot(2));
+        assert_eq!(o.stats().future_consensus_buffered, 0);
+        assert_eq!(o.stats().future_consensus_replayed, 1);
+        assert_eq!(o.stats().future_consensus_superseded, 0);
+        assert!(o.active.is_some());
+        assert_eq!(o.pending.len(), 1);
+    }
+
+    #[test]
+    fn future_consensus_rejects_invalid_sender_and_command() {
+        let config = Config::new(3).unwrap();
+        let mut o = Orderer::new(config, PeerId(0), 1, Limits::default()).unwrap();
+        o.set_window(0, 0);
+        let command = batch::build(&[put(1)], PeerId(1), 0).unwrap();
+        let event = PeerMessage::Consensus {
+            slot: Slot(0),
+            message: Message::Proposal(command),
+        };
+        assert_eq!(
+            o.step(Event::Peer(PeerId(0), event)),
+            Err(Error::InvalidPeer)
+        );
+        let mut o = Orderer::new(config, PeerId(0), 1, Limits::default()).unwrap();
+        o.set_window(0, 0);
+        let invalid = batch::build(&[put(1)], PeerId(3), 0).unwrap();
+        assert_eq!(
+            o.step(Event::Peer(
+                PeerId(1),
+                PeerMessage::Consensus {
+                    slot: Slot(0),
+                    message: Message::Proposal(invalid),
+                },
+            )),
+            Err(Error::InvalidCommand)
+        );
+        assert_eq!(o.stats().future_consensus_buffered, 0);
+    }
+
     #[test]
     fn learns_far_future_beyond_active_window_and_drains_in_order() {
         let mut o = Orderer::new(Config::new(3).unwrap(), PeerId(0), 1, Limits::default()).unwrap();

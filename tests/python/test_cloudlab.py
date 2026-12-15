@@ -12,7 +12,7 @@ sys.path.insert(0, str(ROOT / "experiments"))
 from cluster import Remote, Topology, discover_ipoib
 from run import (cases, client_plan, server_env, stop_node, start_node, status,
                  target_plan, execute_sweep, wait_for, resolve_topologies, summarize_case)
-from metrics import summarize, protocol_samples, queue_drops
+from metrics import summarize, protocol_samples, queue_drops, replica_summary
 
 class TestExperiments(unittest.TestCase):
     def setUp(self):
@@ -33,6 +33,27 @@ class TestExperiments(unittest.TestCase):
         for override in (dict(weak_mvc_all=[2]), dict(recovery_interval_ms=[0])):
             with self.assertRaises(ValueError):
                 cases(dict(self.suite, **override), self.topo)
+
+    def test_future_consensus_diagnostics_accounting(self):
+        first = dict(future_consensus_received=5, future_consensus_retained=3,
+                     future_consensus_duplicates=1, future_consensus_dropped=1,
+                     future_consensus_replayed=0, future_consensus_superseded=0,
+                     future_consensus_buffered=3)
+        last = dict(first, future_consensus_replayed=1,
+                    future_consensus_superseded=1, future_consensus_buffered=1)
+        samples = [dict(first, node=0), dict(first, node=1),
+                   dict(last, node=0), dict(last, node=1)]
+        summary = replica_summary([0, 1], samples, {0: 0, 1: 0})
+        self.assertEqual(summary["sampled_future_consensus_received"], 10)
+        self.assertEqual(summary["sampled_future_consensus_retained"], 6)
+        self.assertEqual(summary["sampled_future_consensus_duplicates"], 2)
+        self.assertEqual(summary["sampled_future_consensus_dropped"], 2)
+        self.assertEqual(summary["sampled_future_consensus_replayed"], 2)
+        self.assertEqual(summary["sampled_future_consensus_superseded"], 2)
+        self.assertEqual(summary["sampled_future_consensus_buffered"], 1)
+        self.assertEqual(summary["sampled_peak_future_consensus_buffered"], 3)
+        self.assertNotIn("sampled_future_consensus_received",
+                         replica_summary([0, 1], samples[:1], {}))
 
     def test_topologies(self):
         self.assertEqual(self.topo.replicas,(1,2,3))

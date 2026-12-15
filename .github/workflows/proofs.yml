@@ -6,6 +6,38 @@ on:
 permissions:
   contents: read
 jobs:
+  smt:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Install system SMT solver
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libz3-dev
+      - name: Compare parent and candidate SMT gates
+        shell: bash
+        run: |
+          set -euxo pipefail
+          mkdir -p evidence/smt-parent evidence/smt-candidate
+          baseline="$RUNNER_TEMP/smt-parent"
+          mkdir -p "$baseline/evidence"
+          git archive HEAD^ checks | tar -x -C "$baseline"
+          git rev-parse HEAD^ | tee evidence/smt-parent/commit.txt
+          git rev-parse HEAD | tee evidence/smt-candidate/commit.txt
+          (cd "$baseline"; sha256sum checks/{run_smt.sh,check_parametric.py,check_histories.py,z3lib.py}; bash checks/run_smt.sh) 2>&1 | tee evidence/smt-parent/run.log
+          (sha256sum checks/{run_smt.sh,check_parametric.py,check_histories.py,z3lib.py}; bash checks/run_smt.sh) 2>&1 | tee evidence/smt-candidate/run.log
+          cp "$baseline/evidence/"*.log evidence/smt-parent/
+          cp evidence/parametric.log evidence/histories.log evidence/smt-candidate/
+      - name: Save SMT evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: smt-evidence
+          path: evidence/smt-*/
   verus:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
