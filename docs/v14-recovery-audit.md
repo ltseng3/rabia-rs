@@ -56,3 +56,59 @@ The script first previews every trial and uses Sweep.publish for combined
 results and the SCP command. This tooling has not been executed on V14 or
 CloudLab; exact source must be recovered first. All replicas must run matching
 binaries on a fresh cluster.
+
+## Follow-up: seven earlier verification archives
+
+Archive metadata establishes this exact chain (left to right, each next commit
+records the preceding one as its baseline or prerequisite):
+
+    fa818bbc068adede3de88af1ba27fcdbace6ea6e (profiling)
+      -> 4a3f03d3dd320ce85ecd83a24e6753b7f47d0a5c (index growth)
+      -> ... -> 4cd032954587ec663836652c39e73fccb5b8c6e8 (reply dispatch)
+      -> 0df9a84be94cc9a0fd8a0ae15c8585a3ddb8bea4 (ceiling sweep)
+      -> 3c8c1782fba292f8e3418316c98a5df992bd9892 (decoded batches)
+      -> a1b9dc38295cf3cd6c7618e5d6e05d8059bb655c (stateless submission)
+      -> f726b6f43d245d33e2acefbb35634b6cad74409e (quorum-ready spreader)
+      -> fecc83e43ec2a047ccf61d2fb7331349abb3f6b0 (idle grace)
+      -> 83fa461c4e61251d2e27585c4a1911c8e0eed1e1 (no-idle)
+      -> 3fc08840cde0209e7b790226c4a4a757ea328f4b (batch128)
+
+GitHub exact commit lookups succeeded for index growth, ceiling sweep and
+decoded batches, and returned no commit found for all five V10-V14 revisions.
+No attached archive contains the Git pack, patch or complete source snapshot.
+
+The V10-V14 source manifests report byte-identical contents for Cargo.lock,
+reference/sources.lock, all five listed spec roots (weak_mvc, operational,
+value_carrying, ledger_entry, batch_apply_entry), src/kv.rs, src/sender_row.rs
+and src/batch_apply.rs. This is evidence of unchanged files, not of an
+unchanged runtime refinement or independent re-verification.
+
+| Version | Rust debug passed | Python passed |
+| --- | ---: | ---: |
+| V10 stateless | 45 | 48 |
+| V11 spreader | 52 | 50 |
+| V12 idle grace | 59 | 52 |
+| V13 no-idle | 62 | 54 |
+| V14 batch128 | 63 | 55 |
+
+Each Rust debug log also reports one ignored test, separately exercised in
+some archives. Counts come from recorded logs, not new executions.
+
+V13 -> V14 SHA-256 manifest comparison: 10 existing paths changed and
+experiments/suites/batch128.json was added. See docs/v14-changed-files.sha256
+for the exact archived V14 fingerprints for all eleven paths. In particular,
+src/rules.rs, src/runtime.rs and src/smr.rs changed, but src/wire.rs did not.
+The wire compatibility claim therefore needs inspection of the recovered
+runtime/handshake code, not an assumption that wire.rs changed.
+
+Recovery helper: scripts/recover-v10-v14.sh publishes every locally available
+exact revision in one non-forced atomic push, without checking out older
+branches. It then checks out exact V14 only if present, refuses tracked edits,
+and validates the eleven V14 fingerprints before indicating readiness.
+V10 and V11 branch names are newly chosen descriptive names; V12-V14 use the
+archived names. Run only in the intended repository with origin configured
+to the user's GitHub repository. Requires the tooling remote-tracking ref to
+have been fetched. A shallow checkout or missing parent objects may prevent
+a push; the helper does not invent history or fetch nonexistent commits.
+No V10-V14 sources, Rust tests or actual CloudLab runs were recovered or
+executed during this follow-up.
