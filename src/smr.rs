@@ -1144,8 +1144,10 @@ impl Orderer {
         self.sent.clear();
         self.deferred.retain(|(_, s, _)| s.0 > slot.0);
         let superseded = self.take_future_consensus(slot).len() as u64;
-        self.stats.future_consensus_superseded =
-            self.stats.future_consensus_superseded.saturating_add(superseded);
+        self.stats.future_consensus_superseded = self
+            .stats
+            .future_consensus_superseded
+            .saturating_add(superseded);
         out.push(OrderEffect::Broadcast(PeerMessage::Decision {
             slot,
             value,
