@@ -52,6 +52,7 @@ pub struct Cluster {
     lanes: u16,
     spreader: bool,
     idle_proposals: bool,
+    weak_mvc_all: bool,
 }
 fn invalid(s: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, s)
@@ -96,11 +97,14 @@ impl Cluster {
             lanes: 1,
             spreader: false,
             idle_proposals: true,
+            weak_mvc_all: false,
         })
     }
 
     fn proposal_mode(&self) -> u8 {
-        u8::from(self.spreader) | (u8::from(!self.idle_proposals) << 1)
+        u8::from(self.spreader)
+            | (u8::from(!self.idle_proposals) << 1)
+            | (u8::from(self.weak_mvc_all) << 2)
     }
 }
 enum Input {
@@ -1235,7 +1239,8 @@ async fn peer_service(
         dispatchers.spawn(dispatch(rx, writers.clone(), metrics.clone()));
     }
     let slots = Arc::new(Semaphore::new(c.nodes.len() * 2 + 8));
-    let mut tick = interval(Duration::from_millis(200));
+    let recovery_ms = setting("RABIA_RECOVERY_INTERVAL_MS", 200, 60_000)?;
+    let mut tick = interval(Duration::from_millis(recovery_ms as u64));
     tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
     loop {
         tokio::select! {
@@ -1333,7 +1338,12 @@ pub async fn serve(mut c: Cluster, own: PeerId) -> io::Result<()> {
         .get(own.0 as usize)
         .ok_or(invalid("local ID"))?
         .clone();
-    let config = Config::new(c.nodes.len() as u16).map_err(io::Error::other)?;
+    c.weak_mvc_all = setting_range("RABIA_WEAK_MVC_ALL", 0, 0, 1)? == 1;
+    let config = Config::new(c.nodes.len() as u16)
+        .map_err(io::Error::other)?
+        .with_all_members(c.weak_mvc_all);
+    let recovery_ms = setting("RABIA_RECOVERY_INTERVAL_MS", 200, 60_000)?;
+    eprintln!("EXPERIMENT weak_mvc_all={} recovery_interval_ms={recovery_ms}", u8::from(c.weak_mvc_all));
     let lanes = setting("RABIA_PIPELINE_LANES", 1, 64)? as u16;
     let worker_count = setting("RABIA_CONSENSUS_WORKERS", 1, lanes as usize)?;
     let rounds = setting("RABIA_PIPELINE_ROUNDS", 2, 64)?;

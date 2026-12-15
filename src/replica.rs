@@ -77,17 +77,22 @@ impl std::fmt::Display for Error {
 impl std::error::Error for Error {}
 
 /// Static dense IDs [0,n); n must be positive odd. n=1 is useful for tests.
-/// This first implementation uses exact q=n-f=(n+1)/2.
+/// The default is exact q=n-f=(n+1)/2. An experimental all-member
+/// mode deliberately gives up progress after a member stops responding.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Config {
     n: u16,
+    all_members: bool,
 }
 impl Config {
     pub fn new(n: u16) -> Result<Self, Error> {
         if n == 0 || n.is_multiple_of(2) {
             return Err(Error::InvalidMembership);
         }
-        Ok(Self { n })
+        Ok(Self {
+            n,
+            all_members: false,
+        })
     }
     pub fn replicas(self) -> u16 {
         self.n
@@ -95,11 +100,24 @@ impl Config {
     pub fn quorum(self) -> usize {
         usize::from(self.n).div_ceil(2)
     }
+    /// Fault-free benchmark mode: require every member in each Weak-MVC row.
+    /// Does not alter the majority used by the separate batch spreader.
+    pub fn with_all_members(mut self, enabled: bool) -> Self {
+        self.all_members = enabled;
+        self
+    }
+    fn mvc_quorum(self) -> usize {
+        if self.all_members {
+            usize::from(self.n)
+        } else {
+            self.quorum()
+        }
+    }
     fn contains(self, peer: PeerId) -> bool {
         peer.0 < self.n
     }
     fn collector<T: ExactEq>(self, id: PeerId, own: T) -> Result<Collector<T>, Error> {
-        Collector::new(usize::from(self.n), self.quorum(), id, own)
+        Collector::new(usize::from(self.n), self.mvc_quorum(), id, own)
     }
 }
 
@@ -328,13 +346,13 @@ impl Replica {
 
     fn enabled_action(&self) -> Result<Option<Action>, Error> {
         let action = match &self.stage {
-            Stage::Proposals(r) if r.ready() => match uniform(r.entries(), self.config.quorum()) {
+            Stage::Proposals(r) if r.ready() => match uniform(r.entries(), self.config.mvc_quorum()) {
                 Uniform::Unanimous(command) => Action::State(Value::Command(command)),
                 Uniform::Mixed => Action::State(Value::Empty),
                 Uniform::InvalidQuorum => return Err(Error::InvalidQuorum),
             },
             Stage::States(r) if r.ready() => {
-                match resolve_states(r.entries(), self.config.quorum()) {
+                match resolve_states(r.entries(), self.config.mvc_quorum()) {
                     StateResolution::Vote { vote, candidate } => Action::Vote { vote, candidate },
                     StateResolution::Conflict => return Err(Error::ConflictingCandidates),
                     StateResolution::InvalidQuorum => return Err(Error::InvalidQuorum),
@@ -344,7 +362,7 @@ impl Replica {
                 received,
                 candidate,
             } if received.ready() => {
-                match resolve_votes(received.entries(), self.config.quorum()) {
+                match resolve_votes(received.entries(), self.config.mvc_quorum()) {
                     Resolution::Decide(value) => Action::Decide(value),
                     Resolution::Advance(value) => Action::Advance(value),
                     Resolution::AllUnknown => {
@@ -363,6 +381,36 @@ impl Replica {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn all_members_waits_for_distinct_third_sender_in_every_stage() {
+        let c = Command::sample(1);
+        let value = Value::Command(c);
+        let config = Config::new(3).unwrap().with_all_members(true);
+        assert_eq!(config.quorum(), 2);
+        assert_eq!(config.mvc_quorum(), 3);
+        let (mut replica, start) = Replica::new(config, PeerId(0), Slot(0), c).unwrap();
+        assert_eq!(start.effects, vec![Effect::Broadcast(Message::Proposal(c))]);
+        let mut deliver = |sender, message| {
+            replica.receive(Envelope {
+                slot: Slot(0),
+                sender: PeerId(sender),
+                message,
+            }).unwrap()
+        };
+        for (message, expected) in [
+            (Message::Proposal(c), Effect::Broadcast(Message::State { phase: Phase(0), value })),
+            (Message::State { phase: Phase(0), value }, Effect::Broadcast(Message::Vote {
+                phase: Phase(0), vote: Vote::Known(value),
+            })),
+            (Message::Vote { phase: Phase(0), vote: Vote::Known(value) }, Effect::Decide(value)),
+        ] {
+            assert!(deliver(1, message).effects.is_empty());
+            assert_eq!(deliver(1, message).status, Status::Duplicate);
+            assert_eq!(deliver(2, message).effects, vec![expected]);
+        }
+        assert_eq!(replica.decision(), Some(value));
+    }
 
     #[test]
     fn phase_counter_exhaustion_fails_closed() {

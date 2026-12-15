@@ -10,13 +10,16 @@ import tempfile
 
 
 def case_label(case):
-    return " ".join(f"{label}={case.get(key, '?')}" for label, key in (
+    label = " ".join(f"{label}={case.get(key, '?')}" for label, key in (
         ("replicas", "replicas"), ("lanes", "pipeline_lanes"), ("workers", "consensus_workers"),
         ("batch", "consensus_batch"), ("group", "transport_batch"), ("clients", "total_clients"),
         ("batch_wait_us", "batch_wait_us"), ("offered_ops_s", "offered_ops_s"),
         ("batch_spreader", "batch_spreader"), ("idle_grace_us", "idle_grace_us"),
         ("idle_proposals", "idle_proposals"), ("repeat", "repeat"),
     ))
+    if "weak_mvc_all" in case:
+        label += f" weak_mvc_all={case['weak_mvc_all']} recovery_interval_ms={case['recovery_interval_ms']}"
+    return label
 
 
 def _table(headers, data):
@@ -40,7 +43,8 @@ def print_summary(rows, selected):
         columns.append(("Idle on", "idle_proposals"))
     for label, field in (("Wait µs", "batch_wait_us"), ("Clients", "total_clients"), ("Group", "transport_batch"),
                          ("Workers", "consensus_workers"), ("Gen cores/host", "client_cores"), ("Queue", "queue_capacity"),
-                         ("Spreader", "batch_spreader"), ("Grace µs", "idle_grace_us"), ("Repeat", "repeat")):
+                         ("Spreader", "batch_spreader"), ("Grace µs", "idle_grace_us"),
+                         ("All n", "weak_mvc_all"), ("Recovery ms", "recovery_interval_ms"), ("Repeat", "repeat")):
         values = {row.get(field) for row in rows}
         if len(values) > 1:
             columns.append((label, field))

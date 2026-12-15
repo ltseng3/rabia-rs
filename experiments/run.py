@@ -51,6 +51,8 @@ def cases(suite, topo):
     suite.setdefault("batch_spreader", [0])
     suite.setdefault("idle_grace_us", [0])
     suite.setdefault("idle_proposals", [1])
+    suite.setdefault("weak_mvc_all", [0])
+    suite.setdefault("recovery_interval_ms", [200])
     suite.setdefault("offered_ops_s", [0])
     suite.setdefault("send_lag_us", 5000)
     suite.setdefault("profile", False)
@@ -68,8 +70,9 @@ def cases(suite, topo):
         integer(suite,key,lo,hi)
     keys = ("pipeline_lanes","consensus_workers","consensus_batches","transport_batches",
             "total_clients","batch_wait_us","offered_ops_s","batch_spreader")
-    for key, lo, hi in zip((*keys, "idle_grace_us", "idle_proposals"), (1,1,1,0,len(topo.clients),0,0,0,0,0),
-                           (64,64,MAX_CONSENSUS_BATCH,64,4096,100000,MAX_OFFERED_OPS_S,1,100000,1), strict=True):
+    for key, lo, hi in zip((*keys, "idle_grace_us", "idle_proposals", "weak_mvc_all", "recovery_interval_ms"),
+                           (1,1,1,0,len(topo.clients),0,0,0,0,0,0,1),
+                           (64,64,MAX_CONSENSUS_BATCH,64,4096,100000,MAX_OFFERED_OPS_S,1,100000,1,1,60000), strict=True):
         values = suite[key]
         if not isinstance(values,list) or not values or any(type(v) is not int or not lo<=v<=hi for v in values) or len(set(values))!=len(values):
             raise ValueError(f"{key} must be a nonempty distinct integer list in {lo}..{hi}")
@@ -79,8 +82,9 @@ def cases(suite, topo):
     modes = suite["idle_proposals"]
     paired_modes = [(repeat, mode) for repeat in range(suite["repetitions"])
                     for mode in (modes if repeat % 2 == 0 else reversed(modes))]
-    for lanes,workers,cb,batch,clients,wait,rate,spreader,(repeat,mode),delay in itertools.product(
-        *(suite[k] for k in keys), paired_modes, suite["idle_grace_us"]):
+    for lanes,workers,cb,batch,clients,wait,rate,spreader,(repeat,mode),delay,all_members,recovery_ms in itertools.product(
+        *(suite[k] for k in keys), paired_modes, suite["idle_grace_us"],
+        suite["weak_mvc_all"], suite["recovery_interval_ms"]):
         if workers>lanes:
             continue
         targets=target_plan(topo,clients)
@@ -89,6 +93,7 @@ def cases(suite, topo):
             pipeline_lanes=lanes,consensus_workers=workers,consensus_batch=cb,
             transport_batch=batch,total_clients=clients,inflight=clients*max(1,batch),
             batch_wait_us=wait,offered_ops_s=rate,batch_spreader=spreader,idle_grace_us=delay,idle_proposals=mode,
+            weak_mvc_all=all_members,recovery_interval_ms=recovery_ms,
             repeat=repeat,max_inflight_per_replica=max(loads)*max(1,batch),**{k:suite[k] for k in (
                 "server_cores","client_cores","client_workers","peer_workers","peer_batch",
                 "pipeline_rounds","app_window","queue_capacity","admission_operations","client_connections",
@@ -134,6 +139,8 @@ def server_env(case):
     settings["RABIA_BATCH_SPREADER"] = str(case.get("batch_spreader", 0))
     settings["RABIA_IDLE_GRACE_US"] = str(case.get("idle_grace_us", 0))
     settings["RABIA_IDLE_PROPOSALS"] = str(case.get("idle_proposals", 1))
+    settings["RABIA_WEAK_MVC_ALL"] = str(case.get("weak_mvc_all", 0))
+    settings["RABIA_RECOVERY_INTERVAL_MS"] = str(case.get("recovery_interval_ms", 200))
     if case.get("profile"):
         settings["RABIA_PROFILE"] = "1"
     return settings
@@ -330,6 +337,10 @@ def run_case(remote,topo,case,remote_dir,output,inventory,tolerance):
         name += f"-grace{case['idle_grace_us']}"
     if not case.get("idle_proposals", 1):
         name += "-no-idle"
+    if case.get("weak_mvc_all", 0):
+        name += "-alln"
+    if case.get("recovery_interval_ms", 200) != 200:
+        name += f"-recovery{case['recovery_interval_ms']}"
     result_dir=output/name
     result_dir.mkdir()
     folder=remote_dir+"/runs/"+trial_id
