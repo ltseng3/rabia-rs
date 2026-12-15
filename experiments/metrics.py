@@ -119,13 +119,14 @@ def replica_summary(replicas, samples, drops):
     for field, aggregate in (
         ("ingress_waits", sum), ("outbound_drops", sum), ("catchup_requests", sum),
         ("catchup_decisions", sum), ("future_buffered", max),
+        ("spreader_acks", sum), ("spreader_released", sum), ("spreader_fetches", sum),
         ("applied", lambda values: max(values) - min(values)),
     ):
         if all(field in last.get(n, {}) for n in replicas):
             name = {"future_buffered": "max_future", "applied": "applied_spread"}.get(field, field)
             summary["sampled_" + name] = aggregate([last[n][field] for n in replicas])
 
-    for field in ("reserved_ops", "pending_batches"):
+    for field in ("reserved_ops", "pending_batches", "staged_batches"):
         if all(field in last.get(n, {}) for n in replicas):
             summary["sampled_" + field] = max(last[n][field] for n in replicas)
             summary["sampled_peak_" + field] = max(s[field] for s in samples if field in s)

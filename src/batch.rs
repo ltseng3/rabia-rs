@@ -15,7 +15,7 @@ pub enum BatchError {
 
 /// Sequence comes first to preserve the lane's proposal ordering.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
-pub(crate) struct BatchId {
+pub struct BatchId {
     pub(crate) sequence: u64,
     pub(crate) proxy: u16,
     pub(crate) incarnation: RequestId,

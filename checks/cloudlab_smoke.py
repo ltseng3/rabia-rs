@@ -96,6 +96,13 @@ def main(replicas, *, lanes, workers, batch, group, rate=0, wait_us=0, client_co
                             {"batch_decodes", "batch_decode_reuses", "pending_batches_examined"} <= s.keys()]
                     assert work and max(s["batch_decodes"] for s in work) > 0, (i, work)
                     assert max(s["pending_batches_examined"] for s in work) == 0, (i, work)
+                if env.get("RABIA_BATCH_SPREADER") == "1":
+                    assert sum(max(s["spreader_released"] for s in samples if s["node"] == i) for i in sources) > 0
+                    assert sum(max(s["spreader_acks"] for s in samples if s["node"] == i) for i in sources) > 0
+                for i in sources:
+                    trace = (p / f"r{i}.log").read_text()
+                    assert "rabia_decision replica=" in trace
+                assert any("rabia_proposal slot=" in (p / f"r{i}.log").read_text() for i in sources)
                 errors = collect_profile(p, sources, samples, begin, duration * 10**9)
                 assert not errors, errors
                 queues = list(csv.DictReader((p / "profile-queues.csv").read_text().splitlines()))

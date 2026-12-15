@@ -98,6 +98,22 @@ class TestReporting(unittest.TestCase):
         self.assertIn("1/2 attempted",stream.getvalue())
         self.assertIn("190,768",stream.getvalue())
         self.assertIn("timeout",stream.getvalue())
+
+    def test_spreader_summary_uses_peaks_and_last_counters(self):
+        stats = replica_summary((0, 1), [
+            dict(node=0, staged_batches=12, spreader_acks=2, spreader_released=1, spreader_fetches=0),
+            dict(node=0, staged_batches=3, spreader_acks=7, spreader_released=4, spreader_fetches=0),
+            dict(node=1, staged_batches=4, spreader_acks=8, spreader_released=6, spreader_fetches=1),
+        ], {})
+        self.assertEqual(stats["sampled_peak_staged_batches"], 12)
+        self.assertEqual(stats["sampled_spreader_acks"], 15)
+        self.assertEqual(stats["sampled_spreader_released"], 10)
+        stream = io.StringIO()
+        with contextlib.redirect_stdout(stream):
+            print_summary([dict(status="OK", batch_spreader=1, **stats)], 1)
+        self.assertIn("Batch spreader", stream.getvalue())
+        self.assertIn("ACKs counted", stream.getvalue())
+
     def test_queue_capacity(self):
         t=Topology.load(ROOT/"experiments/topologies/apt5_three.json")
         suite=json.loads((ROOT/"experiments/suites/quick.json").read_text())

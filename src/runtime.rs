@@ -5,7 +5,7 @@ use crate::batch::{self, BatchId, DecodedBatch};
 use crate::kv::Store;
 use crate::pipeline::{self, Offer, Window};
 use crate::request::{Operation, Request, RequestId, Response};
-use crate::smr::{Event, Limits, OrderEffect, Orderer, PeerMessage, Stats};
+use crate::smr::{Event, Limits, OrderEffect, Orderer, PeerMessage, Stats, sample_slot};
 use crate::wire::{self, MAX_FRAME};
 use crate::{Config, PeerId, Slot, Value};
 use std::{
@@ -34,8 +34,8 @@ const OVERLOADED: &[u8] = &[3];
 const MAX_CLIENT_BATCH: usize = 64;
 const CLIENT_BATCH_TAG: u8 = 6;
 const IO_TIMEOUT: Duration = Duration::from_secs(10);
-// RB07 interprets the inline ID fields as the batch origin incarnation.
-const MAGIC: [u8; 4] = *b"RB07";
+// RB08 includes the batch spreader mode in the peer handshake.
+const MAGIC: [u8; 4] = *b"RB08";
 #[derive(Clone, Debug)]
 pub struct Node {
     pub peer: SocketAddr,
@@ -47,6 +47,7 @@ pub struct Cluster {
     pub seed: u64,
     pub nodes: Vec<Node>,
     lanes: u16,
+    spreader: bool,
 }
 fn invalid(s: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, s)
@@ -89,6 +90,7 @@ impl Cluster {
             seed,
             nodes,
             lanes: 1,
+            spreader: false,
         })
     }
 }
@@ -125,6 +127,7 @@ async fn outbound_connect(c: &Cluster, own: PeerId, peer: PeerId) -> io::Result<
     s.write_u64(c.seed).await?;
     s.write_u16(c.nodes.len() as u16).await?;
     s.write_u16(c.lanes).await?;
+    s.write_u8(u8::from(c.spreader)).await?;
     s.write_u16(own.0).await?;
     s.write_u16(peer.0).await?;
     Ok(s)
@@ -136,6 +139,7 @@ async fn inbound_hello(c: &Cluster, own: PeerId, s: &mut TcpStream) -> io::Resul
     let seed = s.read_u64().await?;
     let n = s.read_u16().await?;
     let lanes = s.read_u16().await?;
+    let spreader = s.read_u8().await?;
     let sender = PeerId(s.read_u16().await?);
     let recipient = s.read_u16().await?;
     if magic != MAGIC
@@ -143,6 +147,7 @@ async fn inbound_hello(c: &Cluster, own: PeerId, s: &mut TcpStream) -> io::Resul
         || seed != c.seed
         || n as usize != c.nodes.len()
         || lanes != c.lanes
+        || spreader != u8::from(c.spreader)
         || recipient != own.0
         || sender == own
     {
@@ -630,6 +635,9 @@ fn lane_count_before(end: u64, lane: u16, lanes: u16) -> u64 {
 fn local_message(m: PeerMessage, lanes: u16) -> (u16, PeerMessage) {
     match m {
         PeerMessage::Request(c) => (pipeline::partition(c.proxy_sequence, c.proxy, lanes), m),
+        PeerMessage::BatchAck(id) | PeerMessage::BatchReady(id) | PeerMessage::BatchFetch(id) => {
+            (pipeline::partition(id.sequence, id.proxy, lanes), m)
+        }
         PeerMessage::Consensus { slot, message } => {
             let (lane, round) = pipeline::split(slot.0, lanes);
             (
@@ -663,7 +671,10 @@ fn global_message(m: PeerMessage, lane: u16, lanes: u16) -> io::Result<PeerMessa
             .ok_or(invalid("global slot overflow"))
     };
     Ok(match m {
-        PeerMessage::Request(_) => m,
+        PeerMessage::Request(_)
+        | PeerMessage::BatchAck(_)
+        | PeerMessage::BatchReady(_)
+        | PeerMessage::BatchFetch(_) => m,
         PeerMessage::Consensus { slot: s, message } => PeerMessage::Consensus {
             slot: slot(s)?,
             message,
@@ -841,6 +852,24 @@ impl LaneWorker {
                     )?)))
                     .map_err(io::Error::other)?,
                 OrderEffect::Lookup(_) => {}
+                OrderEffect::ProposalSample {
+                    slot,
+                    batch,
+                    pending,
+                    staged,
+                    idle,
+                } => {
+                    let global = pipeline::join(lane, slot.0, self.lanes)
+                        .ok_or(invalid("global slot overflow"))?;
+                    eprintln!(
+                        "rabia_proposal slot={global} lane={lane} proxy={} sequence={} incarnation={:016x}{:016x} idle={} pending={pending} staged={staged}",
+                        batch.proxy,
+                        batch.sequence,
+                        batch.incarnation.client,
+                        batch.incarnation.sequence,
+                        u8::from(idle)
+                    );
+                }
             }
         }
         Ok(())
@@ -967,6 +996,17 @@ impl Merger {
                     }
                     while let Some((s, v, batch)) = self.buffer.pop()? {
                         let (lane, _) = pipeline::split(s, self.lanes);
+                        if self.metrics.handoffs.is_some() && sample_slot(s) {
+                            let kind = match v {
+                                Value::Empty => "empty",
+                                Value::Command(c) if pipeline::is_idle(c, lane) => "idle",
+                                Value::Command(_) => "batch",
+                            };
+                            eprintln!(
+                                "rabia_decision replica={} slot={s} lane={lane} kind={kind}",
+                                self.own.0
+                            );
+                        }
                         if matches!(v,Value::Command(c) if pipeline::is_idle(c,lane)) {
                             idle += 1;
                         }
@@ -1017,7 +1057,7 @@ impl Merger {
                         let merged = self.progress.merged.load(Ordering::Relaxed);
                         let applied = self.metrics.applied.load(Ordering::Relaxed);
                         eprintln!(
-                            "rabia_stats replica={} installed={} nonempty={} empty={} batch_entries={} new_requests={} local_decisions={} local_fast={} local_slow={} local_phases={} coin_requests={} learned={} applied={} executed={} merged={} buffered={} peak_buffered={} out_of_order={} idle={} lanes={} future_buffered={} catchup_requests={} catchup_decisions={} ingress_waits={} outbound_drops={} admitted_ops={} rejected_ops={} reserved_ops={} pending_batches={} submitted_batches={} submitted_ops={} full_batches={} batch_oldest_ns={} batch_decodes={} batch_decode_reuses={} pending_batches_examined={} batch_replays={}{}",
+                            "rabia_stats replica={} installed={} nonempty={} empty={} batch_entries={} new_requests={} local_decisions={} local_fast={} local_slow={} local_phases={} coin_requests={} learned={} applied={} executed={} merged={} buffered={} peak_buffered={} out_of_order={} idle={} lanes={} future_buffered={} catchup_requests={} catchup_decisions={} ingress_waits={} outbound_drops={} admitted_ops={} rejected_ops={} reserved_ops={} pending_batches={} submitted_batches={} submitted_ops={} full_batches={} batch_oldest_ns={} batch_decodes={} batch_decode_reuses={} pending_batches_examined={} batch_replays={} staged_batches={} spreader_acks={} spreader_released={} spreader_fetches={} spreader_ready_ns={}{}",
                             self.own.0,
                             sum(|s| s.installed),
                             sum(|s| s.nonempty),
@@ -1055,6 +1095,11 @@ impl Merger {
                             sum(|s| s.batch_decode_reuses),
                             sum(|s| s.pending_batches_examined),
                             self.metrics.batch_replays.load(Ordering::Relaxed),
+                            sum(|s| s.staged_batches),
+                            sum(|s| s.spreader_acks),
+                            sum(|s| s.spreader_released),
+                            sum(|s| s.spreader_fetches),
+                            sum(|s| s.spreader_ready_ns),
                             self.metrics.profile_fields(),
                         );
                         last = std::time::Instant::now();
@@ -1262,6 +1307,7 @@ pub async fn serve(mut c: Cluster, own: PeerId) -> io::Result<()> {
     let profile = std::env::var_os("RABIA_PROFILE").is_some_and(|v| v == "1");
     let report = profile || std::env::var_os("RABIA_STATS").is_some_and(|v| v == "1");
     c.lanes = lanes;
+    c.spreader = setting_range("RABIA_BATCH_SPREADER", 0, 0, 1)? == 1;
     let origin = Origin::new(own)?;
     let c = Arc::new(c);
     let metrics = Arc::new(Metrics {
@@ -1291,6 +1337,7 @@ pub async fn serve(mut c: Cluster, own: PeerId) -> io::Result<()> {
             let mut o =
                 Orderer::new_stateless(config, own, c.seed, limits).map_err(io::Error::other)?;
             o.configure_lane(lane as u16, lanes);
+            o.configure_spreader(c.spreader, profile);
             owned.insert(lane as u16, o);
         }
         let (tx, rx) = mpsc::channel(queue);

@@ -62,6 +62,17 @@ class TestExperiments(unittest.TestCase):
             remote.command(self.topo.by_id(1),"printf ok")
             self.assertIn("user@10.10.1.1",m.call_args.args[0])
 
+    def test_spreader_suite_compares_modes_on_the_same_workload(self):
+        suite = json.loads((ROOT / "experiments/suites/batch-spreader.json").read_text())
+        plan = cases(suite, self.topo)
+        self.assertEqual(len(plan), 8)
+        for row in plan:
+            self.assertEqual(server_env(row)["RABIA_BATCH_SPREADER"], str(row["batch_spreader"]))
+        off = [dict(row, batch_spreader=1) for row in plan if not row["batch_spreader"]]
+        self.assertEqual(off, [row for row in plan if row["batch_spreader"]])
+        with self.assertRaises(ValueError):
+            cases(dict(suite, batch_spreader=[2]), self.topo)
+
     def test_pooled_histogram(self):
         case=cases(self.suite,self.topo)[0]
         def record(n,h):

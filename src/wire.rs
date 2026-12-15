@@ -1,6 +1,7 @@
 //! Canonical, bounded binary peer codec. Tested, not yet formally verified.
 //! Transport binds sender and cluster; decoded bytes alone are not authentic.
-use crate::request::{Operation, request_of};
+use crate::batch::BatchId;
+use crate::request::{Operation, RequestId, request_of};
 use crate::rules::MAX_BATCH_TAIL;
 use crate::smr::PeerMessage;
 use crate::{BatchItem, Command, MAX_BATCH, Message, Phase, Slot, Value, Vote};
@@ -46,6 +47,12 @@ fn put_value(out: &mut Vec<u8>, v: &Value) {
         }
     }
 }
+fn put_batch_id(out: &mut Vec<u8>, id: &BatchId) {
+    out.extend(id.proxy.to_be_bytes());
+    out.extend(id.incarnation.client.to_be_bytes());
+    out.extend(id.incarnation.sequence.to_be_bytes());
+    out.extend(id.sequence.to_be_bytes());
+}
 fn encode_into(out: &mut Vec<u8>, m: &PeerMessage) {
     match m {
         PeerMessage::Request(c) => {
@@ -86,6 +93,14 @@ fn encode_into(out: &mut Vec<u8>, m: &PeerMessage) {
             out.push(5);
             out.extend(from.0.to_be_bytes());
         }
+        PeerMessage::BatchAck(id) | PeerMessage::BatchReady(id) | PeerMessage::BatchFetch(id) => {
+            out.push(match m {
+                PeerMessage::BatchAck(_) => 6,
+                PeerMessage::BatchReady(_) => 7,
+                _ => 8,
+            });
+            put_batch_id(out, id);
+        }
     }
 }
 pub fn encode(m: PeerMessage) -> Vec<u8> {
@@ -119,6 +134,16 @@ impl Reader<'_> {
     }
     fn u64(&mut self) -> Result<u64, DecodeError> {
         Ok(u64::from_be_bytes(self.take()?))
+    }
+    fn batch_id(&mut self) -> Result<BatchId, DecodeError> {
+        Ok(BatchId {
+            proxy: u16::from_be_bytes(self.take()?),
+            incarnation: RequestId {
+                client: self.u64()?,
+                sequence: self.u64()?,
+            },
+            sequence: self.u64()?,
+        })
     }
     fn command(&mut self) -> Result<Command, DecodeError> {
         let c = Command {
@@ -198,6 +223,9 @@ pub fn decode(bytes: &[u8]) -> Result<PeerMessage, DecodeError> {
         5 => PeerMessage::CatchUp {
             from: Slot(r.u64()?),
         },
+        6 => PeerMessage::BatchAck(r.batch_id()?),
+        7 => PeerMessage::BatchReady(r.batch_id()?),
+        8 => PeerMessage::BatchFetch(r.batch_id()?),
         _ => return Err(DecodeError::Invalid),
     };
     if !r.bytes.is_empty() {
@@ -321,6 +349,9 @@ mod framing_tests {
                 value: Value::Empty,
             },
             PeerMessage::CatchUp { from: Slot(5) },
+            PeerMessage::BatchAck(BatchId::of(c)),
+            PeerMessage::BatchReady(BatchId::of(c)),
+            PeerMessage::BatchFetch(BatchId::of(c)),
         ] {
             let bytes = encode_framed(&m);
             assert_eq!(
@@ -329,6 +360,31 @@ mod framing_tests {
             );
             assert_eq!(&bytes[2..], encode(m));
             assert_eq!(decode(&bytes[2..]), Ok(m));
+        }
+    }
+    #[test]
+    fn spreader_controls_use_exact_keys_and_reject_trailing_or_truncated_frames() {
+        let id = BatchId {
+            proxy: u16::MAX - 1,
+            sequence: u64::MAX,
+            incarnation: RequestId {
+                client: 9,
+                sequence: 72,
+            },
+        };
+        for m in [
+            PeerMessage::BatchAck(id),
+            PeerMessage::BatchReady(id),
+            PeerMessage::BatchFetch(id),
+        ] {
+            let mut bytes = encode(m);
+            assert_eq!(bytes.len(), 27);
+            assert_eq!(decode(&bytes), Ok(m));
+            for n in 1..bytes.len() {
+                assert_eq!(decode(&bytes[..n]), Err(DecodeError::Truncated));
+            }
+            bytes.push(0);
+            assert_eq!(decode(&bytes), Err(DecodeError::Trailing));
         }
     }
 }

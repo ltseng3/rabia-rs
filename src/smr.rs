@@ -4,16 +4,22 @@
 use crate::batch::{self, BatchId, BatchLedger, DecodedBatch};
 use crate::decided_log::DecidedLog;
 use crate::request::{Request, RequestId, Response};
+use crate::sender_row::{Record, SenderRow};
 use crate::sparse_decisions::{Learn, SparseDecisions};
 use crate::{
     Command, Config, Effect as CoreEffect, Envelope, MAX_BATCH, Message, PeerId, Phase, Replica,
     Slot, Status, Value,
 };
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Bound::{Excluded, Included, Unbounded};
+use std::time::Instant;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PeerMessage {
     Request(Command),
+    BatchAck(BatchId),
+    BatchReady(BatchId),
+    BatchFetch(BatchId),
     Consensus { slot: Slot, message: Message },
     Decision { slot: Slot, value: Value },
     CatchUp { from: Slot },
@@ -41,6 +47,13 @@ pub(crate) enum OrderEffect {
     Broadcast(PeerMessage),
     Apply(Slot, Value, DecodedBatch),
     Lookup(Request),
+    ProposalSample {
+        slot: Slot,
+        batch: BatchId,
+        pending: usize,
+        staged: usize,
+        idle: bool,
+    },
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
@@ -91,6 +104,60 @@ struct KnownBatch {
     installed: bool,
 }
 
+#[derive(Default)]
+struct StagedBatch {
+    decoded: Option<DecodedBatch>,
+    // Only the origin collects distinct remote ACKs. Its own stored copy
+    // counts once. Other replicas learn readiness from an authenticated peer.
+    acknowledgments: Option<SenderRow<()>>,
+    ready: bool,
+    next_fetch: Option<PeerId>,
+    origin_started: Option<Instant>,
+}
+
+#[derive(Default)]
+struct Spreader {
+    staged: BTreeMap<BatchId, StagedBatch>,
+    staged_cursor: RetryCursor,
+    ready_cursor: RetryCursor,
+}
+
+#[derive(Default)]
+struct RetryCursor {
+    after: Option<BatchId>,
+    through: Option<BatchId>,
+}
+
+const RETRY_BATCHES_PER_TICK: usize = 32;
+
+pub(crate) fn sample_slot(global: u64) -> bool {
+    // Spread the sample across lanes even when the lane count is a power of two.
+    global.wrapping_mul(0x9e3779b97f4a7c15) >> 56 == 0
+}
+
+fn retry_page<T>(entries: &BTreeMap<BatchId, T>, cursor: &mut RetryCursor) -> Vec<BatchId> {
+    // Fix the end of a pass so new higher keys cannot postpone wraparound.
+    let Some(through) = cursor
+        .through
+        .or_else(|| entries.last_key_value().map(|(&key, _)| key))
+    else {
+        return Vec::new();
+    };
+    let mut range = entries.range((cursor.after.map_or(Unbounded, Excluded), Included(through)));
+    let keys: Vec<_> = range
+        .by_ref()
+        .take(RETRY_BATCHES_PER_TICK)
+        .map(|(&key, _)| key)
+        .collect();
+    if range.next().is_none() {
+        *cursor = RetryCursor::default();
+    } else {
+        cursor.through = Some(through);
+        cursor.after = keys.last().copied();
+    }
+    keys
+}
+
 /// The ordering owner has no KV state or application response cache.
 pub(crate) struct Orderer {
     config: Config,
@@ -99,6 +166,8 @@ pub(crate) struct Orderer {
     limits: Limits,
     proxy_seq: u64,
     pending: BTreeMap<BatchId, PendingBatch>,
+    spreader: Option<Spreader>,
+    trace_proposals: bool,
     known: BTreeMap<BatchId, KnownBatch>,
     log: DecidedLog,
     // The standalone Engine retains the logical-request contract.
@@ -140,6 +209,11 @@ pub struct Stats {
     pub batch_decodes: u64,
     pub batch_decode_reuses: u64,
     pub pending_batches_examined: u64,
+    pub staged_batches: u64,
+    pub spreader_acks: u64,
+    pub spreader_released: u64,
+    pub spreader_fetches: u64,
+    pub spreader_ready_ns: u64,
 }
 impl Orderer {
     pub fn set_batch_size(&mut self, size: usize) -> Result<(), Error> {
@@ -160,6 +234,11 @@ impl Orderer {
         self.ceiling = ceiling;
         self.demand = demand;
     }
+    pub(crate) fn configure_spreader(&mut self, enabled: bool, trace_proposals: bool) {
+        assert!(self.ordered.is_none() && self.log.is_empty() && self.pending.is_empty());
+        self.spreader = enabled.then(Spreader::default);
+        self.trace_proposals = trace_proposals;
+    }
     fn idle(&self, c: Command) -> bool {
         self.lanes > 1 && crate::pipeline::is_idle(c, self.lane)
     }
@@ -167,6 +246,7 @@ impl Orderer {
         Stats {
             future_buffered: self.future.len() as u64,
             pending_batches: self.pending.len() as u64,
+            staged_batches: self.spreader.as_ref().map_or(0, |s| s.staged.len() as u64),
             ..self.stats
         }
     }
@@ -185,6 +265,8 @@ impl Orderer {
             limits,
             proxy_seq: 0,
             pending: BTreeMap::new(),
+            spreader: None,
+            trace_proposals: false,
             known: BTreeMap::new(),
             log: DecidedLog::new(),
             ordered: Some(BTreeSet::new()),
@@ -265,6 +347,16 @@ impl Orderer {
             self.stats.batch_decode_reuses = self.stats.batch_decode_reuses.saturating_add(1);
             return Ok(pending.decoded.clone());
         }
+        if let Some(decoded) = self
+            .spreader
+            .as_ref()
+            .and_then(|s| s.staged.get(&key))
+            .and_then(|entry| entry.decoded.as_ref())
+            && self.known.get(&key).is_some_and(|known| known.command == c)
+        {
+            self.stats.batch_decode_reuses = self.stats.batch_decode_reuses.saturating_add(1);
+            return Ok(decoded.clone());
+        }
         self.stats.batch_decodes = self.stats.batch_decodes.saturating_add(1);
         let decoded = DecodedBatch::decode(c).ok_or(Error::InvalidCommand)?;
         if self.ordered.is_none() && decoded.as_slice().iter().any(|r| r.id != key.incarnation) {
@@ -282,11 +374,7 @@ impl Orderer {
         let decoded = self.validate(c)?;
         self.remember_validated(c, decoded)
     }
-    fn remember_validated(&mut self, c: Command, decoded: DecodedBatch) -> Result<(), Error> {
-        if decoded.as_slice().is_empty() {
-            return Ok(());
-        }
-        let key = self.batch_key(c);
+    fn remember_identity(&mut self, key: BatchId, c: Command) -> Result<bool, Error> {
         let cap = self.limits.max_log.saturating_add(self.limits.max_pending);
         let at_capacity = self.known.len() >= cap;
         let known = match self.known.entry(key) {
@@ -306,9 +394,18 @@ impl Orderer {
                 })
             }
         };
+        Ok(known.installed)
+    }
+
+    fn remember_validated(&mut self, c: Command, decoded: DecodedBatch) -> Result<(), Error> {
+        if decoded.as_slice().is_empty() {
+            return Ok(());
+        }
+        let key = self.batch_key(c);
+        let installed = self.remember_identity(key, c)?;
         let needed = match &self.ordered {
             Some(ordered) => decoded.as_slice().iter().any(|r| !ordered.contains(&r.id)),
-            None => !known.installed,
+            None => !installed && self.spreader.is_none(),
         };
         if !self.pending.contains_key(&key) && needed {
             if self.pending.len() >= self.limits.max_pending {
@@ -324,6 +421,150 @@ impl Orderer {
         }
         Ok(())
     }
+
+    fn staged_entry(&mut self, key: BatchId) -> Result<&mut StagedBatch, Error> {
+        let spreader = self.spreader.as_mut().ok_or(Error::InvalidCommand)?;
+        let full = self.pending.len() + spreader.staged.len() >= self.limits.max_pending;
+        match spreader.staged.entry(key) {
+            std::collections::btree_map::Entry::Occupied(entry) => Ok(entry.into_mut()),
+            std::collections::btree_map::Entry::Vacant(entry) if !full => {
+                Ok(entry.insert(StagedBatch::default()))
+            }
+            _ => Err(Error::Capacity),
+        }
+    }
+
+    fn stage_payload(&mut self, command: Command, from_proposal: bool) -> Result<(), Error> {
+        let decoded = self.validate(command)?;
+        if decoded.as_slice().is_empty() {
+            return if from_proposal {
+                Ok(())
+            } else {
+                Err(Error::InvalidCommand)
+            };
+        }
+        let key = BatchId::of(command);
+        if self.remember_identity(key, command)? || self.pending.contains_key(&key) {
+            return Ok(());
+        }
+        let entry = self.staged_entry(key)?;
+        entry.decoded = Some(decoded);
+        // In the gated mode a genuine proposal already passed the readiness
+        // check at its sender. This repairs a dropped READY together with data.
+        entry.ready |= from_proposal;
+        self.promote_ready(key);
+        Ok(())
+    }
+
+    fn promote_ready(&mut self, key: BatchId) {
+        let staged = &mut self.spreader.as_mut().unwrap().staged;
+        if staged
+            .get(&key)
+            .is_some_and(|e| e.ready && e.decoded.is_some())
+        {
+            let decoded = staged.remove(&key).unwrap().decoded.unwrap();
+            self.pending.insert(
+                key,
+                PendingBatch {
+                    command: self.known[&key].command,
+                    decoded,
+                },
+            );
+        }
+    }
+
+    fn accept_ack(&mut self, key: BatchId, sender: Option<PeerId>, out: &mut Vec<OrderEffect>) {
+        let staged = &mut self.spreader.as_mut().unwrap().staged;
+        if let Some(entry) = staged.get_mut(&key)
+            && !entry.ready
+            && let Some(acks) = &mut entry.acknowledgments
+        {
+            if let Some(sender) = sender
+                && matches!(acks.record(usize::from(sender.0), ()), Record::Inserted)
+            {
+                self.stats.spreader_acks = self.stats.spreader_acks.saturating_add(1);
+            }
+            if acks.ready() {
+                entry.ready = true;
+                self.stats.spreader_released = self.stats.spreader_released.saturating_add(1);
+                if let Some(started) = entry.origin_started {
+                    let elapsed = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                    self.stats.spreader_ready_ns =
+                        self.stats.spreader_ready_ns.saturating_add(elapsed);
+                }
+                out.push(OrderEffect::Broadcast(PeerMessage::BatchReady(key)));
+                self.promote_ready(key);
+            }
+        }
+    }
+
+    fn ask_batch(&mut self, key: BatchId, peer: PeerId, out: &mut Vec<OrderEffect>) {
+        let mut next = (peer.0 + 1) % self.config.replicas();
+        if next == self.id.0 {
+            next = (next + 1) % self.config.replicas();
+        }
+        self.spreader
+            .as_mut()
+            .unwrap()
+            .staged
+            .get_mut(&key)
+            .unwrap()
+            .next_fetch = Some(PeerId(next));
+        self.stats.spreader_fetches = self.stats.spreader_fetches.saturating_add(1);
+        out.push(OrderEffect::Send(peer, PeerMessage::BatchFetch(key)));
+    }
+
+    fn accept_ready(
+        &mut self,
+        key: BatchId,
+        sender: PeerId,
+        out: &mut Vec<OrderEffect>,
+    ) -> Result<(), Error> {
+        if self.known.get(&key).is_some_and(|known| known.installed)
+            || self.pending.contains_key(&key)
+        {
+            return Ok(());
+        }
+        let staged = self.staged_entry(key)?;
+        let fetch = !staged.ready && staged.decoded.is_none();
+        staged.ready = true;
+        if fetch {
+            self.ask_batch(key, sender, out);
+        }
+        self.promote_ready(key);
+        Ok(())
+    }
+
+    fn check_spreader_key(&self, key: BatchId) -> Result<(), Error> {
+        if self.spreader.is_none()
+            || key.proxy >= self.config.replicas()
+            || crate::pipeline::partition(key.sequence, key.proxy, self.lanes) != self.lane
+        {
+            return Err(Error::InvalidCommand);
+        }
+        Ok(())
+    }
+
+    fn retry_spreader(&mut self, out: &mut Vec<OrderEffect>) {
+        let spreader = self.spreader.as_mut().unwrap();
+        let staged = retry_page(&spreader.staged, &mut spreader.staged_cursor);
+        let ready = retry_page(&self.pending, &mut spreader.ready_cursor);
+        for key in staged {
+            let entry = &self.spreader.as_ref().unwrap().staged[&key];
+            if entry.ready && entry.decoded.is_none() {
+                if let Some(peer) = entry.next_fetch {
+                    self.ask_batch(key, peer, out);
+                }
+            } else if entry.acknowledgments.is_some() {
+                out.push(OrderEffect::Broadcast(PeerMessage::Request(
+                    self.known[&key].command,
+                )));
+            }
+        }
+        for key in ready {
+            out.push(OrderEffect::Broadcast(PeerMessage::BatchReady(key)));
+        }
+    }
     fn handle(&mut self, event: Event, out: &mut Vec<OrderEffect>) -> Result<(), Error> {
         match event {
             Event::Wake => {}
@@ -331,8 +572,29 @@ impl Orderer {
                 if c.proxy != self.id.0 || self.idle(c) {
                     return Err(Error::InvalidCommand);
                 }
-                self.remember(c)?;
-                out.push(OrderEffect::Broadcast(PeerMessage::Request(c)));
+                if self.spreader.is_some() {
+                    self.stage_payload(c, false)?;
+                    let key = BatchId::of(c);
+                    if let Some(entry) = self.spreader.as_mut().unwrap().staged.get_mut(&key)
+                        && entry.acknowledgments.is_none()
+                    {
+                        entry.acknowledgments = Some(
+                            SenderRow::new(
+                                usize::from(self.config.replicas()),
+                                self.config.quorum(),
+                                usize::from(self.id.0),
+                                (),
+                            )
+                            .ok_or(Error::InvalidPeer)?,
+                        );
+                        entry.origin_started = self.trace_proposals.then(Instant::now);
+                    }
+                    out.push(OrderEffect::Broadcast(PeerMessage::Request(c)));
+                    self.accept_ack(key, None, out);
+                } else {
+                    self.remember(c)?;
+                    out.push(OrderEffect::Broadcast(PeerMessage::Request(c)));
+                }
             }
             Event::Client(r) => self.admit_group(vec![r], out)?,
             Event::ClientBatch(requests) => self.admit_group(requests, out)?,
@@ -345,7 +607,40 @@ impl Orderer {
                         if self.idle(c) {
                             return Err(Error::InvalidCommand);
                         }
-                        self.remember(c)?;
+                        if self.spreader.is_some() {
+                            self.stage_payload(c, false)?;
+                            let key = BatchId::of(c);
+                            if c.proxy != self.id.0
+                                && self.spreader.as_ref().unwrap().staged.contains_key(&key)
+                            {
+                                out.push(OrderEffect::Send(
+                                    PeerId(c.proxy),
+                                    PeerMessage::BatchAck(key),
+                                ));
+                            }
+                        } else {
+                            self.remember(c)?;
+                        }
+                    }
+                    PeerMessage::BatchAck(key) => {
+                        self.check_spreader_key(key)?;
+                        if key.proxy != self.id.0 {
+                            return Err(Error::InvalidCommand);
+                        }
+                        self.accept_ack(key, Some(sender), out);
+                    }
+                    PeerMessage::BatchReady(key) => {
+                        self.check_spreader_key(key)?;
+                        self.accept_ready(key, sender, out)?;
+                    }
+                    PeerMessage::BatchFetch(key) => {
+                        self.check_spreader_key(key)?;
+                        if let Some(known) = self.known.get(&key) {
+                            out.push(OrderEffect::Send(
+                                sender,
+                                PeerMessage::Request(known.command),
+                            ));
+                        }
                     }
                     PeerMessage::Consensus { slot, message } => {
                         if slot.0 >= self.ceiling {
@@ -353,7 +648,11 @@ impl Orderer {
                         }
                         match message {
                             Message::Proposal(c) if slot.0 >= self.next_slot().0 => {
-                                self.remember(c)?;
+                                if self.spreader.is_some() {
+                                    self.stage_payload(c, true)?;
+                                } else {
+                                    self.remember(c)?;
+                                }
                             }
                             Message::Proposal(c)
                             | Message::State {
@@ -458,11 +757,14 @@ impl Orderer {
                         message,
                     }));
                 }
-                // Re-disseminate a bounded prefix of pending requests.
-                for pending in self.pending.values().take(32) {
-                    out.push(OrderEffect::Broadcast(PeerMessage::Request(
-                        pending.command,
-                    )));
+                if self.spreader.is_some() {
+                    self.retry_spreader(out);
+                } else {
+                    for pending in self.pending.values().take(RETRY_BATCHES_PER_TICK) {
+                        out.push(OrderEffect::Broadcast(PeerMessage::Request(
+                            pending.command,
+                        )));
+                    }
                 }
             }
         }
@@ -520,6 +822,19 @@ impl Orderer {
             }
             let slot = self.next_slot();
             let (r, step) = Replica::new(self.config, self.id, slot, c)?;
+            let global = slot
+                .0
+                .wrapping_mul(self.lanes as u64)
+                .wrapping_add(self.lane as u64);
+            if self.trace_proposals && sample_slot(global) {
+                out.push(OrderEffect::ProposalSample {
+                    slot,
+                    batch: BatchId::of(c),
+                    pending: self.pending.len(),
+                    staged: self.spreader.as_ref().map_or(0, |s| s.staged.len()),
+                    idle: self.idle(c),
+                });
+            }
             self.active = Some(r);
             self.core_effects(slot, step.effects, out)?;
         }
@@ -649,6 +964,9 @@ impl Orderer {
                 known.installed = true;
             }
             self.pending.remove(&key);
+            if let Some(spreader) = &mut self.spreader {
+                spreader.staged.remove(&key);
+            }
         }
         out.push(OrderEffect::Apply(slot, value, decoded));
         self.active = None;
@@ -764,6 +1082,7 @@ impl Engine {
             match e {
                 OrderEffect::Send(p, m) => out.push(Effect::Send(p, m)),
                 OrderEffect::Broadcast(m) => out.push(Effect::Broadcast(m)),
+                OrderEffect::ProposalSample { .. } => {}
                 OrderEffect::Apply(slot, value, decoded) => {
                     for (id, result) in self
                         .ledger
@@ -874,6 +1193,229 @@ mod recovery_tests {
                 .collect::<Vec<_>>(),
             [(2, 1)]
         );
+    }
+
+    fn spreader_test_orderer(n: u16, own: u16) -> Orderer {
+        let mut o =
+            Orderer::new_stateless(Config::new(n).unwrap(), PeerId(own), 1, Limits::default())
+                .unwrap();
+        o.configure_spreader(true, false);
+        o.set_window(8, 0);
+        o
+    }
+
+    fn spreader_test_batch(sequence: u64) -> (BatchId, Command) {
+        let key = BatchId {
+            sequence,
+            proxy: 0,
+            incarnation: RequestId {
+                client: 3,
+                sequence: 7,
+            },
+        };
+        (
+            key,
+            batch::build_submission([put(sequence + 1).operation].into_iter(), key).unwrap(),
+        )
+    }
+
+    fn remote(o: &mut Orderer, sender: u16, m: PeerMessage) -> Vec<OrderEffect> {
+        o.step(Event::Peer(PeerId(sender), m)).unwrap()
+    }
+
+    fn launched(effects: &[OrderEffect], command: Command) -> bool {
+        effects.iter().any(|effect| matches!(effect,
+            OrderEffect::Broadcast(PeerMessage::Consensus { message: Message::Proposal(c), .. }) if *c == command))
+    }
+
+    #[test]
+    fn origin_counts_itself_and_distinct_acks_before_ready() {
+        let (id, command) = spreader_test_batch(0);
+        let mut o = spreader_test_orderer(5, 0);
+        let mut peer = spreader_test_orderer(5, 1);
+        assert_eq!(
+            o.step(Event::Admit(command)).unwrap(),
+            [OrderEffect::Broadcast(PeerMessage::Request(command))]
+        );
+        assert_eq!(o.stats().staged_batches, 1);
+        assert_eq!(o.stats().pending_batches, 0);
+        assert_eq!(
+            remote(&mut peer, 0, PeerMessage::Request(command)),
+            [OrderEffect::Send(PeerId(0), PeerMessage::BatchAck(id))]
+        );
+        assert!(!launched(
+            &remote(&mut o, 1, PeerMessage::BatchAck(id)),
+            command
+        ));
+        assert!(!launched(
+            &remote(&mut o, 1, PeerMessage::BatchAck(id)),
+            command
+        ));
+        let old = BatchId {
+            incarnation: RequestId {
+                client: 0,
+                sequence: 0,
+            },
+            ..id
+        };
+        assert!(remote(&mut o, 2, PeerMessage::BatchAck(old)).is_empty());
+        assert_eq!(o.stats().spreader_acks, 1);
+        let out = remote(&mut o, 2, PeerMessage::BatchAck(id));
+        assert_eq!(
+            out.first(),
+            Some(&OrderEffect::Broadcast(PeerMessage::BatchReady(id)))
+        );
+        assert!(launched(&out, command));
+        assert!(remote(&mut o, 3, PeerMessage::BatchAck(id)).is_empty());
+        assert_eq!(o.stats().spreader_acks, 2);
+        assert_eq!(o.stats().spreader_released, 1);
+        assert_eq!(o.stats().staged_batches, 0);
+        assert!(launched(
+            &remote(&mut peer, 0, PeerMessage::BatchReady(id)),
+            command
+        ));
+    }
+
+    #[test]
+    fn early_ready_fetches_payload_and_can_recover_after_origin_loss() {
+        let (id, command) = spreader_test_batch(0);
+        let mut holder = spreader_test_orderer(3, 1);
+        let mut receiver = spreader_test_orderer(3, 2);
+        remote(&mut holder, 0, PeerMessage::Request(command));
+        assert_eq!(
+            remote(&mut receiver, 0, PeerMessage::BatchReady(id)),
+            [OrderEffect::Send(PeerId(0), PeerMessage::BatchFetch(id))]
+        );
+        assert!(remote(&mut receiver, 0, PeerMessage::BatchReady(id)).is_empty());
+        assert_eq!(receiver.stats().pending_batches, 0);
+        assert_eq!(receiver.stats().staged_batches, 1);
+        // Replica zero stops after READY reaches the receiver, before it reaches the holder.
+        assert!(
+            receiver
+                .step(Event::Tick)
+                .unwrap()
+                .contains(&OrderEffect::Send(PeerId(1), PeerMessage::BatchFetch(id)))
+        );
+        assert!(
+            receiver
+                .step(Event::Tick)
+                .unwrap()
+                .contains(&OrderEffect::Send(PeerId(0), PeerMessage::BatchFetch(id)))
+        );
+        assert_eq!(
+            remote(&mut holder, 2, PeerMessage::BatchFetch(id)),
+            [OrderEffect::Send(PeerId(2), PeerMessage::Request(command))]
+        );
+        assert!(launched(
+            &remote(&mut receiver, 1, PeerMessage::Request(command)),
+            command
+        ));
+        // The ready recipient can relay readiness using its full proposal.
+        assert!(launched(
+            &remote(
+                &mut holder,
+                2,
+                PeerMessage::Consensus {
+                    slot: Slot(0),
+                    message: Message::Proposal(command)
+                }
+            ),
+            command
+        ));
+        assert!(
+            holder
+                .step(Event::Tick)
+                .unwrap()
+                .contains(&OrderEffect::Broadcast(PeerMessage::BatchReady(id)))
+        );
+    }
+
+    #[test]
+    fn an_unready_lower_key_cannot_block_a_ready_batch() {
+        let (_, earlier) = spreader_test_batch(0);
+        let (key, later) = spreader_test_batch(1);
+        let mut o = spreader_test_orderer(3, 1);
+        assert!(!launched(
+            &remote(&mut o, 0, PeerMessage::Request(earlier)),
+            earlier
+        ));
+        assert!(!launched(
+            &remote(&mut o, 0, PeerMessage::Request(later)),
+            later
+        ));
+        assert!(launched(
+            &remote(&mut o, 0, PeerMessage::BatchReady(key)),
+            later
+        ));
+        assert_eq!(o.stats().staged_batches, 1);
+        assert_eq!(o.stats().pending_batches, 1);
+    }
+
+    #[test]
+    fn installed_decisions_purge_staging_and_late_controls_cannot_resurrect_work() {
+        let (id, command) = spreader_test_batch(0);
+        let mut o = spreader_test_orderer(3, 2);
+        remote(&mut o, 0, PeerMessage::BatchReady(id));
+        remote(
+            &mut o,
+            1,
+            PeerMessage::Decision {
+                slot: Slot(0),
+                value: Value::Command(command),
+            },
+        );
+        assert_eq!(o.log(), &[Value::Command(command)]);
+        assert_eq!(o.stats().staged_batches, 0);
+        assert!(remote(&mut o, 0, PeerMessage::BatchReady(id)).is_empty());
+        assert!(remote(&mut o, 1, PeerMessage::Request(command)).is_empty());
+        assert_eq!(o.stats().pending_batches, 0);
+        assert_eq!(o.stats().spreader_fetches, 1);
+        assert_eq!(o.stats().pending_batches_examined, 0);
+    }
+
+    #[test]
+    fn retry_cursor_eventually_reaches_batches_beyond_first_page() {
+        let mut o = spreader_test_orderer(3, 0);
+        let batches: Vec<_> = (0..65).map(spreader_test_batch).collect();
+        for &(_, c) in &batches {
+            o.step(Event::Admit(c)).unwrap();
+        }
+        let seen = |effects: Vec<OrderEffect>| {
+            effects
+                .into_iter()
+                .filter_map(|e| match e {
+                    OrderEffect::Broadcast(PeerMessage::Request(c)) => Some(c.proxy_sequence),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            seen(o.step(Event::Tick).unwrap()),
+            (0..32).collect::<Vec<_>>()
+        );
+        for sequence in 65..97 {
+            let (_, c) = spreader_test_batch(sequence);
+            o.step(Event::Admit(c)).unwrap();
+        }
+        assert_eq!(
+            seen(o.step(Event::Tick).unwrap()),
+            (32..64).collect::<Vec<_>>()
+        );
+        assert_eq!(seen(o.step(Event::Tick).unwrap()), [64]);
+        assert_eq!(
+            seen(o.step(Event::Tick).unwrap()),
+            (0..32).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn single_member_spreader_releases_with_its_retained_copy() {
+        let (key, c) = spreader_test_batch(0);
+        let mut o = spreader_test_orderer(1, 0);
+        let out = o.step(Event::Admit(c)).unwrap();
+        assert!(out.contains(&OrderEffect::Broadcast(PeerMessage::BatchReady(key))));
+        assert_eq!(o.log(), &[Value::Command(c)]);
+        assert_eq!(o.stats().spreader_acks, 0);
     }
 
     #[test]
