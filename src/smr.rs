@@ -12,7 +12,7 @@ use crate::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Bound::{Excluded, Included, Unbounded};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PeerMessage {
@@ -122,6 +122,11 @@ struct Spreader {
     ready_cursor: RetryCursor,
 }
 
+struct IdleWait {
+    started: Instant,
+    deadline: Instant,
+}
+
 #[derive(Default)]
 struct RetryCursor {
     after: Option<BatchId>,
@@ -184,6 +189,9 @@ pub(crate) struct Orderer {
     lanes: u16,
     ceiling: u64,
     demand: u64,
+    idle_grace: Duration,
+    // A wait belongs to next_slot(). Starting or installing that slot clears it.
+    idle_wait: Option<IdleWait>,
 }
 
 /// Cumulative per-replica counters. Local decisions exclude learned slots.
@@ -214,6 +222,13 @@ pub struct Stats {
     pub spreader_released: u64,
     pub spreader_fetches: u64,
     pub spreader_ready_ns: u64,
+    pub idle_grace_started: u64,
+    pub idle_grace_ready: u64,
+    pub idle_grace_early_ready: u64,
+    pub idle_grace_expired: u64,
+    pub idle_grace_learned: u64,
+    pub idle_grace_wait_ns: u64,
+    pub idle_grace_overrun_ns: u64,
 }
 impl Orderer {
     pub fn set_batch_size(&mut self, size: usize) -> Result<(), Error> {
@@ -238,6 +253,28 @@ impl Orderer {
         assert!(self.ordered.is_none() && self.log.is_empty() && self.pending.is_empty());
         self.spreader = enabled.then(Spreader::default);
         self.trace_proposals = trace_proposals;
+    }
+    pub(crate) fn configure_idle_grace(&mut self, grace: Duration) {
+        assert!(self.log.is_empty() && self.active.is_none() && self.idle_wait.is_none());
+        self.idle_grace = grace;
+    }
+
+    pub(crate) fn idle_deadline(&self) -> Option<Instant> {
+        self.idle_wait.as_ref().map(|wait| wait.deadline)
+    }
+
+    fn record_idle_wait(&mut self, wait: IdleWait, now: Instant) {
+        let nanos = |since| {
+            u64::try_from(now.saturating_duration_since(since).as_nanos()).unwrap_or(u64::MAX)
+        };
+        self.stats.idle_grace_wait_ns = self
+            .stats
+            .idle_grace_wait_ns
+            .saturating_add(nanos(wait.started));
+        self.stats.idle_grace_overrun_ns = self
+            .stats
+            .idle_grace_overrun_ns
+            .saturating_add(nanos(wait.deadline));
     }
     fn idle(&self, c: Command) -> bool {
         self.lanes > 1 && crate::pipeline::is_idle(c, self.lane)
@@ -282,6 +319,8 @@ impl Orderer {
             lanes: 1,
             ceiling: u64::MAX,
             demand: 0,
+            idle_grace: Duration::ZERO,
+            idle_wait: None,
         })
     }
     pub fn log(&self) -> &[Value] {
@@ -296,13 +335,21 @@ impl Orderer {
 
     /// Errors fail closed: do not dispatch partial output or restart this ID.
     pub fn step(&mut self, event: Event) -> Result<Vec<OrderEffect>, Error> {
+        self.step_with_clock(event, Instant::now)
+    }
+
+    fn step_with_clock(
+        &mut self,
+        event: Event,
+        clock: impl Fn() -> Instant,
+    ) -> Result<Vec<OrderEffect>, Error> {
         if self.failed {
             return Err(Error::Failed);
         }
         let mut out = Vec::new();
         if let Err(e) = self
-            .handle(event, &mut out)
-            .and_then(|_| self.pump(&mut out))
+            .handle(event, &mut out, &clock)
+            .and_then(|_| self.pump(&mut out, &clock))
         {
             self.failed = true;
             return Err(e);
@@ -565,7 +612,12 @@ impl Orderer {
             out.push(OrderEffect::Broadcast(PeerMessage::BatchReady(key)));
         }
     }
-    fn handle(&mut self, event: Event, out: &mut Vec<OrderEffect>) -> Result<(), Error> {
+    fn handle(
+        &mut self,
+        event: Event,
+        out: &mut Vec<OrderEffect>,
+        clock: &impl Fn() -> Instant,
+    ) -> Result<(), Error> {
         match event {
             Event::Wake => {}
             Event::Admit(c) => {
@@ -682,7 +734,7 @@ impl Orderer {
                             {
                                 // Idle join: a real peer proposal can supply the
                                 // command even if already executed (dedup no-op).
-                                self.start(Some(c), out)?;
+                                self.start(Some(c), out, clock)?;
                             }
                             if !self.deferred.contains(&(sender, slot, message)) {
                                 if self.deferred.len() >= self.limits.max_deferred {
@@ -702,7 +754,7 @@ impl Orderer {
                                 return Err(Error::ConflictingDecision);
                             }
                         } else if slot == self.next_slot() && slot.0 < self.ceiling {
-                            self.finish(value, Some(decoded), true, out)?;
+                            self.finish(value, Some(decoded), true, out, clock)?;
                         } else {
                             // Learning is independent of the active/merge window.
                             // Retain every valid position, without overwriting.
@@ -801,6 +853,7 @@ impl Orderer {
         &mut self,
         fallback: Option<Command>,
         out: &mut Vec<OrderEffect>,
+        clock: &impl Fn() -> Instant,
     ) -> Result<(), Error> {
         if self.active.is_some() || self.next_slot().0 >= self.ceiling {
             return Ok(());
@@ -817,6 +870,38 @@ impl Orderer {
             .or(fallback)
             .or(idle)
         {
+            let idle = self.idle(c);
+            if idle
+                && self.idle_wait.is_none()
+                && !self.idle_grace.is_zero()
+                && self.spreader.as_ref().is_some_and(|s| !s.staged.is_empty())
+            {
+                let started = clock();
+                let deadline = started
+                    .checked_add(self.idle_grace)
+                    .ok_or(Error::Exhausted)?;
+                self.idle_wait = Some(IdleWait { started, deadline });
+                self.stats.idle_grace_started = self.stats.idle_grace_started.saturating_add(1);
+                return Ok(());
+            }
+            if let Some(wait) = &self.idle_wait {
+                let now = clock();
+                if idle && now < wait.deadline {
+                    return Ok(());
+                }
+                let wait = self.idle_wait.take().unwrap();
+                let before_deadline = now < wait.deadline;
+                self.record_idle_wait(wait, now);
+                if idle {
+                    self.stats.idle_grace_expired = self.stats.idle_grace_expired.saturating_add(1);
+                } else {
+                    self.stats.idle_grace_ready = self.stats.idle_grace_ready.saturating_add(1);
+                    if before_deadline {
+                        self.stats.idle_grace_early_ready =
+                            self.stats.idle_grace_early_ready.saturating_add(1);
+                    }
+                }
+            }
             if self.log.len() >= self.limits.max_log {
                 return Err(Error::Capacity);
             }
@@ -832,11 +917,11 @@ impl Orderer {
                     batch: BatchId::of(c),
                     pending: self.pending.len(),
                     staged: self.spreader.as_ref().map_or(0, |s| s.staged.len()),
-                    idle: self.idle(c),
+                    idle,
                 });
             }
             self.active = Some(r);
-            self.core_effects(slot, step.effects, out)?;
+            self.core_effects(slot, step.effects, out, clock)?;
         }
         Ok(())
     }
@@ -845,6 +930,7 @@ impl Orderer {
         slot: Slot,
         effects: Vec<CoreEffect>,
         out: &mut Vec<OrderEffect>,
+        clock: &impl Fn() -> Instant,
     ) -> Result<(), Error> {
         // A one-node instance may emit several effects in one call.
         let mut work: std::collections::VecDeque<_> = effects.into();
@@ -878,7 +964,7 @@ impl Orderer {
                     } else {
                         self.stats.local_slow = self.stats.local_slow.saturating_add(1);
                     }
-                    self.finish(value, None, false, out)?;
+                    self.finish(value, None, false, out, clock)?;
                 }
             }
         }
@@ -890,6 +976,7 @@ impl Orderer {
         validated: Option<DecodedBatch>,
         announce: bool,
         out: &mut Vec<OrderEffect>,
+        clock: &impl Fn() -> Instant,
     ) -> Result<(), Error> {
         if self.log.len() >= self.limits.max_log {
             return Err(Error::Capacity);
@@ -928,6 +1015,10 @@ impl Orderer {
         }
         if !self.log.append(slot.0, value) {
             return Err(Error::ConflictingDecision);
+        }
+        if let Some(wait) = self.idle_wait.take() {
+            self.record_idle_wait(wait, clock());
+            self.stats.idle_grace_learned = self.stats.idle_grace_learned.saturating_add(1);
         }
         self.stats.installed = self.stats.installed.saturating_add(1);
         if announce {
@@ -978,14 +1069,18 @@ impl Orderer {
         }));
         Ok(())
     }
-    fn pump(&mut self, out: &mut Vec<OrderEffect>) -> Result<(), Error> {
+    fn pump(
+        &mut self,
+        out: &mut Vec<OrderEffect>,
+        clock: &impl Fn() -> Instant,
+    ) -> Result<(), Error> {
         // Iterate while progress is made; never spin on a future-phase event.
         loop {
             if self.next_slot().0 >= self.ceiling {
                 return Ok(());
             }
             if let Some(v) = self.future.take(self.next_slot().0) {
-                self.finish(v, None, true, out)?;
+                self.finish(v, None, true, out, clock)?;
                 continue;
             }
             if self.active.is_none() {
@@ -999,7 +1094,7 @@ impl Orderer {
                     }
                 });
                 let before = self.next_slot();
-                self.start(fallback, out)?;
+                self.start(fallback, out, clock)?;
                 if self.next_slot() != before {
                     continue;
                 }
@@ -1031,7 +1126,7 @@ impl Orderer {
                 }
                 self.deferred.swap_remove(i);
                 progress = true;
-                self.core_effects(slot, step.effects, out)?;
+                self.core_effects(slot, step.effects, out, clock)?;
                 if self.next_slot() != slot {
                     break;
                 }
@@ -1226,6 +1321,158 @@ mod recovery_tests {
     fn launched(effects: &[OrderEffect], command: Command) -> bool {
         effects.iter().any(|effect| matches!(effect,
             OrderEffect::Broadcast(PeerMessage::Consensus { message: Message::Proposal(c), .. }) if *c == command))
+    }
+
+    fn grace_orderer() -> Orderer {
+        let mut o = spreader_test_orderer(3, 1);
+        o.configure_lane(0, 2);
+        o.configure_idle_grace(Duration::from_micros(50));
+        o.set_window(4, 0);
+        o
+    }
+
+    fn grace_event(o: &mut Orderer, now: Instant, event: Event) -> Vec<OrderEffect> {
+        o.step_with_clock(event, || now).unwrap()
+    }
+
+    fn staged_grace(now: Instant) -> (Orderer, BatchId, Command) {
+        let mut o = grace_orderer();
+        let (key, command) = spreader_test_batch(0);
+        grace_event(
+            &mut o,
+            now,
+            Event::Peer(PeerId(0), PeerMessage::Request(command)),
+        );
+        o.set_window(4, 1);
+        let effects = grace_event(&mut o, now, Event::Wake);
+        assert!(effects.is_empty());
+        assert_eq!(o.stats().idle_grace_started, 1);
+        (o, key, command)
+    }
+
+    #[test]
+    fn idle_grace_requires_staged_work() {
+        let mut o = grace_orderer();
+        o.set_window(4, 1);
+        let effects = grace_event(&mut o, Instant::now(), Event::Wake);
+        assert!(launched(&effects, crate::pipeline::idle_command(0)));
+        assert_eq!(o.stats().idle_grace_started, 0);
+        assert_eq!(o.idle_deadline(), None);
+    }
+
+    #[test]
+    fn idle_fallback_and_repeated_wakes_cannot_restart_or_bypass_grace() {
+        let now = Instant::now();
+        let (mut o, _, _) = staged_grace(now);
+        let deadline = now + Duration::from_micros(50);
+        let marker = crate::pipeline::idle_command(0);
+        let peer_idle = Event::Peer(
+            PeerId(2),
+            PeerMessage::Consensus {
+                slot: Slot(0),
+                message: Message::Proposal(marker),
+            },
+        );
+        for (us, ev) in [(1, peer_idle.clone()), (30, Event::Wake), (49, peer_idle)] {
+            assert!(!launched(
+                &grace_event(&mut o, now + Duration::from_micros(us), ev),
+                marker
+            ));
+            assert_eq!(o.idle_deadline(), Some(deadline));
+        }
+        let effects = grace_event(&mut o, deadline + Duration::from_micros(4), Event::Wake);
+        assert!(launched(&effects, marker));
+        let stats = o.stats();
+        assert_eq!((stats.idle_grace_started, stats.idle_grace_expired), (1, 1));
+        assert_eq!(
+            (stats.idle_grace_wait_ns, stats.idle_grace_overrun_ns),
+            (54_000, 4_000)
+        );
+        assert_eq!(o.idle_deadline(), None);
+    }
+
+    #[test]
+    fn ready_proposal_wins_during_grace_and_updates_outcome() {
+        let now = Instant::now();
+        let (mut o, key, command) = staged_grace(now);
+        let at = now + Duration::from_micros(20);
+        let effects = grace_event(
+            &mut o,
+            at,
+            Event::Peer(PeerId(0), PeerMessage::BatchReady(key)),
+        );
+        assert!(launched(&effects, command));
+        assert!(!launched(&effects, crate::pipeline::idle_command(0)));
+        let stats = o.stats();
+        assert_eq!(
+            (
+                stats.idle_grace_ready,
+                stats.idle_grace_early_ready,
+                stats.idle_grace_expired
+            ),
+            (1, 1, 0)
+        );
+        assert_eq!(
+            (stats.idle_grace_wait_ns, stats.idle_grace_overrun_ns),
+            (20_000, 0)
+        );
+        assert_eq!(o.idle_deadline(), None);
+    }
+
+    #[test]
+    fn real_peer_proposal_can_resolve_grace_after_the_deadline_before_timer_service() {
+        let now = Instant::now();
+        let (mut o, _, command) = staged_grace(now);
+        let effects = grace_event(
+            &mut o,
+            now + Duration::from_micros(53),
+            Event::Peer(
+                PeerId(2),
+                PeerMessage::Consensus {
+                    slot: Slot(0),
+                    message: Message::Proposal(command),
+                },
+            ),
+        );
+        assert!(launched(&effects, command));
+        let stats = o.stats();
+        assert_eq!(stats.idle_grace_ready, 1);
+        assert_eq!(stats.idle_grace_early_ready, 0);
+        assert_eq!(stats.idle_grace_expired, 0);
+        assert_eq!(stats.idle_grace_overrun_ns, 3_000);
+        assert_eq!(o.idle_deadline(), None);
+    }
+
+    #[test]
+    fn learned_decision_does_not_wait_and_next_slot_has_its_own_deadline() {
+        let now = Instant::now();
+        let (mut o, _, command) = staged_grace(now);
+        let (_, other) = spreader_test_batch(2);
+        grace_event(
+            &mut o,
+            now,
+            Event::Peer(PeerId(0), PeerMessage::Request(other)),
+        );
+        let at = now + Duration::from_micros(30);
+        let effects = grace_event(
+            &mut o,
+            at,
+            Event::Peer(
+                PeerId(0),
+                PeerMessage::Decision {
+                    slot: Slot(0),
+                    value: Value::Command(command),
+                },
+            ),
+        );
+        assert!(effects.iter().any(|effect| matches!(effect, OrderEffect::Apply(Slot(0), Value::Command(c), _) if *c == command)));
+        assert_eq!(o.idle_deadline(), None);
+        assert_eq!(o.stats().idle_grace_learned, 1);
+        assert_eq!(o.stats().idle_grace_wait_ns, 30_000);
+        o.set_window(4, 2);
+        grace_event(&mut o, at, Event::Wake);
+        assert_eq!(o.idle_deadline(), Some(at + Duration::from_micros(50)));
+        assert_eq!(o.stats().idle_grace_started, 2);
     }
 
     #[test]

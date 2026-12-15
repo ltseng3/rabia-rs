@@ -73,6 +73,19 @@ class TestExperiments(unittest.TestCase):
         with self.assertRaises(ValueError):
             cases(dict(suite, batch_spreader=[2]), self.topo)
 
+    def test_idle_grace_suite_interleaves_matched_trials(self):
+        suite = json.loads((ROOT / "experiments/suites/idle-grace.json").read_text())
+        plan = cases(suite, self.topo)
+        self.assertEqual([(row["repeat"], row["idle_grace_us"]) for row in plan],
+                         [(repeat, grace) for repeat in range(3) for grace in (0, 50)])
+        for control, treatment in zip(plan[::2], plan[1::2], strict=True):
+            self.assertEqual(dict(control, idle_grace_us=50), treatment)
+            self.assertEqual(server_env(control)["RABIA_IDLE_GRACE_US"], "0")
+            self.assertEqual(server_env(treatment)["RABIA_IDLE_GRACE_US"], "50")
+            self.assertEqual(treatment["batch_spreader"], 1)
+        with self.assertRaisesRegex(ValueError, "idle_grace_us"):
+            cases(dict(suite, idle_grace_us=[-1]), self.topo)
+
     def test_pooled_histogram(self):
         case=cases(self.suite,self.topo)[0]
         def record(n,h):

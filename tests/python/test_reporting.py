@@ -114,6 +114,27 @@ class TestReporting(unittest.TestCase):
         self.assertIn("Batch spreader", stream.getvalue())
         self.assertIn("ACKs counted", stream.getvalue())
 
+    def test_idle_grace_summary_uses_resolved_waits_across_replicas(self):
+        stats = replica_summary((0, 1), [
+            dict(node=0, idle_grace_started=5, idle_grace_ready=2, idle_grace_early_ready=1,
+                 idle_grace_expired=1, idle_grace_learned=0, idle_grace_wait_ns=120000,
+                 idle_grace_overrun_ns=10000),
+            dict(node=1, idle_grace_started=1, idle_grace_ready=0, idle_grace_early_ready=0,
+                 idle_grace_expired=0, idle_grace_learned=1, idle_grace_wait_ns=20000,
+                 idle_grace_overrun_ns=0),
+        ], {})
+        self.assertEqual(stats["sampled_idle_grace_started"], 6)
+        self.assertEqual(stats["sampled_idle_grace_early_ready"], 1)
+        self.assertEqual(stats["sampled_idle_grace_wait_us"], 35)
+        self.assertEqual(stats["sampled_idle_grace_overrun_us"], 2.5)
+        stream = io.StringIO()
+        with contextlib.redirect_stdout(stream):
+            print_summary([dict(status="OK", idle_grace_us=0),
+                           dict(status="OK", idle_grace_us=50, **stats)], 2)
+        self.assertIn("Grace µs", stream.getvalue())
+        self.assertIn("Early real", stream.getvalue())
+        self.assertIn("35.0", stream.getvalue())
+
     def test_queue_capacity(self):
         t=Topology.load(ROOT/"experiments/topologies/apt5_three.json")
         suite=json.loads((ROOT/"experiments/suites/quick.json").read_text())

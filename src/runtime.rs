@@ -1,6 +1,8 @@
 //! Trusted Tokio I/O adapter. Only the Engine owns consensus/application state.
 //! Connection identity is checked against static configuration; this is NOT
 //! cryptographic authentication. Use only a private trusted experiment LAN.
+mod idle_alarm;
+
 use crate::batch::{self, BatchId, DecodedBatch};
 use crate::kv::Store;
 use crate::pipeline::{self, Offer, Window};
@@ -8,6 +10,7 @@ use crate::request::{Operation, Request, RequestId, Response};
 use crate::smr::{Event, Limits, OrderEffect, Orderer, PeerMessage, Stats, sample_slot};
 use crate::wire::{self, MAX_FRAME};
 use crate::{Config, PeerId, Slot, Value};
+use idle_alarm::{IdleAlarm, IdleTimers};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt::Write as _,
@@ -817,6 +820,7 @@ struct LaneWorker {
     merge: mpsc::Sender<MergeWork>,
     metrics: Arc<Metrics>,
     seen: (u64, u64),
+    idle_alarm: Option<IdleAlarm>,
 }
 impl LaneWorker {
     fn run_event(&mut self, lane: u16, event: Event) -> io::Result<()> {
@@ -892,8 +896,38 @@ impl LaneWorker {
         }
         Ok(())
     }
+    fn service_idle_deadlines(&mut self) -> io::Result<()> {
+        if self.idle_alarm.is_none() {
+            return Ok(());
+        }
+        loop {
+            let next = self
+                .owned
+                .iter()
+                .filter_map(|(&lane, orderer)| {
+                    orderer.idle_deadline().map(|deadline| (deadline, lane))
+                })
+                .min();
+            match next {
+                Some((deadline, lane)) if deadline <= std::time::Instant::now() => {
+                    self.run_event(lane, Event::Wake)?;
+                    if self.owned[&lane].idle_deadline() == Some(deadline) {
+                        return Err(invalid("idle grace deadline did not resolve"));
+                    }
+                }
+                other => {
+                    self.idle_alarm
+                        .as_mut()
+                        .unwrap()
+                        .set(other.map(|(deadline, _)| deadline));
+                    return Ok(());
+                }
+            }
+        }
+    }
     fn run(mut self, mut rx: mpsc::Receiver<LaneWork>) -> io::Result<()> {
         self.refresh()?;
+        self.service_idle_deadlines()?;
         while let Some(work) = rx.blocking_recv() {
             if let LaneWork::Event(_, _, queued) = &work {
                 self.metrics.observe(Handoff::Propose, *queued);
@@ -912,6 +946,7 @@ impl LaneWorker {
                     }
                 }
             }
+            self.service_idle_deadlines()?;
         }
         Err(invalid("lane channel closed"))
     }
@@ -1057,7 +1092,7 @@ impl Merger {
                         let merged = self.progress.merged.load(Ordering::Relaxed);
                         let applied = self.metrics.applied.load(Ordering::Relaxed);
                         eprintln!(
-                            "rabia_stats replica={} installed={} nonempty={} empty={} batch_entries={} new_requests={} local_decisions={} local_fast={} local_slow={} local_phases={} coin_requests={} learned={} applied={} executed={} merged={} buffered={} peak_buffered={} out_of_order={} idle={} lanes={} future_buffered={} catchup_requests={} catchup_decisions={} ingress_waits={} outbound_drops={} admitted_ops={} rejected_ops={} reserved_ops={} pending_batches={} submitted_batches={} submitted_ops={} full_batches={} batch_oldest_ns={} batch_decodes={} batch_decode_reuses={} pending_batches_examined={} batch_replays={} staged_batches={} spreader_acks={} spreader_released={} spreader_fetches={} spreader_ready_ns={}{}",
+                            "rabia_stats replica={} installed={} nonempty={} empty={} batch_entries={} new_requests={} local_decisions={} local_fast={} local_slow={} local_phases={} coin_requests={} learned={} applied={} executed={} merged={} buffered={} peak_buffered={} out_of_order={} idle={} lanes={} future_buffered={} catchup_requests={} catchup_decisions={} ingress_waits={} outbound_drops={} admitted_ops={} rejected_ops={} reserved_ops={} pending_batches={} submitted_batches={} submitted_ops={} full_batches={} batch_oldest_ns={} batch_decodes={} batch_decode_reuses={} pending_batches_examined={} batch_replays={} staged_batches={} spreader_acks={} spreader_released={} spreader_fetches={} spreader_ready_ns={} idle_grace_started={} idle_grace_ready={} idle_grace_early_ready={} idle_grace_expired={} idle_grace_learned={} idle_grace_wait_ns={} idle_grace_overrun_ns={}{}",
                             self.own.0,
                             sum(|s| s.installed),
                             sum(|s| s.nonempty),
@@ -1100,6 +1135,13 @@ impl Merger {
                             sum(|s| s.spreader_released),
                             sum(|s| s.spreader_fetches),
                             sum(|s| s.spreader_ready_ns),
+                            sum(|s| s.idle_grace_started),
+                            sum(|s| s.idle_grace_ready),
+                            sum(|s| s.idle_grace_early_ready),
+                            sum(|s| s.idle_grace_expired),
+                            sum(|s| s.idle_grace_learned),
+                            sum(|s| s.idle_grace_wait_ns),
+                            sum(|s| s.idle_grace_overrun_ns),
                             self.metrics.profile_fields(),
                         );
                         last = std::time::Instant::now();
@@ -1308,6 +1350,15 @@ pub async fn serve(mut c: Cluster, own: PeerId) -> io::Result<()> {
     let report = profile || std::env::var_os("RABIA_STATS").is_some_and(|v| v == "1");
     c.lanes = lanes;
     c.spreader = setting_range("RABIA_BATCH_SPREADER", 0, 0, 1)? == 1;
+    let idle_grace =
+        Duration::from_micros(setting_range("RABIA_IDLE_GRACE_US", 0, 0, 100_000)? as u64);
+    let (idle_timers, alarms) = if c.spreader && !idle_grace.is_zero() {
+        let (timers, alarms) = IdleTimers::new(worker_count);
+        (Some(timers), alarms)
+    } else {
+        (None, Vec::new())
+    };
+    let mut alarms = alarms.into_iter();
     let origin = Origin::new(own)?;
     let c = Arc::new(c);
     let metrics = Arc::new(Metrics {
@@ -1338,6 +1389,7 @@ pub async fn serve(mut c: Cluster, own: PeerId) -> io::Result<()> {
                 Orderer::new_stateless(config, own, c.seed, limits).map_err(io::Error::other)?;
             o.configure_lane(lane as u16, lanes);
             o.configure_spreader(c.spreader, profile);
+            o.configure_idle_grace(idle_grace);
             owned.insert(lane as u16, o);
         }
         let (tx, rx) = mpsc::channel(queue);
@@ -1353,9 +1405,17 @@ pub async fn serve(mut c: Cluster, own: PeerId) -> io::Result<()> {
             merge: merge_tx.clone(),
             metrics: metrics.clone(),
             seen: (u64::MAX, u64::MAX),
+            idle_alarm: alarms.next(),
         };
         worker(&format!("rabia-lane-{w}"), fault_tx.clone(), move || {
             owner.run(rx)
+        })?;
+    }
+    if let Some(timers) = idle_timers {
+        let receivers = workers.iter().map(mpsc::Sender::downgrade).collect();
+        worker("rabia-idle-time", fault_tx.clone(), move || {
+            timers.run(receivers);
+            Ok(())
         })?;
     }
     drop(merge_tx);
@@ -1467,6 +1527,89 @@ mod tests {
                 value: sequence,
             },
         }
+    }
+
+    #[tokio::test]
+    async fn idle_timer_wakes_a_quiet_lane_worker() {
+        let (tx, rx) = mpsc::channel(4);
+        let (timers, mut alarms) = IdleTimers::new(1);
+        let weak = tx.downgrade();
+        let timer = std::thread::spawn(move || timers.run(vec![weak]));
+        let (net, mut sent) = mpsc::channel(8);
+        let (merge, _merged) = mpsc::channel(8);
+        let progress = Arc::new(Progress::default());
+        let grace = Duration::from_millis(10);
+        let mut lane =
+            Orderer::new_stateless(Config::new(3).unwrap(), PeerId(1), 1, Limits::default())
+                .unwrap();
+        lane.configure_lane(0, 2);
+        lane.configure_spreader(true, false);
+        lane.configure_idle_grace(grace);
+        let owner = LaneWorker {
+            lanes: 2,
+            window: 4,
+            owned: BTreeMap::from([(0, lane)]),
+            progress: progress.clone(),
+            net,
+            merge,
+            metrics: Arc::new(Metrics::default()),
+            seen: (u64::MAX, u64::MAX),
+            idle_alarm: alarms.pop(),
+        };
+        let lane = std::thread::spawn(move || owner.run(rx));
+        let key = test_origin().batch(0);
+        let command =
+            batch::build_submission([Operation::Get { key: 7 }].into_iter(), key).unwrap();
+        tx.send(LaneWork::Event(
+            0,
+            Box::new(Event::Peer(PeerId(0), PeerMessage::Request(command))),
+            None,
+        ))
+        .await
+        .unwrap();
+        let ack = timeout(Duration::from_secs(2), sent.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(ack, NetWork::Send(PeerId(0), m) if *m == PeerMessage::BatchAck(key)));
+
+        let before_wake = std::time::Instant::now();
+        progress.demand.store(1, Ordering::Release);
+        tx.send(LaneWork::Wake).await.unwrap();
+        let proposal = timeout(Duration::from_secs(2), sent.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(proposal, NetWork::Broadcast(m) if matches!(*m,
+            PeerMessage::Consensus { slot: Slot(0), message: crate::Message::Proposal(c) }
+            if pipeline::is_idle(c, 0))));
+        assert!(before_wake.elapsed() >= grace);
+        drop(tx);
+        assert!(lane.join().unwrap().is_err());
+        timer.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn full_worker_mailbox_does_not_block_other_timer_delivery() {
+        let (full, mut full_rx) = mpsc::channel(1);
+        let (empty, mut empty_rx) = mpsc::channel(1);
+        full.try_send(LaneWork::Wake).ok().unwrap();
+        let (timers, mut alarms) = IdleTimers::new(2);
+        let now = std::time::Instant::now();
+        alarms[0].set(Some(now));
+        alarms[1].set(Some(now + Duration::from_millis(1)));
+        let receivers = vec![full.downgrade(), empty.downgrade()];
+        let timer = std::thread::spawn(move || timers.run(receivers));
+        assert!(matches!(
+            timeout(Duration::from_secs(2), empty_rx.recv())
+                .await
+                .unwrap(),
+            Some(LaneWork::Wake)
+        ));
+        assert!(matches!(full_rx.try_recv(), Ok(LaneWork::Wake)));
+        assert!(full_rx.try_recv().is_err());
+        drop(alarms);
+        timer.join().unwrap();
     }
 
     #[test]

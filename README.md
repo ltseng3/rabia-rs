@@ -6,6 +6,30 @@ For a distributed run, follow the [CloudLab guide](docs/cloudlab.md). After coll
 
 V8 raised the consensus batch cap to 64 and used peer protocol RB06. The [batching comparison](docs/cloudlab.md#compare-consensus-batches-of-32-and-64) pairs batches of 32 and 64 at each supported test lane count on the same build.
 
+## Idle proposal grace
+
+Set `RABIA_IDLE_GRACE_US` to a duration in microseconds from `0` to `100000`. The default is `0`. A positive value takes effect only with `RABIA_BATCH_SPREADER=1` on the TCP runtime's partitioned consensus path. Use the same value on every replica for an experiment. The peer wire format, readiness quorum, Weak-MVC rules, pipeline window, and application order are unchanged.
+
+When the lane is allowed to start its next slot, it uses the existing proposal selection. If that selection would be an explicit idle marker and the lane already has a staged batch, it arms one monotonic deadline for the slot. Staging can mean that the lane is waiting for receipt acknowledgements, a readiness notice, or the payload for a readiness notice. A real eligible command can start the slot as soon as the lane processes the corresponding event. An incoming idle proposal or another wake cannot reset the deadline. An authenticated learned decision can install immediately and ends the wait for that slot. At deadline service, the lane rechecks its existing selection and can propose idle if it still has no eligible command. A lane with no staged work initially uses the existing idle path immediately. This changes when a local idle proposal can start. Weak-MVC can still return an empty decision.
+
+For example, if lane 3 would propose idle while `[A, B]` is staged, a `50` µs grace starts at that choice. If the lane processes READY 20 µs later, it can propose `[A, B]` then. If READY never arrives and no decision is learned, the lane can propose idle when the timer is serviced. A real command processed after the deadline can still win if the lane has yet to service expiry.
+
+Each lane worker checks deadlines while handling its mailbox and continues serving its other lanes. One sleeping timer thread per replica tracks the earliest deadline per worker and sends a nonblocking wake when due. A full mailbox already gives the worker work on which to check deadlines. The zero setting creates no timer thread. A deadline bounds the intentional hold. OS scheduling, queued work, and existing downstream backpressure can make the observed wait longer. Waiting can reduce idle proposals and help peers choose the same batch. It can also delay the global merge behind an unresolved slot when the staged work remains unavailable. The additional timer and queue checks have a CPU cost.
+
+In the earlier 192-connection spreader runs, 350 of 378 sampled explicit-idle first proposals already had staged work. At 1.3M offered ops/s, the sampled explicit-idle first-proposal share rose from 1.35% to 4.48% with the spreader. That is the workload for the first test. The suite keeps spreading enabled and runs three adjacent control/treatment pairs at `0` and `50` µs, with 20 lanes, two pipeline rounds, batch and group size 64, and ten seconds of measurement per trial. The harness emits one archive and prints the local download command.
+
+```bash
+python3 experiments/run.py --replicas 3 --suite experiments/suites/idle-grace.json
+```
+
+The `Idle grace` table reports the last sampled cumulative counters summed across replicas. `Real` counts waits that ended with a real local proposal, and `Early real` is the subset handled before the deadline. `Idle` counts waits that ended with a local idle proposal after the deadline. `Learned` counts waits ended by installing a decision. `Wait µs` and `Overrun µs` average across resolved waits, with zero overrun for waits resolved before the deadline. `protocol-samples.csv` retains the raw nanosecond counters. The `Batch spreader` table's `Empty %` is a decided-slot metric. Use `rabia_proposal` samples to measure explicit-idle first proposals. Compare each pair's delivered load, completed throughput, p99, and useful slots per second alongside these counters.
+
+### Idle grace verification
+
+Rust 1.99.1 passed 59 tests in debug and release, the separate release index-growth test, rustfmt, and Clippy with warnings denied. The 52 Python tests and the six-trial harness dry run passed. Deterministic tests cover a cold lane, a ready batch during the grace, a real peer proposal before timer service, repeated wakes, peer idle, and learned decisions. Thread tests exercise deadline delivery to a quiet worker and continued timer delivery when another worker's mailbox is full. Removing the idle hold or the timer wake caused the corresponding regression test to fail. Real localhost TCP checks passed with the default settings and with the spreader and 50 µs grace, including crash and catch-up cases. A separate profiled localhost pair held the spreader enabled in both arms and observed the timer thread and armed waits only in the 50 µs arm.
+
+The SMT checks returned all 26 expected results before and after the change. The eight existing Verus proof roots passed and all 37 proof mutations were rejected. The new scheduling path is covered by executable tests. Independent review, end-to-end refinement, and the CloudLab performance comparison remain open.
+
 
 ## Quorum-ready batch spreader
 

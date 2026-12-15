@@ -120,11 +120,21 @@ def replica_summary(replicas, samples, drops):
         ("ingress_waits", sum), ("outbound_drops", sum), ("catchup_requests", sum),
         ("catchup_decisions", sum), ("future_buffered", max),
         ("spreader_acks", sum), ("spreader_released", sum), ("spreader_fetches", sum),
+        ("idle_grace_started", sum), ("idle_grace_ready", sum), ("idle_grace_early_ready", sum),
+        ("idle_grace_expired", sum), ("idle_grace_learned", sum),
         ("applied", lambda values: max(values) - min(values)),
     ):
         if all(field in last.get(n, {}) for n in replicas):
             name = {"future_buffered": "max_future", "applied": "applied_spread"}.get(field, field)
             summary["sampled_" + name] = aggregate([last[n][field] for n in replicas])
+
+    outcomes = ("sampled_idle_grace_ready", "sampled_idle_grace_expired", "sampled_idle_grace_learned")
+    if all(k in summary for k in outcomes):
+        resolved = sum(summary[k] for k in outcomes)
+        for counter in ("wait", "overrun"):
+            field = f"idle_grace_{counter}_ns"
+            if resolved and all(field in last.get(n, {}) for n in replicas):
+                summary[f"sampled_idle_grace_{counter}_us"] = sum(last[n][field] for n in replicas) / resolved / 1000
 
     for field in ("reserved_ops", "pending_batches", "staged_batches"):
         if all(field in last.get(n, {}) for n in replicas):

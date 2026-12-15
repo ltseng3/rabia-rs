@@ -48,6 +48,7 @@ def cases(suite, topo):
     suite.setdefault("client_connections", 4096)
     suite.setdefault("batch_wait_us", [0])
     suite.setdefault("batch_spreader", [0])
+    suite.setdefault("idle_grace_us", [0])
     suite.setdefault("offered_ops_s", [0])
     suite.setdefault("send_lag_us", 5000)
     suite.setdefault("profile", False)
@@ -65,15 +66,16 @@ def cases(suite, topo):
         integer(suite,key,lo,hi)
     keys = ("pipeline_lanes","consensus_workers","consensus_batches","transport_batches",
             "total_clients","batch_wait_us","offered_ops_s","batch_spreader")
-    for key, lo, hi in zip(keys, (1,1,1,0,len(topo.clients),0,0,0), (64,64,64,64,4096,100000,MAX_OFFERED_OPS_S,1)):
+    for key, lo, hi in zip((*keys, "idle_grace_us"), (1,1,1,0,len(topo.clients),0,0,0,0),
+                           (64,64,64,64,4096,100000,MAX_OFFERED_OPS_S,1,100000), strict=True):
         values = suite[key]
         if not isinstance(values,list) or not values or any(type(v) is not int or not lo<=v<=hi for v in values) or len(set(values))!=len(values):
             raise ValueError(f"{key} must be a nonempty distinct integer list in {lo}..{hi}")
     if any(suite["offered_ops_s"]) and 0 in suite["transport_batches"]:
         raise ValueError("open-loop runs require persistent transport groups of size 1..64")
     out=[]
-    for lanes,workers,cb,batch,clients,wait,rate,spreader,repeat in itertools.product(
-        *(suite[k] for k in keys), range(suite["repetitions"])):
+    for lanes,workers,cb,batch,clients,wait,rate,spreader,repeat,delay in itertools.product(
+        *(suite[k] for k in keys), range(suite["repetitions"]), suite["idle_grace_us"]):
         if workers>lanes:
             continue
         targets=target_plan(topo,clients)
@@ -81,7 +83,7 @@ def cases(suite, topo):
         out.append(dict(replicas=len(topo.replicas),client_hosts=len(topo.clients),
             pipeline_lanes=lanes,consensus_workers=workers,consensus_batch=cb,
             transport_batch=batch,total_clients=clients,inflight=clients*max(1,batch),
-            batch_wait_us=wait,offered_ops_s=rate,batch_spreader=spreader,repeat=repeat,max_inflight_per_replica=max(loads)*max(1,batch),**{k:suite[k] for k in (
+            batch_wait_us=wait,offered_ops_s=rate,batch_spreader=spreader,idle_grace_us=delay,repeat=repeat,max_inflight_per_replica=max(loads)*max(1,batch),**{k:suite[k] for k in (
                 "server_cores","client_cores","client_workers","peer_workers","peer_batch",
                 "pipeline_rounds","app_window","queue_capacity","admission_operations","client_connections",
                 "keys","write_pct","warmup_seconds","send_lag_us",
@@ -124,6 +126,7 @@ def server_env(case):
         ("ADMISSION_OPERATIONS","admission_operations"),("CLIENT_CONNECTIONS","client_connections"),
         ("BATCH_WAIT_US","batch_wait_us"))} | {"RABIA_STATS":"1"}
     settings["RABIA_BATCH_SPREADER"] = str(case.get("batch_spreader", 0))
+    settings["RABIA_IDLE_GRACE_US"] = str(case.get("idle_grace_us", 0))
     if case.get("profile"):
         settings["RABIA_PROFILE"] = "1"
     return settings
@@ -316,6 +319,8 @@ def run_case(remote,topo,case,remote_dir,output,inventory,tolerance):
           f"-offer{case['offered_ops_s']}-r{case['repeat']}")
     if case.get("batch_spreader"):
         name += "-spreader"
+    if case.get("idle_grace_us"):
+        name += f"-grace{case['idle_grace_us']}"
     result_dir=output/name
     result_dir.mkdir()
     folder=remote_dir+"/runs/"+trial_id
@@ -648,6 +653,9 @@ def main():
                          "sampled_peak_reserved_ops","sampled_peak_pending_batches","sampled_peak_apply_lag",
                          "sampled_staged_batches","sampled_peak_staged_batches","sampled_spreader_acks",
                          "sampled_spreader_released","sampled_spreader_fetches",
+                         "sampled_idle_grace_started","sampled_idle_grace_ready","sampled_idle_grace_early_ready",
+                         "sampled_idle_grace_expired","sampled_idle_grace_learned",
+                         "sampled_idle_grace_wait_us","sampled_idle_grace_overrun_us",
                          "sampled_r0_merged","sampled_r0_applied","sampled_ingress_waits","sampled_outbound_drops","sampled_catchup_requests","sampled_catchup_decisions","sampled_max_future","sampled_applied_spread","error"]
     failures=execute_sweep(remote,topologies,plans,nodes,remote_dir,output,inventory,a.clock_tolerance_ms,fields)
     print("OUTPUT",output,flush=True)

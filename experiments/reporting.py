@@ -14,7 +14,7 @@ def case_label(case):
         ("replicas", "replicas"), ("lanes", "pipeline_lanes"), ("workers", "consensus_workers"),
         ("batch", "consensus_batch"), ("group", "transport_batch"), ("clients", "total_clients"),
         ("batch_wait_us", "batch_wait_us"), ("offered_ops_s", "offered_ops_s"),
-        ("batch_spreader", "batch_spreader"), ("repeat", "repeat"),
+        ("batch_spreader", "batch_spreader"), ("idle_grace_us", "idle_grace_us"), ("repeat", "repeat"),
     ))
 
 
@@ -36,7 +36,7 @@ def print_summary(rows, selected):
     columns = [("Replicas", "replicas"), ("Lanes", "pipeline_lanes"), ("Batch", "consensus_batch")]
     for label, field in (("Wait µs", "batch_wait_us"), ("Clients", "total_clients"), ("Group", "transport_batch"),
                          ("Workers", "consensus_workers"), ("Gen cores/host", "client_cores"), ("Queue", "queue_capacity"),
-                         ("Spreader", "batch_spreader"), ("Repeat", "repeat")):
+                         ("Spreader", "batch_spreader"), ("Grace µs", "idle_grace_us"), ("Repeat", "repeat")):
         values = {row.get(field) for row in rows}
         if len(values) > 1:
             columns.append((label, field))
@@ -118,6 +118,15 @@ def print_summary(rows, selected):
             ([str(i), number(row, "sampled_r0_empty_pct", 2), number(row, "sampled_peak_staged_batches"),
               number(row, "sampled_spreader_acks"), number(row, "sampled_spreader_released"),
               number(row, "sampled_spreader_fetches")]
+             for i, row in enumerate(rows, 1)),
+        )
+    if any(row.get("idle_grace_us") for row in rows):
+        lines += ["", "Idle grace   |   Cumulative outcomes and mean timing per resolved wait"]
+        lines += _table(
+            ["Run", "Started", "Real", "Early real", "Idle", "Learned", "Wait µs", "Overrun µs"],
+            ([str(i), *(number(row, "sampled_idle_grace_" + field)
+                       for field in ("started", "ready", "early_ready", "expired", "learned")),
+              number(row, "sampled_idle_grace_wait_us", 1), number(row, "sampled_idle_grace_overrun_us", 1)]
              for i, row in enumerate(rows, 1)),
         )
     for i, row in enumerate(rows, 1):
