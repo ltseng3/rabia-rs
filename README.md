@@ -146,9 +146,33 @@ control. It records separate stable-cursor, Vec<u8> ordering-law and direct
 Range verification attempts with complete exit status/logs. The exploratory
 probes are deliberately non-gating, while functional and primitive controls
 must pass. The [probe CI](https://github.com/ltseng3/rabia-rs/actions/runs/49838947468)
-step succeeded; the full probe artifact and individual exit statuses must be
-inspected before choosing the production index. Source inspection and
-functional tests alone are not a successful byte-key scan proof.
+step and full formal workflow passed at commit
+`dfe56696e55886bcbf95198931ec4a95517d702d`. Downloaded and inspected
+[probe artifact 17019089054](https://github.com/ltseng3/rabia-rs/actions/runs/49838947468/artifacts/17019089054)
+(zip SHA-256 `7006a073259003d44b3092bdaf771b7c2db69cf9e7bea072c096045b08cca8ca`).
+Probe script SHA-256 `df8ddf8ca413ac6898bbf7644ec225cd2ad306ab600cd9e2d5c44b4ff5cc2294`.
+Results on actual Rust 1.99.1 / Verus 0.2026.10.18.7d82994:
+
+| Probe | Actual result |
+|---|---|
+| Standard Rust BTreeMap byte-key functionality | 2/2 tests passed; distinct-allocation equal-key overwrite and exact ordered intervals/prefixes |
+| Primitive u64 comparison law control | Verus 1 verified, 0 errors |
+| Stable lower_bound_mut / cursor.next | exit 1; rustc E0658, unstable btree_cursors |
+| Verus Vec<u8> ordering law | exit 1; 0 verified / 1 proof error, obeys_cmp postcondition not established |
+| Verus stable BTreeMap::range (u64 keys) | exit 1; unsupported Range type and range function, not a proof rejection |
+
+The full formal workflow also rejected all 62/62 proof mutations. The last
+three exploratory outcomes are library/toolchain limitations, not successful
+ordered-index proofs. A green probe step means the investigation ran and
+retained evidence, not that the byte-key scan was verified. No custom tree,
+new trusted specification, feature gate, toolchain change or production
+index was introduced. Recommended next review decision: retain standard
+BTreeMap; investigate upstream stable range and byte comparator specification
+support (or a small independently reviewed library-spec contribution), with a
+verified canonical-key wrapper if needed. Full iteration may be useful as
+a reference but is O(n) and is not an acceptable silently substituted
+high-throughput range implementation. Do not commit to production storage
+before resolving the proof gap.
 
 **Machine-checked application core.** `spec/v16_application_model.rs` uses a
 mathematical Map<Seq<u8>, Entry>, not a tree. It defines initial state,
@@ -203,7 +227,10 @@ refinement, preflight atomicity and real negative controls.
 **Outstanding acceptance gates.** This is a partial candidate, not a
 completed verified V16a checkpoint. The local environment lacks network Git
 clone, Rust/Verus/etcd and usable CloudLab credentials; remote CI supplied the
-actual verification evidence above. Full slot and logical-request
+actual verification evidence above. The code checkpoint 147d27b passed both
+full CI workflows; the subsequent dfe5669 probe checkpoint passed the full
+formal workflow, and only README evidence updates follow it. Rust runtime,
+reference model and oracle sources did not change after 147d27b. Full slot and logical-request
 machine-checked composition, transaction validation/branch semantics,
 physical byte-index proof spike and its negative controls, actual reply
 refinement, observability increment and measured overhead are not complete.
