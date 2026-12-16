@@ -209,12 +209,12 @@ mod tests {
         assert_eq!(w.offer(1, a.clone()), Offer::Conflict);
         assert_eq!(w.offer(0, Value::Empty), Offer::Inserted);
         assert_eq!(w.pop(), Some((0, Value::Empty)));
-        assert_eq!(w.pop(), Some((1, b)));
+        assert_eq!(w.pop(), Some((1, b.clone())));
         assert_eq!(w.pop(), None);
         assert_eq!(w.offer(4, b.clone()), Offer::Inserted);
         assert_eq!(w.offer(2, a.clone()), Offer::Inserted);
-        assert_eq!(w.pop(), Some((2, a)));
-        assert_eq!(w.pop(), Some((3, a)));
+        assert_eq!(w.pop(), Some((2, a.clone())));
+        assert_eq!(w.pop(), Some((3, a.clone())));
         assert_eq!(w.pop(), Some((4, b)));
         assert_eq!(w.offer(1, a.clone()), Offer::Old);
     }

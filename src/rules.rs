@@ -48,8 +48,8 @@ impl Tail {
     pub fn share(&self) -> (r:Self)
         ensures r==*self
     {
-        let inner=match &self.inner { Some(v)=>Some(v.clone()),None=>None };
-        Self {inner}
+        if let Some(v)=&self.inner {return Self {inner:Some(v.clone())};}
+        Self {inner:None}
     }
 }
 
@@ -66,6 +66,7 @@ pub struct Command {
     pub value:u64,
     pub tail:Tail,
 }
+#[allow(dead_code)] // Logical model used only by erased specifications.
 #[verifier::ext_equal]
 pub struct CommandModel {
     pub client:u64,
@@ -77,7 +78,9 @@ pub struct CommandModel {
     pub value:u64,
     pub tail:Seq<BatchItem>,
 }
+#[allow(dead_code)] // Logical model used only by erased specifications.
 pub enum ValueModel { Empty, Command(CommandModel) }
+#[allow(dead_code)] // Logical model used only by erased specifications.
 pub enum VoteModel { Known(ValueModel), Unknown }
 impl Command {
     /// Test fixture, never used by the production request admission path.
@@ -580,7 +583,8 @@ pub fn find_candidate(states:&[Option<Value>]) -> (r:Candidate)
         }
         i+=1;
     }
-    Candidate::Unique(match candidate {Some(c)=>Some(c.share()),None=>None})
+    if let Some(c)=candidate {return Candidate::Unique(Some(c.share()));}
+    Candidate::Unique(None)
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]

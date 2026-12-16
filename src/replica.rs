@@ -284,9 +284,12 @@ impl Replica {
     }
 
     fn start_state(&mut self, value: Value, step: &mut Step) -> Result<(), Error> {
-        let received = self.config.collector(self.id, value.clone()).inspect_err(|_| {
-            self.stage = Stage::Failed;
-        })?;
+        let received = self
+            .config
+            .collector(self.id, value.clone())
+            .inspect_err(|_| {
+                self.stage = Stage::Failed;
+            })?;
         self.stage = Stage::States(received);
         step.effects.push(Effect::Broadcast(Message::State {
             phase: self.phase,
@@ -320,9 +323,11 @@ impl Replica {
                 Action::State(value) => self.start_state(value, step)?,
                 Action::Vote { vote, candidate } => {
                     self.stage = Stage::Votes {
-                        received: self.config.collector(self.id, vote.clone()).inspect_err(|_| {
-                            self.stage = Stage::Failed;
-                        })?,
+                        received: self.config.collector(self.id, vote.clone()).inspect_err(
+                            |_| {
+                                self.stage = Stage::Failed;
+                            },
+                        )?,
                         candidate,
                     };
                     step.effects.push(Effect::Broadcast(Message::Vote {
@@ -392,7 +397,10 @@ mod tests {
         assert_eq!(config.quorum(), 2);
         assert_eq!(config.mvc_quorum(), 3);
         let (mut replica, start) = Replica::new(config, PeerId(0), Slot(0), c.clone()).unwrap();
-        assert_eq!(start.effects, vec![Effect::Broadcast(Message::Proposal(c.clone()))]);
+        assert_eq!(
+            start.effects,
+            vec![Effect::Broadcast(Message::Proposal(c.clone()))]
+        );
         let mut deliver = |sender, message| {
             replica
                 .receive(Envelope {

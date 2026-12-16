@@ -761,7 +761,11 @@ impl Orderer {
                                 // command even if already executed (dedup no-op).
                                 self.start(Some(c.clone()), out, clock)?;
                             }
-                            if !self.deferred.iter().any(|(p, s, m)| *p == sender && *s == slot && m == &message) {
+                            if !self
+                                .deferred
+                                .iter()
+                                .any(|(p, s, m)| *p == sender && *s == slot && m == &message)
+                            {
                                 if self.deferred.len() >= self.limits.max_deferred {
                                     return Err(Error::Capacity);
                                 }
@@ -1340,8 +1344,11 @@ mod recovery_tests {
         let overlapping = batch::build(&[a, b], PeerId(1), 1).unwrap();
         let unrelated = batch::build(&[d], PeerId(1), 2).unwrap();
         for command in [covered, overlapping.clone(), unrelated] {
-            o.step(Event::Peer(PeerId(1), PeerMessage::Request(command.clone())))
-                .unwrap();
+            o.step(Event::Peer(
+                PeerId(1),
+                PeerMessage::Request(command.clone()),
+            ))
+            .unwrap();
         }
         assert_eq!(o.stats().batch_decodes, 3);
         let installed = batch::build(&[a, c], PeerId(2), 0).unwrap();
@@ -1588,7 +1595,7 @@ mod recovery_tests {
             Event::Peer(PeerId(0), PeerMessage::BatchReady(key)),
         );
         assert!(launched(&effects, &command));
-        assert!(!launched(&effects, crate::pipeline::idle_command(0)));
+        assert!(!launched(&effects, &crate::pipeline::idle_command(0)));
         let stats = o.stats();
         assert_eq!(
             (
@@ -1668,7 +1675,9 @@ mod recovery_tests {
         let mut peer = spreader_test_orderer(5, 1);
         assert_eq!(
             o.step(Event::Admit(command.clone())).unwrap(),
-            [OrderEffect::Broadcast(PeerMessage::Request(command.clone()))]
+            [OrderEffect::Broadcast(PeerMessage::Request(
+                command.clone()
+            ))]
         );
         assert_eq!(o.stats().staged_batches, 1);
         assert_eq!(o.stats().pending_batches, 0);
@@ -1698,7 +1707,7 @@ mod recovery_tests {
             out.first(),
             Some(&OrderEffect::Broadcast(PeerMessage::BatchReady(id)))
         );
-        assert!(launched(&out, command));
+        assert!(launched(&out, &command));
         assert!(remote(&mut o, 3, PeerMessage::BatchAck(id)).is_empty());
         assert_eq!(o.stats().spreader_acks, 2);
         assert_eq!(o.stats().spreader_released, 1);
@@ -1737,7 +1746,10 @@ mod recovery_tests {
         );
         assert_eq!(
             remote(&mut holder, 2, PeerMessage::BatchFetch(id)),
-            [OrderEffect::Send(PeerId(2), PeerMessage::Request(command.clone()))]
+            [OrderEffect::Send(
+                PeerId(2),
+                PeerMessage::Request(command.clone())
+            )]
         );
         assert!(launched(
             &remote(&mut receiver, 1, PeerMessage::Request(command.clone())),

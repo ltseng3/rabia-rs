@@ -181,11 +181,15 @@ fn errata_trace_survivors_recover_candidate_from_state_without_proposal_majority
         vec![Effect::Broadcast(vote(1, Vote::Known(x.clone())))]
     );
     assert_eq!(
-        r1.receive(msg(2, vote(1, Vote::Known(x.clone())))).unwrap().effects,
+        r1.receive(msg(2, vote(1, Vote::Known(x.clone()))))
+            .unwrap()
+            .effects,
         vec![Effect::Decide(x.clone())]
     );
     assert_eq!(
-        r2.receive(msg(1, vote(1, Vote::Known(x.clone())))).unwrap().effects,
+        r2.receive(msg(1, vote(1, Vote::Known(x.clone()))))
+            .unwrap()
+            .effects,
         vec![Effect::Decide(x.clone())]
     );
 }
@@ -205,7 +209,9 @@ fn mixed_votes_forward_known_candidate_even_if_local_state_was_empty() {
         vec![Effect::Broadcast(vote(0, Vote::Unknown))]
     );
     assert_eq!(
-        r.receive(msg(1, vote(0, Vote::Known(x.clone())))).unwrap().effects,
+        r.receive(msg(1, vote(0, Vote::Known(x.clone()))))
+            .unwrap()
+            .effects,
         vec![Effect::Broadcast(state(1, x.clone()))]
     );
 }

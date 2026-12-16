@@ -50,7 +50,10 @@ impl Cluster {
                             if j != i {
                                 self.event(
                                     j,
-                                    Event::Peer(PeerId(i as u16), decode(&encode(m.clone())).unwrap()),
+                                    Event::Peer(
+                                        PeerId(i as u16),
+                                        decode(&encode(m.clone())).unwrap(),
+                                    ),
                                 );
                             }
                         }
@@ -133,7 +136,10 @@ fn codec_round_trips_and_rejects_noncanonical_frames() {
         },
         PeerMessage::Consensus {
             slot,
-            message: Message::State { phase, value: v.clone() },
+            message: Message::State {
+                phase,
+                value: v.clone(),
+            },
         },
         PeerMessage::Consensus {
             slot,
@@ -156,7 +162,10 @@ fn codec_round_trips_and_rejects_noncanonical_frames() {
                 vote: Vote::Known(Value::Empty),
             },
         },
-        PeerMessage::Decision { slot, value: v.clone() },
+        PeerMessage::Decision {
+            slot,
+            value: v.clone(),
+        },
         PeerMessage::Decision {
             slot,
             value: Value::Empty,

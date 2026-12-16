@@ -1653,7 +1653,10 @@ mod tests {
             batch::build_submission([Operation::Get { key: 7 }].into_iter(), key).unwrap();
         tx.send(LaneWork::Event(
             0,
-            Box::new(Event::Peer(PeerId(0), PeerMessage::Request(command.clone()))),
+            Box::new(Event::Peer(
+                PeerId(0),
+                PeerMessage::Request(command.clone()),
+            )),
             None,
         ))
         .await
@@ -1673,7 +1676,7 @@ mod tests {
             .unwrap();
         assert!(matches!(proposal, NetWork::Broadcast(m) if matches!(*m,
             PeerMessage::Consensus { slot: Slot(0), message: crate::Message::Proposal(c) }
-            if pipeline::is_idle(c, 0))));
+            if pipeline::is_idle(&c, 0))));
         assert!(before_wake.elapsed() >= grace);
         drop(tx);
         assert!(lane.join().unwrap().is_err());
@@ -1733,16 +1736,34 @@ mod tests {
         let bc = crate::batch::build(&[b], PeerId(0), 1).unwrap();
         let a_batch = DecodedBatch::decode(&ac).unwrap();
         let b_batch = DecodedBatch::decode(&bc).unwrap();
-        merge.offer(1, Value::Command(ac.clone()), a_batch.clone()).unwrap();
+        merge
+            .offer(1, Value::Command(ac.clone()), a_batch.clone())
+            .unwrap();
         assert!(merge.pop().unwrap().is_none());
-        assert!(merge.offer(1, Value::Command(bc.clone()), b_batch.clone()).is_err());
-        assert!(merge.offer(2, Value::Command(bc.clone()), b_batch.clone()).is_err());
+        assert!(
+            merge
+                .offer(1, Value::Command(bc.clone()), b_batch.clone())
+                .is_err()
+        );
+        assert!(
+            merge
+                .offer(2, Value::Command(bc.clone()), b_batch.clone())
+                .is_err()
+        );
         let empty = DecodedBatch::default();
         merge.offer(0, Value::Empty, empty.clone()).unwrap();
         assert_eq!(merge.pop().unwrap(), Some((0, Value::Empty, empty)));
-        merge.offer(2, Value::Command(bc.clone()), b_batch.clone()).unwrap();
-        assert_eq!(merge.pop().unwrap(), Some((1, Value::Command(ac.clone()), a_batch)));
-        assert_eq!(merge.pop().unwrap(), Some((2, Value::Command(bc.clone()), b_batch)));
+        merge
+            .offer(2, Value::Command(bc.clone()), b_batch.clone())
+            .unwrap();
+        assert_eq!(
+            merge.pop().unwrap(),
+            Some((1, Value::Command(ac.clone()), a_batch))
+        );
+        assert_eq!(
+            merge.pop().unwrap(),
+            Some((2, Value::Command(bc.clone()), b_batch))
+        );
     }
 
     #[test]
