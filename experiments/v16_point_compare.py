@@ -4,6 +4,7 @@ import argparse
 import csv
 import hashlib
 import json
+import math
 import re
 import shlex
 import subprocess
@@ -23,6 +24,38 @@ def git(*args, **kwargs):
     return subprocess.run(["git", *args], check=True, **kwargs)
 
 
+def profile_cost(output, rate):
+    """Aggregate measured thread utilization / completed rate, not elapsed stage time."""
+    paths = list(output.glob("*/profile-threads.csv"))
+    coverage = list(output.glob("*/profile-coverage.csv"))
+    if len(paths) != 1 or len(coverage) != 1 or not math.isfinite(rate) or rate <= 0:
+        raise ValueError("missing/ambiguous CPU evidence or invalid completed rate")
+    with paths[0].open(newline="") as f:
+        threads = list(csv.DictReader(f))
+    with coverage[0].open(newline="") as f:
+        covers = list(csv.DictReader(f))
+    nodes = {r["node"] for r in threads}
+    if len(nodes) != 3 or {r["node"] for r in covers} != nodes or len(covers) != 3:
+        raise ValueError("expected CPU evidence from all three replicas")
+    apply = [float(r["cpu_pct"]) for r in threads if r["thread"] == "rabia-apply"]
+    if len(apply) != 3 or {r["node"] for r in threads if r["thread"] == "rabia-apply"} != nodes:
+        raise ValueError("expected one application owner per replica")
+    cpu = [float(r["cpu_pct"]) for r in threads]
+    if any(not math.isfinite(v) or v < 0 for v in cpu):
+        raise ValueError("invalid CPU utilization")
+    return dict(
+        server_cpu_us_per_op=sum(cpu) * 10000 / rate,
+        apply_cpu_us_per_op=sum(apply) * 10000 / rate,
+        max_apply_cpu_pct=max(apply),
+        omitted_profile_threads=sum(int(r["omitted_threads"]) for r in covers),
+    )
+
+
+def rotated(versions, rep, workload_index):
+    offset = (rep + workload_index) % len(versions)
+    return versions[offset:] + versions[:offset]
+
+
 def main(d_repeat=False):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--candidate", default="HEAD")
@@ -33,11 +66,13 @@ def main(d_repeat=False):
         parser.add_argument("--pool-diagnostic", action="store_true")
         parser.add_argument("--no-profile", action="store_true")
         parser.add_argument("--operation-mix-controls", action="store_true")
+        parser.add_argument("--workload", action="append", help="repeatable workload name filter")
     parser.add_argument("--dry-run", action="store_true")
-    parser.add_argument("--closed-loop", action="store_true",
-                        help="also test scalar closed-loop for 10 seconds")
-    parser.add_argument("--large", action="store_true",
-                        help="also test 1 KiB and 4 KiB binary values")
+    if not d_repeat:
+        parser.add_argument("--closed-loop", action="store_true",
+                            help="also test scalar closed-loop for 10 seconds")
+        parser.add_argument("--large", action="store_true",
+                            help="also test 1 KiB and 4 KiB binary values")
     args = parser.parse_args()
     if not 1 <= args.reps <= 100:
         parser.error("--reps must be 1..100")
@@ -73,12 +108,12 @@ def main(d_repeat=False):
         ("binary-8b-1.3m", "binary", 4, 8, 1_300_000),
         ("binary-256b-150k", "binary", 16, 256, 150_000),
     ]
-    if args.large:
+    if not d_repeat and args.large:
         workloads.extend([
             ("binary-1k-40k", "binary", 16, 1024, 40_000),
             ("binary-4k-10k", "binary", 16, 4096, 10_000),
         ])
-    if args.closed_loop:
+    if not d_repeat and args.closed_loop:
         workloads.append(("scalar-closed", "scalar", 4, 8, 0))
     versions = [
         ("v15b6", BASELINE, None, 0, 0),
@@ -119,12 +154,21 @@ def main(d_repeat=False):
         ]
         if args.pool_diagnostic:
             versions.append(("pool-diagnostic", candidate, 1, args.sample_every, 1))
+        if args.workload:
+            names = {w[0] for w in workloads}
+            if not set(args.workload) <= names:
+                parser.error(f"unknown workload; choose from {', '.join(sorted(names))}")
+            workloads = [w for w in workloads if w[0] in args.workload]
+        git("cat-file", "-e", f"{candidate}:src/runtime/v16_profile.rs", cwd=repo)
     results = repo / "results"
     results.mkdir(exist_ok=True)
     root = Path(mkdtemp(prefix="v16b-d-repeat-" if d_repeat else "v16b-point-",
                         dir=results)).resolve()
     checkout = root / ".checkout"
     (root / "driver.py").write_bytes(Path(__file__).read_bytes())
+    if d_repeat:
+        (root / "v16_d_repeat.py").write_bytes(
+            Path(__file__).with_name("v16_d_repeat.py").read_bytes())
     (root / "topology.json").write_text(json.dumps(topo, indent=2) + "\n")
     (root / "plan.json").write_text(json.dumps({
         "versions": versions, "workloads": workloads,
@@ -158,7 +202,7 @@ def main(d_repeat=False):
         git("worktree", "add", "--detach", str(checkout), sha, cwd=repo)
         try:
             cmd = [sys.executable, "-B", "-u", "experiments/run.py",
-                   "--topology", TOPOLOGY, "--suite", str(suite_path),
+                   "--topology", str(root / "topology.json"), "--suite", str(suite_path),
                    "--out", str(output)]
             subprocess.run(cmd + ["--dry-run"], cwd=checkout, check=True)
             if args.dry_run:
@@ -197,7 +241,21 @@ def main(d_repeat=False):
                         "rabia_v16_identity " in log.read_text(errors="replace")
                         and "rabia_v16_stage owner=ordered_apply" in log.read_text(errors="replace")
                         for log in logs)
+                else:
+                    diagnostic_ok &= all(
+                        "rabia_v16_stage " not in log.read_text(errors="replace")
+                        and "rabia_v16_identity " not in log.read_text(errors="replace")
+                        for log in logs)
+                if pool_snapshot:
+                    diagnostic_ok &= all(
+                        "rabia_v16_pool " in log.read_text(errors="replace") for log in logs)
             for row in data:
+                if d_repeat and base["profile"] and row["status"] == "OK":
+                    try:
+                        row.update(profile_cost(output, float(row["ops_per_second"])))
+                    except (OSError, ValueError, KeyError) as exc:
+                        print(f"CPU EVIDENCE INVALID: {exc}", flush=True)
+                        diagnostic_ok = False
                 row.update(workload=name, version=label, commit=sha,
                            outer_repeat=rep+1, trial_path=str(arm.relative_to(root)),
                            source_verified=source_ok, backend_verified=backend_ok,
@@ -231,9 +289,8 @@ def main(d_repeat=False):
     try:
         for rep in range(args.reps):
             for wi, workload in enumerate(workloads):
-                # Rotate the 3 arms so the same version is not always first.
-                offset = (rep + wi) % len(versions)
-                order = versions[offset:] + versions[:offset]
+                # Rotate arms so the same version is not always first.
+                order = rotated(versions, rep, wi)
                 for version in order:
                     if not run_trial(workload, version, rep):
                         failed = True

@@ -114,9 +114,12 @@ struct IdentityProfile {
     validation_samples: u64,
     validation_ns: u64,
     lookups: u64,
+    lookup_samples: u64,
+    lookup_ns: u64,
     matches: u64,
     conflicts: u64,
     bind_calls: u64,
+    bind_remaining: usize,
     bind_samples: u64,
     bind_ns: u64,
     insertions: u64,
@@ -341,7 +344,7 @@ impl Orderer {
                 .unwrap_or_default()
                 .as_nanos();
             eprintln!(
-                "rabia_v16_identity lane={lane} unix_ns={unix_ns} terminal={} known={} installed={} uninstalled={} peak_uninstalled={} uninstalled_body_bytes={} validations={} validation_samples={} validation_ns={} lookups={} matches={} conflicts={} bind_calls={} bind_samples={} bind_ns={} insertions={} reuses={} capacity_failures={}",
+                "rabia_v16_identity lane={lane} unix_ns={unix_ns} terminal={} known={} installed={} uninstalled={} peak_uninstalled={} uninstalled_body_bytes={} validations={} validation_samples={} validation_ns={} lookups={} lookup_samples={} lookup_ns={} matches={} conflicts={} bind_calls={} bind_samples={} bind_ns={} insertions={} reuses={} capacity_failures={}",
                 u8::from(terminal),
                 self.known.len(),
                 p.installed,
@@ -352,6 +355,8 @@ impl Orderer {
                 p.validation_samples,
                 p.validation_ns,
                 p.lookups,
+                p.lookup_samples,
+                p.lookup_ns,
                 p.matches,
                 p.conflicts,
                 p.bind_calls,
@@ -524,7 +529,7 @@ impl Orderer {
             p.validations += 1;
             p.sample()
         });
-        let result = self.validate_inner(c);
+        let result = self.validate_inner(c, started.is_some());
         if let (Some(p), Some(started)) = (&mut self.identity_profile, started) {
             p.validation_samples += 1;
             p.validation_ns += started.elapsed().as_nanos() as u64;
@@ -532,7 +537,7 @@ impl Orderer {
         result
     }
 
-    fn validate_inner(&mut self, c: &Command) -> Result<DecodedBatch, Error> {
+    fn validate_inner(&mut self, c: &Command, sampled: bool) -> Result<DecodedBatch, Error> {
         if self.idle(c) {
             return Ok(DecodedBatch::default());
         }
@@ -545,9 +550,14 @@ impl Orderer {
         // State/vote and learned future decisions must agree with the first
         // validated full command for their ID, before any cached decode.
         if self.policy.is_some() {
+            let lookup_start = sampled.then(Instant::now);
             let known = self.known.get(&key);
             let conflict = known.is_some_and(|known| &known.command != c);
             if let Some(p) = &mut self.identity_profile {
+                if let Some(start) = lookup_start {
+                    p.lookup_samples += 1;
+                    p.lookup_ns += start.elapsed().as_nanos() as u64;
+                }
                 p.lookups += 1;
                 p.matches += u64::from(known.is_some() && !conflict);
                 p.conflicts += u64::from(conflict);
@@ -607,8 +617,14 @@ impl Orderer {
     fn remember_identity(&mut self, key: BatchId, c: Command) -> Result<bool, Error> {
         let started = self.identity_profile.as_mut().and_then(|p| {
             p.bind_calls += 1;
-            // Sample binding independently of validation; avoid phase locking.
-            (p.bind_calls % p.every as u64 == 1 % p.every as u64).then(Instant::now)
+            // Separate countdown: no division on the binding hot path.
+            if p.bind_remaining != 0 {
+                p.bind_remaining -= 1;
+                None
+            } else {
+                p.bind_remaining = p.every - 1;
+                Some(Instant::now())
+            }
         });
         let result = self.remember_identity_inner(key, c);
         if let (Some(p), Some(started)) = (&mut self.identity_profile, started) {
@@ -1752,6 +1768,43 @@ mod recovery_tests {
         assert_eq!(p.peak_uninstalled, 1);
         assert_eq!(p.validations, p.validation_samples);
         assert_eq!(p.bind_calls, p.bind_samples);
+        assert_eq!(p.lookups, p.lookup_samples);
+    }
+
+    #[test]
+    fn identity_profile_counts_capacity_failure_without_eviction() {
+        let policy = boundary_policy(true);
+        let mut o = Orderer::new_stateless(
+            Config::new(3).unwrap(),
+            PeerId(0),
+            1,
+            Limits {
+                max_log: 1,
+                max_pending: 1,
+                ..Limits::default()
+            },
+        )
+        .unwrap();
+        o.configure_policy(policy);
+        o.configure_identity_profile(1);
+        o.set_window(0, 0);
+        for sequence in 0..2 {
+            o.step(boundary_event(
+                3,
+                boundary_command(policy, sequence, 1),
+                Slot(0),
+            ))
+            .unwrap();
+        }
+        assert_eq!(
+            o.step(boundary_event(3, boundary_command(policy, 2, 1), Slot(0))),
+            Err(Error::Capacity)
+        );
+        let p = o.identity_profile.as_ref().unwrap();
+        assert_eq!(p.capacity_failures, 1);
+        assert_eq!(p.insertions, 2);
+        assert_eq!(p.installed, 0);
+        assert_eq!(o.known.len(), 2);
     }
 
     #[test]

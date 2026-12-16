@@ -2474,3 +2474,35 @@ execution versus materialization attribution, sampled ownership age,
 actual D-repeat/overhead numbers, formal whole-Orderer identity
 refinement, handshake ACK, and live canonical reply-credit integration
 remain open. Do not activate full canonical serving or transactions.
+
+### V16b.2a follow-up — evidence validation and diagnostic controls
+
+V16b.1 exact-revision Rust CI 49924432703 and formal CI 49924432629
+both passed at 6419aeb2; this is the accepted comparison checkpoint.
+The first observability commit is 6e7ca35e55f9216721ad1499529fbfc6df973b17
+(Rust CI 49925081232, formal CI 49925081151). Follow-up adds sampled
+identity lookup+equality elapsed time (nested in validation, not
+additive), a separate binding countdown instead of modulo, a capacity
+failure regression, and a nonmutating pool live/expired/reservation
+snapshot regression. Pool records now include Unix ns. The new TCP
+smoke executes the ordered scenario with diagnostics enabled at sample
+interval 1 and checks all three replicas emit all required records.
+This test does not measure overhead.
+
+The D-repeat driver now accepts repeatable --workload filters, e.g.
+--workload binary-8b-1.3m --reps 5, and checks that the candidate contains
+the observability module. It passes the same archived topology to every
+arm, retains the entry script, verifies off-mode has no diagnostic
+stage/identity records, and requires pool evidence for the optional
+pool arm. With the existing --profile setting (default), combined.csv
+includes aggregate server_cpu_us_per_op, apply_cpu_us_per_op,
+max_apply_cpu_pct and omitted_profile_threads, calculated from the
+existing synchronized thread CPU evidence and completed ops/s. Missing
+or malformed evidence fails the trial. These aggregates are measured
+continuous-thread costs, not a claim to include omitted transient
+threads. --no-profile is a separate throughput/latency-only experiment;
+it does not produce authoritative CPU/op. CI now fetches full history
+for the Rust job and executes a bounded five-arm D-repeat dry run in
+detached worktrees (no SSH), in addition to pure Python tests for arm
+rotation, CPU evidence and profile-setting validation. The original
+formal workflow is not changed. No actual CloudLab run has been made.

@@ -20,6 +20,19 @@ class TestExperiments(unittest.TestCase):
         self.five=Topology.load(ROOT/"experiments/topologies/apt8_five.json")
         self.suite=json.loads((ROOT/"experiments/suites/quick.json").read_text())
 
+    def test_v16_diagnostics_are_local_and_validated(self):
+        case = cases(self.suite, self.topo)[0]
+        self.assertEqual(server_env(case)["RABIA_V16_SAMPLE_EVERY"], "0")
+        self.assertEqual(server_env(case)["RABIA_V16_POOL_SNAPSHOT"], "0")
+        case = cases(dict(self.suite, v16_sample_every=256, v16_pool_snapshot=1),
+                     self.topo)[0]
+        self.assertEqual(server_env(case)["RABIA_V16_SAMPLE_EVERY"], "256")
+        self.assertEqual(server_env(case)["RABIA_V16_POOL_SNAPSHOT"], "1")
+        for override in (dict(v16_sample_every=-1), dict(v16_sample_every=65537),
+                         dict(v16_pool_snapshot=2)):
+            with self.assertRaises(ValueError):
+                cases(dict(self.suite, **override), self.topo)
+
     def test_all_members_and_recovery_clock(self):
         plan = cases(dict(self.suite, weak_mvc_all=[0, 1],
                           recovery_interval_ms=[200, 1000]), self.topo)

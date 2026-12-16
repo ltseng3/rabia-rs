@@ -32,6 +32,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+          fetch-depth: 0
       - name: Install pinned Rust
         run: |
           rustup toolchain install 1.99.1 --profile minimal --component rustfmt --component clippy
@@ -56,6 +57,7 @@ jobs:
           python3 experiments/run.py --dry-run --replicas 3 --suite experiments/suites/binary-quick.json
           python3 -m py_compile experiments/v16_point_compare.py experiments/v16_d_repeat.py
           python3 experiments/v16_d_repeat.py --help
+          python3 experiments/v16_d_repeat.py --candidate HEAD --dry-run --reps 1 --workload binary-8b-1.3m
           python3 experiments/run.py --dry-run --topology experiments/topologies/apt8_five.json --max-trials 1
       - name: Test debug
         run: cargo test --locked

@@ -67,17 +67,13 @@ impl BytePool {
 
     /// Opt-in diagnostic, not a reclamation pass. Count each tracked backing
     /// allocation once; an incomplete prefix is not a representative sample.
-    pub(crate) fn report_snapshot(&self, pool: &str) {
-        const MAX_TRACKED: usize = 4096;
-        let Ok(state) = self.state.try_lock() else {
-            eprintln!("rabia_v16_pool pool={pool} busy=1");
-            return;
-        };
+    fn snapshot(&self, max_tracked: usize) -> Option<(bool, usize, usize, usize, usize)> {
+        let state = self.state.try_lock().ok()?;
         let mut entries = state.live.values().flatten();
         let mut live = 0;
         let mut expired = 0;
         let mut visited = 0;
-        for entry in entries.by_ref().take(MAX_TRACKED) {
+        for entry in entries.by_ref().take(max_tracked) {
             visited += 1;
             if entry.owner.strong_count() == 0 {
                 expired += entry.charge;
@@ -87,9 +83,20 @@ impl BytePool {
         }
         let complete = entries.next().is_none();
         let charged = state.charged;
-        drop(state);
+        Some((complete, visited, live, expired, charged))
+    }
+
+    pub(crate) fn report_snapshot(&self, pool: &str) {
+        let unix_ns = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let Some((complete, visited, live, expired, charged)) = self.snapshot(4096) else {
+            eprintln!("rabia_v16_pool pool={pool} unix_ns={unix_ns} busy=1");
+            return;
+        };
         eprintln!(
-            "rabia_v16_pool pool={pool} busy=0 complete={} visited={visited} live_charge_prefix={live} expired_charge_prefix={expired} charged={charged} unclassified_charge={}",
+            "rabia_v16_pool pool={pool} unix_ns={unix_ns} busy=0 complete={} visited={visited} live_charge_prefix={live} expired_charge_prefix={expired} charged={charged} unclassified_charge={}",
             u8::from(complete),
             charged - live - expired
         );
@@ -163,6 +170,28 @@ impl Drop for Reservation {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn snapshot_distinguishes_live_expired_and_reserved_without_collecting() {
+        let pool = BytePool::new(4096);
+        let live = pool.copy(&[1; 8]).unwrap();
+        let expired = pool.copy(&[2; 16]).unwrap();
+        let duplicate = live.share();
+        drop(expired);
+        let reservation = pool.reserve(32).unwrap();
+        let charged = 3 * BODY_OVERHEAD + 56;
+        assert_eq!(
+            pool.snapshot(4096),
+            Some((true, 2, BODY_OVERHEAD + 8, BODY_OVERHEAD + 16, charged))
+        );
+        assert_eq!(pool.snapshot(0), Some((false, 0, 0, 0, charged)));
+        assert_eq!(pool.charged(), charged);
+        drop((live, duplicate, reservation));
+        assert_eq!(
+            pool.snapshot(4096),
+            Some((true, 2, 0, 2 * BODY_OVERHEAD + 24, 2 * BODY_OVERHEAD + 24))
+        );
+    }
 
     #[test]
     fn reservation_follows_last_body_owner_and_reclaims_canceled_input() {

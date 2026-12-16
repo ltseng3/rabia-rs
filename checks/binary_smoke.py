@@ -100,7 +100,7 @@ def check_concurrent_history(connect):
     assert possible({}, history), history
 
 
-def exercise(folder, ordered=False):
+def exercise(folder, ordered=False, diagnostic=False):
     with ExitStack() as stack:
         holders = [stack.enter_context(socket.socket()) for _ in range(6)]
         for sock in holders:
@@ -114,6 +114,8 @@ def exercise(folder, ordered=False):
     env = dict(
         os.environ,
         RABIA_V16_POINT_BENCH=str(int(ordered)),
+        RABIA_V16_SAMPLE_EVERY="1" if diagnostic else "0",
+        RABIA_V16_POOL_SNAPSHOT="1" if diagnostic else "0",
         RABIA_BINARY_BATCH_TARGET_BYTES="4096" if ordered else str(256 * 1024),
         RABIA_PIPELINE_LANES="4",
         RABIA_CONSENSUS_WORKERS="2",
@@ -210,6 +212,19 @@ def exercise(folder, ordered=False):
                 for i in range(5):
                     assert group(c, get(b"recovered-" + bytes([i]))) == [value + bytes([i])]
                 assert all(proc.poll() is None for proc in procs)
+            if diagnostic:
+                required = ("rabia_v16_stage owner=ordered_apply",
+                            "rabia_v16_stage owner=merge_send",
+                            "rabia_v16_stage owner=reply",
+                            "rabia_v16_identity ", "rabia_v16_shape ",
+                            "rabia_v16_pool ")
+                end = time.monotonic() + 5
+                while not all(all(marker in p.read_text(errors="replace")
+                                  for marker in required) for p in paths):
+                    assert time.monotonic() < end, "missing diagnostic evidence"
+                    assert all(proc.poll() is None for proc in procs)
+                    time.sleep(0.05)
+                print("PASS: V16 diagnostics enabled on three replicas")
             print(f"PASS: ordered_point={ordered}: binary bounds, split batches, legacy interop, concurrent history, and replica catch-up")
         except BaseException:
             for path in paths:
@@ -267,4 +282,5 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as directory:
         exercise(Path(directory))
         exercise(Path(directory), ordered=True)
+        exercise(Path(directory), ordered=True, diagnostic=True)
         capacity_boundary(Path(directory))
