@@ -1,6 +1,7 @@
 //! Trusted Tokio I/O adapter. Only the Engine owns consensus/application state.
 //! Connection identity is checked against static configuration; this is NOT
 //! cryptographic authentication. Use only a private trusted experiment LAN.
+mod binary_reply;
 mod idle_alarm;
 mod peer_queue;
 
@@ -597,22 +598,10 @@ async fn binary_client_connection(
                 .map_err(io::Error::other)??;
             continue;
         };
-        timeout(Duration::from_secs(30), async {
-            for response in results {
-                let response = response.await.map_err(io::Error::other)?;
-                let s = stream.get_mut();
-                match response.as_bytes() {
-                    None => write_binary_frame(s, &[0]).await?,
-                    Some(bytes) => {
-                        s.write_u32((5 + bytes.len()) as u32).await?;
-                        s.write_u8(1).await?;
-                        s.write_u32(bytes.len() as u32).await?;
-                        s.write_all(bytes).await?;
-                    }
-                }
-            }
-            Ok::<(), io::Error>(())
-        })
+        timeout(
+            Duration::from_secs(30),
+            binary_reply::write_group(stream.get_mut(), results),
+        )
         .await
         .map_err(io::Error::other)??;
     }

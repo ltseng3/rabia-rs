@@ -6,6 +6,95 @@ For a distributed run, follow the [CloudLab guide](docs/cloudlab.md). After coll
 
 V8 raised the consensus batch cap to 64 and used peer protocol RB06. The [batching comparison](docs/cloudlab.md#compare-consensus-batches-of-32-and-64) pairs batches of 32 and 64 at each supported test lane count on the same build.
 
+## V15b.6 — bounded binary response coalescing (candidate)
+
+Baseline: V15b.5 `94052531347c3584695eabfb205ed0b6d6a91ffe`.
+Both [Rust](https://github.com/ltseng3/rabia-rs/actions/runs/49781558152)
+and [formal](https://github.com/ltseng3/rabia-rs/actions/runs/49781558192)
+gates passed for the baseline, including 59 proof mutations.
+
+**Motivation from CloudLab quick experiments A and B.** A used one trial
+per arm at the established 16 lanes / four consensus workers / 128
+consensus batch / 64 transport batch / 250 clients / eight server cores /
+16 client cores / four pipeline rounds / majority / 1 s recovery clock.
+V15a achieved 2.294M ops/s, p99 10.34 ms, worst learned fraction 1.89%.
+V15b.2 already showed 95.83% learned at the worst replica, before byte
+credits or binary KV. V15b.5 at 64 MiB achieved 2.250M ops/s, p99
+114.99 ms, worst learned fraction 86.42%. Larger queues did not restore
+balance. The indexed store reduced application CPU from 37.47% to
+19.70% of a core versus V15b.4 at 64 MiB.
+
+B used the same revision and controlled open-loop rates, one second
+warmup and five seconds measured. All ten cases completed with no
+reported rejected/unknown operations, outbound/future drops or retained
+pool refusals. At 1.3M offered ops/s, scalar 4B/8B completed 1.300M
+(p99 4.56 ms), RC01 4B/8B completed 0.984M (p99 22.56 ms).
+Mean server client-worker CPU was 0.455 versus 3.937 core equivalents,
+the latter about 98.4% of four workers. Application CPU was 14.40%
+versus 15.13% of one core. These single trials point to binary client
+I/O as a bottleneck, not a causal proof. At controlled rates the worst
+learned fraction stayed below 4%. Binary 16B/256B at 150K offered
+completed 149,990 ops/s; 1KiB at 40K and 4KiB at 10K had p99 25.54
+and 62.50 ms respectively. Binary TB1 combined 99.71% of submitted
+batches, mean 19.36 operations, so retain the existing batch scheduler.
+
+**Implementation.** The real RC01 success-reply path calls
+`runtime/binary_reply.rs::write_group`. Replace up to four asynchronous
+writes per present value (length, tag, value length, bytes) with a
+vectored write of headers and borrowed immutable value slices. Preserve
+the exact RC01 byte stream, absent versus empty values, FIFO replies,
+group-level overload responses, 30-second group deadline, scalar path,
+RB11 peer format and admission/consensus/application semantics.
+Gather only the contiguous ready prefix using oneshot try_recv; flush
+before waiting on an unresolved receiver, on a soft 64 KiB wire-byte
+target, or at group end. A single larger value is sent directly.
+No extra batching timer and no copying of value bytes. Hold reply owners
+until the corresponding write finishes. Advance IoSlices after every
+short write; zero progress returns WriteZero, errors terminate the
+connection under the existing unknown-outcome semantics. Maximum 64
+reply owners, 64 nine-byte headers and 128 iovecs per group; no new
+unbounded queue. The soft target is not a new admission or wire limit.
+Existing oneshot queues and retained pools still own pending values.
+
+**Tradeoffs.** Vectored I/O amortizes syscall/wakeup costs when several
+replies are already ready, without copying large values. It adds a
+bounded descriptor array and try_recv per reply. A ready prefix can
+be fragmented by scheduling; the implementation does not promise one
+syscall per group, especially on short writes or backpressure. It can
+delay an earlier ready reply briefly while collecting later ready
+ones, but does not wait for another chunk to apply. No new claim of
+throughput improvement until matched CloudLab evidence. This is a
+trusted Tokio adapter change, not an end-to-end codec/refinement proof.
+No changed consensus/proof source, reference lock, threshold, coin,
+recovery or dependencies.
+
+**Verification.** New tests exercise 64 ready small replies in one
+logical vectored write, exact absent/empty/binary/large framing across
+forced short writes, ready-prefix delivery before an unresolved reply,
+and zero-progress failure. Preserve existing TCP integration, split
+groups, overload, mixed-format, recovery, Rust debug/release/fmt/Clippy,
+all Verus/SMT/Coq gates and 59 negative controls. Exact candidate CI
+evidence is required before acceptance.
+
+**Roadmap.** P1: measure response write calls/bytes/duration using
+low-overhead counters (distinguish actual write calls from logical
+frames and report per-worker overhead); compare baseline and candidate
+at identical 4B/8B rates 800K/1M/1.3M and 256B TB1/TB16/TB64, 1KiB
+and 4KiB arms, three alternating repetitions. Diagnose saturation
+imbalance separately: V15a/V15b.1/V15b.2 matched, then majority/all-n
+diagnostic (all-n not production fault tolerance), worker counts and
+load threshold sweep. Add consensus/merge/application/response timing
+to explain large-value latency; do not infer network saturation from
+aggregate CPU. P2: distinguish live and expired retained charges and
+collection cost, evaluate bounded reuse of peer receive scratch buffers,
+investigate verified immutable identity equality fast path only if the
+pinned toolchain supports it; exact content fallback remains mandatory.
+Retained history still exhausts finite pools; keep short controlled
+binary runs and explicitly bounded-lifetime service until safe
+reclamation/recovery design is approved. No changes to indexed store or
+microbatching planned without evidence. Global trace refinement, verified
+codec, client linearizability and independent review remain open.
+
 ## V15b.5c — binary microbatching across client groups
 
 The router can concatenate eligible RC01 chunks into one consensus batch.
