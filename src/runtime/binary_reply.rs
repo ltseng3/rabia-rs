@@ -31,10 +31,7 @@ fn frame_len(reply: &AppliedValue) -> usize {
     reply.as_bytes().map_or(5, |value| 9 + value.len())
 }
 
-async fn flush(
-    stream: &mut (impl AsyncWrite + Unpin),
-    replies: &[AppliedValue],
-) -> io::Result<()> {
+async fn flush(stream: &mut (impl AsyncWrite + Unpin), replies: &[AppliedValue]) -> io::Result<()> {
     let mut headers = [([0u8; 9], 0usize); MAX_CLIENT_BATCH];
     for (out, reply) in headers.iter_mut().zip(replies) {
         *out = header(reply);
