@@ -6,7 +6,9 @@ use crate::batch::DecodedBatch;
 use crate::binary::{self, AppliedValue};
 use crate::payload::SharedPayload;
 use crate::request::Operation as LegacyOperation;
-use crate::v16_application::{Installed, Limits, Operation, OrderedApplication, Response, Span};
+use crate::v16_application::{Limits, Operation, OrderedApplication, PointInstalled, Span};
+#[cfg(test)]
+use crate::v16_application::{Installed, Response};
 use crate::v16_policy::Policy;
 use crate::v16_wire::CommandLimits;
 use std::{
@@ -161,6 +163,7 @@ impl Normalizer {
     }
 }
 
+#[cfg(test)]
 fn project(response: Response) -> AppliedValue {
     let entry = match response {
         Response::Range { entries, .. } => entries.into_iter().next(),
@@ -211,24 +214,24 @@ pub(super) fn run(
             }
         }
         let install_start = Stages::next(sample);
+        let local = batch.is_some_and(|id| id == origin.batch(id.sequence));
         let installed = application
-            .install(slot, batch, &operations)
+            .install_point_slot(slot.0, batch, &operations, crate::MAX_BATCH, local)
             .map_err(|e| io::Error::other(format!("ordered point install: {e:?}")))?;
         let install_stage = match &installed {
-            Installed::Empty => 1,
-            Installed::Replay => 2,
-            Installed::Applied { .. } => 3,
+            PointInstalled::Empty => 1,
+            PointInstalled::Replay => 2,
+            PointInstalled::Applied { .. } => 3,
         };
         stages.end(install_stage, install_start);
         let output_start = Stages::next(sample);
         let result = match installed {
-            Installed::Empty => None,
-            Installed::Replay => {
+            PointInstalled::Empty => None,
+            PointInstalled::Replay => {
                 metrics.batch_replays.fetch_add(1, Ordering::Relaxed);
                 None
             }
-            Installed::Applied { batch, results } => {
-                let local = batch == origin.batch(batch.sequence);
+            PointInstalled::Applied { batch, results } => {
                 let mut replies = Vec::with_capacity(if local { results.len() } else { 0 });
                 for result in results {
                     // These limits permit every validated point request under
@@ -237,17 +240,13 @@ pub(super) fn run(
                     let applied = result
                         .map_err(|e| io::Error::other(format!("ordered point result: {e:?}")))?;
                     if sample.is_some() {
-                        shape[5] += applied.changes.len() as u64;
-                        shape[6] += match &applied.response {
-                            Response::Range { entries, .. } => entries.len() as u64,
-                            Response::Put { previous } => u64::from(previous.is_some()),
-                            Response::DeleteRange { previous, .. } => previous.len() as u64,
-                        };
+                        shape[5] += applied.change_count as u64;
+                        shape[6] += applied.entry_count as u64;
                         shape[7] += u64::from(local);
                         shape[8] += u64::from(!local);
                     }
                     if local {
-                        replies.push(project(applied.response));
+                        replies.push(AppliedValue::from_payload(applied.value));
                     }
                 }
                 executed += operations.len() as u64;

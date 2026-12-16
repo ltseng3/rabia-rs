@@ -314,6 +314,25 @@ pub enum Installed {
     },
 }
 
+/// Compact projection for the experimental legacy point adapter. Full
+/// application outcomes remain the witness of the verified transition.
+#[derive(Debug, Eq, PartialEq)]
+pub(crate) struct PointResult {
+    pub value: Option<SharedPayload>,
+    pub change_count: usize,
+    pub entry_count: usize,
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub(crate) enum PointInstalled {
+    Empty,
+    Replay,
+    Applied {
+        batch: BatchId,
+        results: Vec<Result<PointResult, Error>>,
+    },
+}
+
 /// Applies normalized operations at the global ordered application boundary.
 pub struct OrderedApplication {
     application: Application,
@@ -405,6 +424,262 @@ impl OrderedApplication {
                 results: self.application.execute_batch(operations),
             }),
         }
+    }
+}
+
+// The compact installer uses the same cursor, replay key, and full
+// application-step relation as install_slot. Only the retained output differs.
+pub(crate) closed spec fn point_installation(
+    before: &OrderedApplication,
+    after: &OrderedApplication,
+    slot: u64,
+    batch: Option<BatchId>,
+    operations: Seq<Operation<'_>>,
+    max_batch: usize,
+    keep_value: bool,
+    outcome: Result<PointInstalled, InstallError>,
+) -> bool {
+    &&& after.application.policy() == before.application.policy()
+    &&& match outcome {
+        Err(error) => after.model() == before.model()
+            && after.order.cursor() == before.order.cursor()
+            && after.order.seen() == before.order.seen()
+            && match error {
+                InstallError::BatchTooLarge => operations.len() > max_batch,
+                InstallError::Slot(SlotError::OutOfOrder) => operations.len() <= max_batch
+                    && (slot != before.order.cursor() || slot >= crate::application_slot::GLOBAL_LOG_LIMIT),
+                InstallError::Slot(SlotError::BatchKind) => operations.len() <= max_batch
+                    && slot == before.order.cursor() && slot < crate::application_slot::GLOBAL_LOG_LIMIT
+                    && batch.is_some() == (operations.len() == 0),
+            },
+        Ok(installed) => {
+            &&& slot == before.order.cursor()
+            &&& slot < crate::application_slot::GLOBAL_LOG_LIMIT
+            &&& after.order.cursor() as int == slot as int + 1
+            &&& operations.len() <= max_batch
+            &&& batch.is_none() == (operations.len() == 0)
+            &&& match (installed, batch) {
+                (PointInstalled::Empty, None) => after.model() == before.model()
+                    && after.order.seen() == before.order.seen(),
+                (PointInstalled::Replay, Some(id)) => after.model() == before.model()
+                    && before.order.seen().contains(id.replay_key())
+                    && after.order.seen() == before.order.seen(),
+                (PointInstalled::Applied { batch: applied, results }, Some(id)) => {
+                    &&& applied == id
+                    &&& !before.order.seen().contains(id.replay_key())
+                    &&& after.order.seen() == before.order.seen().insert(id.replay_key())
+                    &&& results@.len() == operations.len()
+                    &&& exists|trace: Seq<Application>, full: Seq<Result<Applied, Error>>|
+                        #[trigger] batch_steps(operations, full, trace)
+                        && trace[0] == before.application && trace.last() == after.application
+                        && point_projections(full, results@, keep_value)
+                },
+                _ => false,
+            }
+        },
+    }
+}
+
+impl OrderedApplication {
+    pub(crate) fn install_point_slot(
+        &mut self,
+        slot: u64,
+        batch: Option<BatchId>,
+        operations: &[Operation<'_>],
+        max_batch: usize,
+        keep_value: bool,
+    ) -> (out: Result<PointInstalled, InstallError>)
+        ensures point_installation(old(self), final(self), slot, batch, operations@,
+            max_batch, keep_value, out),
+    {
+        if max_batch < operations.len() {
+            return Err(InstallError::BatchTooLarge);
+        }
+        match self.order.install(slot, batch, operations.is_empty()) {
+            Err(error) => Err(InstallError::Slot(error)),
+            Ok(Install::Empty) => Ok(PointInstalled::Empty),
+            Ok(Install::Replay) => Ok(PointInstalled::Replay),
+            Ok(Install::Execute(batch)) => Ok(PointInstalled::Applied {
+                batch,
+                results: self.application.execute_point_batch(operations, keep_value),
+            }),
+        }
+    }
+}
+
+spec fn point_entries(response: Response) -> nat {
+    match response {
+        Response::Range { entries, .. } => entries@.len(),
+        Response::Put { previous } => if previous.is_some() { 1nat } else { 0nat },
+        Response::DeleteRange { previous, .. } => previous@.len(),
+    }
+}
+
+spec fn point_value(response: Response) -> Option<SharedPayload> {
+    match response {
+        Response::Range { entries, .. } =>
+            if entries@.len() == 0 { None } else { entries@[0].value },
+        Response::Put { previous } => match previous {
+            Some(entry) => entry.value,
+            None => None,
+        },
+        Response::DeleteRange { previous, .. } =>
+            if previous@.len() == 0 { None } else { previous@[0].value },
+    }
+}
+
+spec fn point_projection(full: Result<Applied, Error>, compact: Result<PointResult, Error>,
+    keep_value: bool) -> bool {
+    match (full, compact) {
+        (Err(error), Err(projected)) => error == projected,
+        (Ok(applied), Ok(projected)) => {
+            &&& projected.change_count as nat == applied.changes@.len()
+            &&& projected.entry_count as nat == point_entries(applied.response)
+            &&& projected.value == if keep_value { point_value(applied.response) } else { None }
+        },
+        _ => false,
+    }
+}
+
+spec fn point_projections(full: Seq<Result<Applied, Error>>,
+    compact: Seq<Result<PointResult, Error>>, keep_value: bool) -> bool {
+    &&& full.len() == compact.len()
+    &&& forall|i: int| 0 <= i < full.len() ==>
+        #[trigger] point_projection(full[i], compact[i], keep_value)
+}
+
+fn take_point_value(entries: Vec<Entry>, keep_value: bool) -> (out: Option<SharedPayload>)
+    ensures out == if keep_value && entries@.len() > 0 { entries@[0].value } else { None },
+{
+    if keep_value && !entries.is_empty() {
+        let mut cursor = entries.into_iter();
+        cursor.next().unwrap().value
+    } else {
+        None
+    }
+}
+
+// Consume rather than clone the selected payload. Change images are still
+// produced by the original verified operation, then dropped immediately.
+// Return the now-empty allocation so a following Put can reuse it.
+fn compact_point(full: Result<Applied, Error>, keep_value: bool)
+    -> (out: (Result<PointResult, Error>, Vec<Change>))
+    ensures point_projection(full, out.0, keep_value), out.1@.len() == 0,
+{
+    match full {
+        Err(error) => (Err(error), Vec::new()),
+        Ok(applied) => {
+            let change_count = applied.changes.len();
+            let (entry_count, value) = match applied.response {
+                Response::Range { entries, .. } => {
+                    let count = entries.len();
+                    (count, take_point_value(entries, keep_value))
+                },
+                Response::Put { previous } => {
+                    let count = if previous.is_some() { 1usize } else { 0usize };
+                    let value = if keep_value {
+                        match previous {
+                            Some(entry) => entry.value,
+                            None => None,
+                        }
+                    } else { None };
+                    (count, value)
+                },
+                Response::DeleteRange { previous, .. } => {
+                    let count = previous.len();
+                    (count, take_point_value(previous, keep_value))
+                },
+            };
+            let mut changes = applied.changes;
+            while !changes.is_empty()
+                decreases changes.len(),
+            {
+                let _ = changes.pop();
+            }
+            (Ok(PointResult { value, change_count, entry_count }), changes)
+        },
+    }
+}
+
+impl Application {
+    fn execute_point_batch(&mut self, operations: &[Operation<'_>], keep_value: bool)
+        -> (out: Vec<Result<PointResult, Error>>)
+        ensures
+            out@.len() == operations@.len(),
+            final(self).policy() == old(self).policy(),
+            exists|trace: Seq<Application>, full: Seq<Result<Applied, Error>>|
+                #[trigger] batch_steps(operations@, full, trace)
+                && trace[0] == *old(self) && trace.last() == *final(self)
+                && point_projections(full, out@, keep_value),
+    {
+        let mut results = Vec::with_capacity(operations.len());
+        let mut scratch: Vec<Change> = Vec::new();
+        let mut i = 0;
+        let ghost initial = *self;
+        let ghost mut trace = seq![initial];
+        let ghost mut full = Seq::<Result<Applied, Error>>::empty();
+        while i < operations.len()
+            invariant
+                i <= operations.len(), results@.len() == i,
+                scratch@.len() == 0,
+                self.policy() == initial.policy(),
+                trace[0] == initial, trace.last() == *self,
+                batch_steps(operations@.take(i as int), full, trace),
+                point_projections(full, results@, keep_value),
+            decreases operations.len() - i,
+        {
+            let ghost past = trace;
+            let ghost prior_full = full;
+            let ghost prior_results = results@;
+            let (outcome, unused) = match &operations[i] {
+                Operation::Put { key, value, prev_kv } =>
+                    (self.put_reusing_changes(key, value, *prev_kv, scratch), Vec::new()),
+                _ => (self.execute(&operations[i]), scratch),
+            };
+            proof {
+                assert(application_step(&past.last(), self, &operations[i], outcome));
+            }
+            let (projected, returned) = compact_point(outcome, keep_value);
+            scratch = if matches!(operations[i], Operation::Put { .. }) {
+                returned
+            } else { unused };
+            results.push(projected);
+            proof {
+                trace = past.push(*self);
+                full = prior_full.push(outcome);
+                let next_ops = operations@.take(i as int + 1);
+                let prior_ops = operations@.take(i as int);
+                assert forall|j: int| 0 <= j <= i implies
+                    #[trigger] application_step(&trace[j], &trace[j + 1], &next_ops[j], full[j]) by {
+                    if j < i {
+                        assert(trace[j] == past[j] && trace[j + 1] == past[j + 1]);
+                        assert(next_ops[j] == prior_ops[j] && full[j] == prior_full[j]);
+                    } else {
+                        assert(j == i && next_ops[j] == operations@[j] && full[j] == outcome);
+                        assert(trace[j] == past.last() && trace[j + 1] == *self);
+                    }
+                };
+                assert forall|j: int| 0 <= j <= i implies
+                    #[trigger] point_projection(full[j], results@[j], keep_value) by {
+                    if j < i {
+                        assert(full[j] == prior_full[j] && results@[j] == prior_results[j]);
+                    } else {
+                        assert(full[j] == outcome && results@[j] == projected);
+                    }
+                };
+                assert(batch_steps(next_ops, full, trace));
+                assert(point_projections(full, results@, keep_value));
+            }
+            i += 1;
+        }
+        proof {
+            assert(operations@.take(i as int) =~= operations@);
+            assert(exists|history: Seq<Application>, outcomes: Seq<Result<Applied, Error>>|
+                #[trigger] batch_steps(operations@, outcomes, history)
+                && history[0] == initial && history.last() == *self
+                && point_projections(outcomes, results@, keep_value));
+        }
+        results
     }
 }
 
@@ -1225,6 +1500,21 @@ impl Application {
                 Ok(applied) => put_success(old(self), final(self), key@, value.view(), prev_kv, applied),
             },
     {
+        self.put_reusing_changes(key, value, prev_kv, Vec::new())
+    }
+
+    #[allow(clippy::manual_map)]
+    fn put_reusing_changes(&mut self, key: &[u8], value: &SharedPayload, prev_kv: bool,
+        mut changes: Vec<Change>) -> (out: Result<Applied, Error>)
+        requires changes@.len() == 0,
+        ensures
+            final(self).limits == old(self).limits,
+            match out {
+                Err(error) => final(self).model() == old(self).model()
+                    && put_error(old(self).model(), old(self).limits, key@, value.view(), prev_kv) == Some(error),
+                Ok(applied) => put_success(old(self), final(self), key@, value.view(), prev_kv, applied),
+            },
+    {
         let ghost before_state = self.model();
         let ghost before_entries = self.entries@;
         if key.is_empty() {
@@ -1267,12 +1557,12 @@ impl Application {
         };
         let after = stored.entry(&owned_key, false);
         let previous = if prev_kv { match &before { Some(entry) => Some(entry.share()), None => None } } else { None };
-        let changes = vec![Change {
+        changes.push(Change {
             revision,
             ordinal: 0,
             before,
             after: Some(after),
-        }];
+        });
         let ghost inserted = stored;
         self.entries.insert(owned_key, stored);
         self.revision = revision;
