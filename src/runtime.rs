@@ -5,10 +5,10 @@ mod idle_alarm;
 
 use crate::batch::{self, BatchId, DecodedBatch};
 use crate::kv::Store;
+use crate::payload::{Payload, valid_frame_length};
 use crate::pipeline::{self, Offer, Window};
 use crate::request::{Operation, Request, RequestId, Response};
 use crate::smr::{Event, Limits, OrderEffect, Orderer, PeerMessage, Stats, sample_slot};
-use crate::payload::{Payload, valid_frame_length};
 use crate::wire::{self, MAX_FRAME};
 use crate::{Config, PeerId, Slot, Value};
 use idle_alarm::{IdleAlarm, IdleTimers};

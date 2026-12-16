@@ -103,10 +103,7 @@ mod tests {
                         used + additional <= limit
                     );
                 }
-                assert_eq!(
-                    valid_frame_length(used, limit),
-                    used > 0 && used <= limit
-                );
+                assert_eq!(valid_frame_length(used, limit), used > 0 && used <= limit);
             }
         }
         assert!(fits_bytes(usize::MAX, 0, usize::MAX));
