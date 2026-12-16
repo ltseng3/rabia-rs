@@ -6,6 +6,119 @@ For a distributed run, follow the [CloudLab guide](docs/cloudlab.md). After coll
 
 V8 raised the consensus batch cap to 64 and used peer protocol RB06. The [batching comparison](docs/cloudlab.md#compare-consensus-batches-of-32-and-64) pairs batches of 32 and 64 at each supported test lane count on the same build.
 
+## V15a — immutable binary payload foundation (experimental, incomplete V15)
+
+V14 performance checkpoint: `199ac463020c12c445bfa92da183d78e7765fa3b` (both
+[Rust](https://github.com/ltseng3/rabia-rs/actions/runs/49661565631) and
+[formal](https://github.com/ltseng3/rabia-rs/actions/runs/49661565582) CI passed).
+CloudLab majority, 16 lanes, four consensus workers, four pipeline rounds,
+128 consensus operations, 64 transport operations, 500 us batch wait,
+1 s recovery, 250 clients, eight server and 16 client cores: approximately
+2.294M ops/s and mean trial p99 9.93 ms; peak 2.301M in the wider lane sweep.
+These are short closed-loop in-memory experiments, not durable etcd
+benchmarks. Disabling idle proposals stalled all 18 trials of the factorial
+experiment; keep the existing idle policy. Keep this checkpoint intact.
+
+**Implemented in V15a.** New `src/payload.rs` owns a private variable-length
+`Vec<u8>`, exposes only immutable access and moves the existing allocation
+through a constructor that rejects lengths above the caller's limit. The
+logical view is the complete ordered byte sequence, not pointer identity or
+a digest. Exact equality checks length and every byte; empty bytes are
+valid payloads. The pure additive budget predicate checks an integer sum
+without overflow; the separate frame predicate rejects zero and excessive
+lengths. The latter is now used in the real runtime reader, writer and
+client reply framing. Dispatch wraps existing encoded peer frames in
+`Arc<Payload>` once, sharing the same immutable allocation across peer
+writer queues. Coalescing and frame bytes are unchanged. The existing
+2-byte prefix and MAX_FRAME=3747 remain in force. The internal constructor
+bound includes the two prefix bytes. No new runtime limits are introduced.
+The byte-budget predicate is groundwork, not an implemented byte-reservation
+system. Payload equality is not yet the consensus equality function.
+
+**Tradeoffs and proof boundary.** Use an owned Vec in the verified kernel
+and ordinary Rust Arc at the runtime boundary, rather than assuming a new
+axiom about reference counting or clone. The pinned vstd describes Vec
+contents and Arc construction; complete shared-command ownership/equality
+refinement has not been established. Arc<Vec-like owner> adds an indirection
+and retains the encoder Vec capacity (including slack) while avoiding the
+Vec-to-Arc-slice data copy; any CPU or memory benefit must be measured.
+Exact equality is linear in payload length, not constant-time hash
+equality. The new byte helpers' contracts are checked on the actual source
+compiled by Cargo; Arc sharing, TCP framing as a whole, and the runtime
+call chain remain outside that local proof. No new trusted bodies or
+assumptions. Existing consensus value, request, KV, ledger, sender-row,
+identity, threshold, idle, merge and recovery semantics are unchanged.
+This first increment does NOT yet accept variable-size KV requests or
+make Command dynamic. It is deliberately smaller than the approved full V15
+scope; not a second consensus implementation or a substitute for migrating
+the actual verified core.
+
+**Verification gates.** Add standalone no-cheating Verus CI with source
+digest, revision, tool version and raw output; add five proof-level
+mutations (length bound, ignored contents, ignored length, incorrect
+byte accounting, empty frame). Keep all 39 existing mutations and original
+proof/SMT gates; the workflow compares parent and candidate SMT. New Rust
+tests cover empty/binary and variable-length payloads up to 64 KiB,
+different allocations with equal content, changed final byte, unequal
+lengths, constructor boundaries, byte-budget overflow and Arc lifetime.
+Existing TCP and Rust debug/release/fmt/Clippy gates remain mandatory.
+Exact-revision CI and matched CloudLab evidence are required; no performance
+or verification success claimed in advance. Independent review and global
+runtime refinement, provenance, codec proof and client linearizability
+remain open.
+
+### Roadmap toward an etcd-compatible service
+
+- **V15 (representation):** finish immutable binary key/value and dynamic
+  complete-batch representation, using exact ordered contents for agreement.
+  Replace Copy-based command/vote paths incrementally and prove the same
+  executable rules against the new logical view; retain the original proof
+  baselines. No hash-only agreement. Investigate verified clone/ownership
+  before deciding Arc strategy; no unproved shared-ownership contract.
+  Migrate client and peer codecs together with a new protocol version,
+  bounded u32 framing, exact operation/byte accounting for admission,
+  batching, future traffic and catch-up. Proposed *targets*, not enabled
+  settings: 128 ops, 256 KiB target batch, hard cap sufficient for a single
+  maximum-sized request (etcd v3.6 1.5 MiB default client request limit
+  is a compatibility target, not a raw value cap). Reject malformed lengths
+  before allocating, never silently truncate. Specify exact hard limits
+  and oversize-group behavior before activation; count retained capacity,
+  not just logical lengths. Regress against 4-byte keys/8-byte values and
+  measure binary values 64 B through 4 KiB, payload bytes/s and NIC traffic.
+- **V16 (sequential application):** binary ordered key index, Range, Put,
+  DeleteRange, Txn, key metadata and deduplication. Revision is separate
+  from consensus slot: advance once per committed modifying logical request
+  (including same-value Put), not for read-only requests, no-op delete,
+  cached duplicates or empty slots. Evaluate transactions against the
+  globally ordered state, validate/stage the selected branch and publish
+  atomically with one revision; no extra distributed commit protocol.
+  Emit ordered changes for MVCC. Start a minimal pinned etcd v3.6
+  gRPC/protobuf adapter and differential tests here. Preserve existing
+  application semantics until explicitly migrated; etcd prev_kv is an
+  optional response, not identical to today's unconditional previous value.
+- **V17 (history):** MVCC main/sub revisions, historical Range, watch order
+  and transaction grouping, compaction. Prove logical equivalence of the
+  live index and retained versions; specify retention/error boundaries.
+- **V18 (durability):** persistent protocol and application state, WAL,
+  durable acknowledgment, snapshots, restart/crash recovery, safe log and
+  dedup retention. Crash-stop safety is insufficient for crash recovery.
+- **V19 (service):** leases with ordered expiration, authentication,
+  authorization, membership and maintenance. Do not use local wall clocks
+  to independently mutate replicated KV state.
+- **V20 (interoperability):** etcdctl and standard client differential tests,
+  robustness/Jepsen and Kubernetes integration; compare equal consistency,
+  durability, payload sizes, key populations and hardware. API compatibility,
+  not etcd on-disk format or mixed Raft/Rabia cluster compatibility.
+
+Cross-cutting gates at each stage: preserve reference lock and original
+theorems, record exact CI evidence, prove actual executable transitions
+without assume/admit/external_body, extend negative controls, test fault
+paths, document TCB and open refinement gaps, obtain independent review
+before release. No further idle, dissemination, quorum, clock or recovery
+algorithm changes are included in V15a. Larger values magnify log and
+dedup retention; the current bounded-slot, in-memory service cannot claim
+production etcd durability or indefinite operation.
+
 ## V14 consensus batches up to 128 operations
 
 `RABIA_CONSENSUS_BATCH` and the experiment suite's `consensus_batches` accept `1..128`. The standalone engine uses the same maximum for local submissions and individual consensus batches. A command has one inline head and up to 127 tail entries. Consensus still compares the complete ordered command. The router's default batch setting is 1, and client transport groups are capped at 64 operations.

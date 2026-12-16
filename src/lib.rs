@@ -20,6 +20,7 @@ mod batch_apply;
 mod decided_log;
 pub mod kv;
 pub mod ledger;
+pub mod payload;
 pub mod pipeline;
 pub mod request;
 pub mod runtime;

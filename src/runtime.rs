@@ -8,6 +8,7 @@ use crate::kv::Store;
 use crate::pipeline::{self, Offer, Window};
 use crate::request::{Operation, Request, RequestId, Response};
 use crate::smr::{Event, Limits, OrderEffect, Orderer, PeerMessage, Stats, sample_slot};
+use crate::payload::{Payload, valid_frame_length};
 use crate::wire::{self, MAX_FRAME};
 use crate::{Config, PeerId, Slot, Value};
 use idle_alarm::{IdleAlarm, IdleTimers};
@@ -113,7 +114,7 @@ enum Input {
 }
 async fn read_frame_into(s: &mut (impl AsyncRead + Unpin), b: &mut Vec<u8>) -> io::Result<()> {
     let n = s.read_u16().await? as usize;
-    if n == 0 || n > MAX_FRAME {
+    if !valid_frame_length(n, MAX_FRAME) {
         return Err(invalid("frame length"));
     }
     b.resize(n, 0);
@@ -126,7 +127,7 @@ async fn read_frame(s: &mut TcpStream) -> io::Result<Vec<u8>> {
     Ok(b)
 }
 async fn write_frame(s: &mut TcpStream, b: &[u8]) -> io::Result<()> {
-    if b.is_empty() || b.len() > MAX_FRAME {
+    if !valid_frame_length(b.len(), MAX_FRAME) {
         return Err(invalid("frame length"));
     }
     s.write_u16(b.len() as u16).await?;
@@ -181,7 +182,7 @@ async fn peer_writer(
     c: Arc<Cluster>,
     own: PeerId,
     peer: PeerId,
-    mut rx: mpsc::Receiver<Arc<[u8]>>,
+    mut rx: mpsc::Receiver<Arc<Payload>>,
     batch: usize,
 ) {
     let mut stream = None;
@@ -193,15 +194,15 @@ async fn peer_writer(
             match rx.try_recv() {
                 Ok(frame) => {
                     if coalesced.is_empty() {
-                        coalesced.extend_from_slice(&first);
+                        coalesced.extend_from_slice(first.as_slice());
                     }
-                    coalesced.extend_from_slice(&frame);
+                    coalesced.extend_from_slice(frame.as_slice());
                 }
                 Err(_) => break,
             }
         }
         let bytes = if coalesced.is_empty() {
-            first.as_ref()
+            first.as_slice()
         } else {
             coalesced.as_slice()
         };
@@ -395,7 +396,7 @@ async fn client_connection(s: TcpStream, admission: Admission) -> io::Result<()>
     }
 }
 fn append_frame(out: &mut Vec<u8>, payload: &[u8]) -> io::Result<()> {
-    if payload.is_empty() || payload.len() > MAX_FRAME {
+    if !valid_frame_length(payload.len(), MAX_FRAME) {
         return Err(invalid("frame length"));
     }
     out.extend_from_slice(&(payload.len() as u16).to_be_bytes());
@@ -1174,9 +1175,9 @@ impl Merger {
     }
 }
 fn enqueue(
-    writers: &[Option<mpsc::Sender<Arc<[u8]>>>],
+    writers: &[Option<mpsc::Sender<Arc<Payload>>>],
     peer: PeerId,
-    frame: Arc<[u8]>,
+    frame: Arc<Payload>,
     metrics: &Metrics,
 ) -> io::Result<()> {
     let tx = writers
@@ -1195,7 +1196,7 @@ fn enqueue(
     }
     Ok(())
 }
-type PeerWriters = Vec<Option<mpsc::Sender<Arc<[u8]>>>>;
+type PeerWriters = Vec<Option<mpsc::Sender<Arc<Payload>>>>;
 async fn dispatch(
     mut outgoing: mpsc::Receiver<NetWork>,
     writers: Arc<PeerWriters>,
@@ -1207,7 +1208,9 @@ async fn dispatch(
             NetWork::Broadcast(m) => (None, m),
         };
         let bytes = wire::encode_framed(&message);
-        let frame: Arc<[u8]> = bytes.into();
+        let frame = Arc::new(
+            Payload::from_vec(bytes, MAX_FRAME + 2).ok_or(invalid("encoded frame length"))?,
+        );
         if let Some(peer) = destination {
             enqueue(&writers, peer, frame, &metrics)?;
         } else {

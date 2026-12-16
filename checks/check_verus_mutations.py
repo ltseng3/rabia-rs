@@ -87,6 +87,21 @@ CASES=[
     ("sparse_lose_removed_value","sparse_decisions.rs",
      "let r=self.entries.remove(&slot);",
      "let _removed=self.entries.remove(&slot); let r:Option<Value>=None;"),
+    ("payload_ignore_limit","payload.rs",
+     "if bytes.len() > limit { return None; }",
+     "if false { return None; }"),
+    ("payload_ignore_content","payload.rs",
+     "if self.bytes[i] != other.bytes[i] { return false; }",
+     "if false { return false; }"),
+    ("payload_ignore_length","payload.rs",
+     "if self.bytes.len() != other.bytes.len() { return false; }",
+     "if false { return false; }"),
+    ("payload_ignore_additional_bytes","payload.rs",
+     "additional <= limit - used",
+     "additional <= limit"),
+    ("payload_allow_empty_frame","payload.rs",
+     "length != 0 && length <= limit",
+     "length <= limit"),
 ]
 
 def main():
@@ -97,7 +112,7 @@ def main():
             p=pathlib.Path(td)
             for src in ("weak_mvc.rs","operational.rs","value_carrying.rs"):
                 shutil.copyfile(ROOT/"spec"/src,p/src)
-            for src in ("rules.rs","sender_row.rs","kv.rs","ledger.rs","batch_apply.rs","decided_log.rs","pipeline.rs","sparse_decisions.rs"):
+            for src in ("rules.rs","sender_row.rs","kv.rs","ledger.rs","batch_apply.rs","decided_log.rs","pipeline.rs","sparse_decisions.rs","payload.rs"):
                 shutil.copyfile(ROOT/"src"/src,p/src)
             target=p/file
             s=target.read_text()
@@ -106,7 +121,7 @@ def main():
             target.write_text(s.replace(old,new))
             command=[VERUS,"--no-cheating"]
             entry=file
-            if file in ("rules.rs","sender_row.rs","kv.rs"):
+            if file in ("rules.rs","sender_row.rs","kv.rs","payload.rs"):
                 command.append("--crate-type=lib")
             if file=="ledger.rs":
                 entry="ledger_entry.rs"
