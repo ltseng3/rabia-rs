@@ -2069,7 +2069,7 @@ mod recovery_tests {
             assert_eq!(o.stats().future_consensus_duplicates, 3);
             o.set_window(1, 0);
             let effects = o.step(Event::Wake).unwrap();
-            assert_eq!(o.log(), &[value.clone()]);
+            assert_eq!(o.log(), std::slice::from_ref(&value));
             assert!(effects.iter().any(|e| matches!(
                 e,
                 OrderEffect::Apply(Slot(0), v, _) if *v == value
