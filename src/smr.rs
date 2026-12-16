@@ -452,7 +452,10 @@ impl Orderer {
         // State/vote and learned future decisions must agree with the first
         // validated full command for their ID, before any cached decode.
         if self.policy.is_some()
-            && self.known.get(&key).is_some_and(|known| &known.command != c)
+            && self
+                .known
+                .get(&key)
+                .is_some_and(|known| &known.command != c)
         {
             return Err(Error::ConflictingOrder);
         }
@@ -1439,11 +1442,7 @@ mod recovery_tests {
         }
     }
 
-    fn boundary_command(
-        policy: crate::v16_policy::Policy,
-        sequence: u64,
-        byte: u8,
-    ) -> Command {
+    fn boundary_command(policy: crate::v16_policy::Policy, sequence: u64, byte: u8) -> Command {
         let id = BatchId::new(
             PeerId(0),
             RequestId {
@@ -1594,6 +1593,85 @@ mod recovery_tests {
                 assert_eq!(o.future_consensus_len, 0);
             }
         }
+    }
+
+    #[test]
+    fn policy_bound_future_capacity_drop_does_not_bind_or_stage() {
+        for canonical in [false, true] {
+            let policy = boundary_policy(canonical);
+            let mut o = Orderer::new_stateless(
+                Config::new(3).unwrap(),
+                PeerId(0),
+                1,
+                Limits {
+                    max_deferred: 1,
+                    ..Limits::default()
+                },
+            )
+            .unwrap();
+            o.configure_policy(policy);
+            o.set_window(0, 0);
+            let first = boundary_command(policy, 0, 1);
+            let dropped = boundary_command(policy, 1, 2);
+            o.step(boundary_event(2, first, Slot(0))).unwrap();
+            o.step(boundary_event(2, dropped.clone(), Slot(1))).unwrap();
+            assert_eq!(o.known.len(), 1);
+            assert!(!o.known.contains_key(&BatchId::of(&dropped)));
+            assert_eq!(o.stats().future_consensus_count_drops, 1);
+            assert!(o.pending.is_empty());
+            let accepted = boundary_command(policy, 1, 3);
+            o.step(boundary_event(1, accepted, Slot(0))).unwrap();
+            assert_eq!(o.known.len(), 2);
+            assert_eq!(o.pending.len(), 1);
+        }
+    }
+
+    #[test]
+    fn canonical_policy_rejects_other_formats_and_invalid_idle_envelopes() {
+        let canonical = boundary_policy(true);
+        let point = boundary_policy(false);
+        let mut scalar = batch::build_submission(
+            [Operation::Get { key: 0 }].into_iter(),
+            BatchId::of(&boundary_command(canonical, 0, 1)),
+        )
+        .unwrap();
+        for (policy, wrong) in [
+            (canonical, boundary_command(point, 0, 1)),
+            (point, boundary_command(canonical, 0, 1)),
+            (canonical, scalar.clone()),
+        ] {
+            let message = PeerMessage::Decision {
+                slot: Slot(0),
+                value: Value::Command(wrong.clone()),
+            };
+            assert_eq!(
+                wire::decode_in_policy(&wire::encode(message), None, Some(policy)),
+                Err(wire::DecodeError::Invalid)
+            );
+            let mut o = boundary_orderer(policy, 1);
+            assert_eq!(
+                o.step(boundary_event(5, wrong, Slot(0))),
+                Err(Error::InvalidCommand)
+            );
+        }
+        let marker = crate::pipeline::idle_command(0);
+        let mut message = PeerMessage::Consensus {
+            slot: Slot(0),
+            message: Message::Proposal(marker),
+        };
+        assert_eq!(
+            wire::decode_in_policy(&wire::encode(message.clone()), None, Some(canonical)),
+            Ok(message.clone())
+        );
+        scalar.proxy = u16::MAX;
+        message = PeerMessage::Consensus {
+            slot: Slot(0),
+            message: Message::Proposal(scalar),
+        };
+        assert_eq!(
+            wire::decode_in_policy(&wire::encode(message), None, Some(canonical)),
+            Err(wire::DecodeError::Invalid)
+        );
     }
 
     #[test]

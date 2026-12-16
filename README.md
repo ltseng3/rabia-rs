@@ -2308,3 +2308,29 @@ environment has no pinned Rust/Verus installation or direct git network
 access. No local execution, new CI success, new CloudLab measurements or
 independent audit is asserted until exact-revision evidence is available.
 Do not activate canonical serving or start V16c from an unreviewed build.
+
+### Boundary follow-up and first-revision CI evidence
+
+Initial implementation [8d5ed95e](https://github.com/ltseng3/rabia-rs/commit/8d5ed95e3691fdfb83e5a2c200585a89d4cca90e):
+[Rust CI 49919126963](https://github.com/ltseng3/rabia-rs/actions/runs/49919126963)
+passed locked debug and release (119 tests per profile), 76 Python tests,
+index growth, TCP smokes (both modes), the pinned etcd differential
+oracle and strict Clippy. The formatting gate failed with five rustfmt
+diffs. SMT and Coq jobs in
+[formal CI 49919126947](https://github.com/ltseng3/rabia-rs/actions/runs/49919126947)
+passed; the formal mutation job was still running when this follow-up
+was prepared. Do not inherit a passing conclusion from another revision.
+
+This follow-up applies the exact rustfmt corrections, passes the
+negotiated policy object itself to the admission boundary, checks the
+sum of validated split-body operation counts before reserving/reply
+registration, rejects canonical bodies at the still-legacy client
+boundary, and checks the exact reserved idle envelope at peer decode
+as well as the existing lane check. Scalar and RC01 point tools are
+retained only for comparable performance experiments. Added negative
+controls exercise real TCP old-magic and codec-version mismatch followed
+by a successful reconnect, canonical/point cross-format rejection,
+malformed reserved idle envelopes, and speculative capacity drops
+that must neither bind an identity nor make a command eligible.
+All gates must run on the new exact revision. No tests, thresholds,
+formal contracts or accepted TCB source were weakened.

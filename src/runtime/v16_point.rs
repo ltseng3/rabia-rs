@@ -37,10 +37,12 @@ pub(super) fn policy() -> Policy {
     .expect("fixed point benchmark policy")
 }
 
-pub(super) fn validate(bytes: &[u8]) -> io::Result<()> {
-    policy()
+pub(super) fn validate(bytes: &[u8], policy: Policy) -> io::Result<usize> {
+    if policy.is_canonical() {
+        return Err(invalid("canonical V16 client transport inactive"));
+    }
+    policy
         .validate_binary(bytes)
-        .map(|_| ())
         .map_err(|_| invalid("invalid point benchmark command"))
 }
 
@@ -88,7 +90,8 @@ fn normalize(requests: &DecodedBatch, policy: Policy) -> io::Result<Vec<Point<'_
                 points.push(Point {
                     tag,
                     key: Cow::Borrowed(key),
-                    value: value.map(|v| SharedPayload::from_vec(v.to_vec(), limits.value_bytes).unwrap()),
+                    value: value
+                        .map(|v| SharedPayload::from_vec(v.to_vec(), limits.value_bytes).unwrap()),
                 });
                 true
             })
@@ -262,11 +265,11 @@ mod tests {
             (vec![1], vec![2; MAX_VALUE + 1]),
         ] {
             let body = binary::encode(&[BinaryOperation::Put { key, value }], 1).unwrap();
-            assert!(validate(&body).is_err());
+            assert!(validate(&body, policy()).is_err());
         }
         let mut body = binary::encode(&[BinaryOperation::Get { key: vec![1] }], 1).unwrap();
-        assert!(validate(&body).is_ok());
+        assert!(validate(&body, policy()).is_ok());
         body.push(0);
-        assert!(validate(&body).is_err());
+        assert!(validate(&body, policy()).is_err());
     }
 }

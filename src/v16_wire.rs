@@ -665,7 +665,10 @@ mod tests {
         }
         let mut trailing = bytes.to_vec();
         trailing.push(0);
-        assert_eq!(validate_command(&trailing, LIMITS), Err(WireError::Trailing));
+        assert_eq!(
+            validate_command(&trailing, LIMITS),
+            Err(WireError::Trailing)
+        );
         assert!(matches!(
             CommandBatch::decode(payload(&trailing), LIMITS),
             Err(WireError::Trailing)

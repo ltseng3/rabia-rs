@@ -231,7 +231,7 @@ impl Reader<'_> {
     fn batch(&mut self) -> Result<Command, DecodeError> {
         let mut c = self.command_fields()?;
         if c.operation == BINARY_COMMAND {
-            if c.key != 0 || c.value != 0 {
+            if c.key != 0 || c.value != 0 || (self.policy.is_some() && c.proxy == u16::MAX) {
                 return Err(DecodeError::Invalid);
             }
             if let Some(policy) = self.policy {
@@ -256,9 +256,20 @@ impl Reader<'_> {
         if count == 0 || count > MAX_BATCH {
             return Err(DecodeError::Invalid);
         }
-        // The reserved idle command is checked exactly by its lane owner.
-        if c.proxy != u16::MAX && self.policy.is_some_and(|p| !p.accepts_scalar(count)) {
-            return Err(DecodeError::Invalid);
+        if let Some(policy) = self.policy {
+            // The only scalar envelope permitted by canonical V16 is the
+            // exact reserved idle marker. The lane owner also checks its lane.
+            if c.proxy == u16::MAX {
+                if count != 1
+                    || u16::try_from(c.proxy_sequence)
+                        .ok()
+                        .is_none_or(|lane| !crate::pipeline::is_idle(&c, lane))
+                {
+                    return Err(DecodeError::Invalid);
+                }
+            } else if !policy.accepts_scalar(count) {
+                return Err(DecodeError::Invalid);
+            }
         }
         let size = BATCH_ITEM_LEN * (count - 1);
         if self.bytes.len() < size {

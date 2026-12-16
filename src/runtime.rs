@@ -406,7 +406,7 @@ struct Admission {
     retained: Arc<BytePool>,
     binary_batch_size: usize,
     binary_batch_bytes: usize,
-    ordered_point: bool,
+    policy: Option<crate::v16_policy::Policy>,
     metrics: Arc<Metrics>,
 }
 
@@ -416,11 +416,19 @@ impl Admission {
     }
 
     fn try_group(&self, operations: ClientOperations) -> io::Result<Option<ClientResults>> {
-        if self.ordered_point
-            && let ClientOperations::Binary { batches, .. } = &operations
-        {
-            for body in batches {
-                v16_point::validate(body.as_slice())?;
+        if let Some(policy) = self.policy {
+            if policy.is_canonical() {
+                return Err(invalid("canonical V16 client transport inactive"));
+            }
+            if let ClientOperations::Binary { batches, count } = &operations {
+                let validated = batches.iter().try_fold(0usize, |total, body| {
+                    total
+                        .checked_add(v16_point::validate(body.as_slice(), policy)?)
+                        .ok_or(invalid("binary group operation count overflow"))
+                })?;
+                if validated != *count || validated == 0 {
+                    return Err(invalid("binary group operation count mismatch"));
+                }
             }
         }
         let count = operations.count();
@@ -1908,7 +1916,7 @@ pub async fn serve(mut c: Cluster, own: PeerId) -> io::Result<()> {
         retained,
         binary_batch_size: batch_size,
         binary_batch_bytes: binary_target,
-        ordered_point,
+        policy,
         metrics: metrics.clone(),
     };
     let (app_tx, app_rx) = mpsc::channel(app_window);
@@ -2358,8 +2366,7 @@ mod tests {
         );
         assert!(mismatch.policy.is_some());
         let mut canonical = ordered.clone();
-        canonical.policy =
-            crate::v16_policy::Policy::new(policy.application(), policy.commands());
+        canonical.policy = crate::v16_policy::Policy::new(policy.application(), policy.commands());
         assert!(canonical.policy.is_some());
         for (sender, receiver, expected) in [
             (&legacy, &ordered, false),
@@ -2376,6 +2383,45 @@ mod tests {
             let _sent = sent.unwrap();
             let (mut stream, _) = accepted.unwrap();
             let result = timeout(IO_TIMEOUT, inbound_hello(receiver, PeerId(1), &mut stream))
+                .await
+                .unwrap();
+            assert_eq!(result.is_ok(), expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn point_handshake_rejects_old_magic_and_codec_version() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut cluster = Cluster::parse(
+            "1\n2\n127.0.0.1:10000 127.0.0.1:10001\n127.0.0.1:10002 127.0.0.1:10003\n127.0.0.1:10004 127.0.0.1:10005\n",
+        )
+        .unwrap();
+        cluster.nodes[1].peer = listener.local_addr().unwrap();
+        let policy = v16_point::policy();
+        cluster.policy = Some(policy);
+        for (magic, codec_delta, expected) in [
+            (*b"R16P", 0, false),
+            (POINT_BENCH_MAGIC, 1, false),
+            (POINT_BENCH_MAGIC, 0, true),
+        ] {
+            let mut sender = TcpStream::connect(listener.local_addr().unwrap())
+                .await
+                .unwrap();
+            let (mut receiver, _) = listener.accept().await.unwrap();
+            let mut descriptor = policy.peer_descriptor().to_vec();
+            descriptor[6] ^= codec_delta;
+            let mut hello = Vec::new();
+            hello.extend(magic);
+            hello.extend(cluster.id.to_be_bytes());
+            hello.extend(cluster.seed.to_be_bytes());
+            hello.extend((cluster.nodes.len() as u16).to_be_bytes());
+            hello.extend(cluster.lanes.to_be_bytes());
+            hello.push(cluster.proposal_mode());
+            hello.extend(0u16.to_be_bytes());
+            hello.extend(1u16.to_be_bytes());
+            hello.extend(descriptor);
+            sender.write_all(&hello).await.unwrap();
+            let result = timeout(IO_TIMEOUT, inbound_hello(&cluster, PeerId(1), &mut receiver))
                 .await
                 .unwrap();
             assert_eq!(result.is_ok(), expected);
@@ -2631,7 +2677,7 @@ mod tests {
             retained: BytePool::new(DEFAULT_RETAINED_BYTES),
             binary_batch_size: crate::MAX_BATCH,
             binary_batch_bytes: TARGET_BINARY_BATCH_BYTES,
-            ordered_point: false,
+            policy: None,
             metrics: metrics.clone(),
         };
         let operations = vec![Operation::Get { key: 1 }, Operation::Get { key: 2 }];
@@ -2680,7 +2726,7 @@ mod tests {
             retained: retained.clone(),
             binary_batch_size: 2,
             binary_batch_bytes: TARGET_BINARY_BATCH_BYTES,
-            ordered_point: false,
+            policy: None,
             metrics,
         };
         let group = |len| ClientOperations::Binary {
@@ -2718,7 +2764,7 @@ mod tests {
             retained: BytePool::new(DEFAULT_RETAINED_BYTES),
             binary_batch_size: crate::MAX_BATCH,
             binary_batch_bytes: TARGET_BINARY_BATCH_BYTES,
-            ordered_point: false,
+            policy: None,
             metrics: metrics.clone(),
         };
         let full: Vec<_> = (0..crate::MAX_BATCH)
@@ -2798,7 +2844,7 @@ mod tests {
                 retained: retained.clone(),
                 binary_batch_size: 2,
                 binary_batch_bytes: 4096,
-                ordered_point: false,
+                policy: None,
                 metrics: metrics.clone(),
             };
             for key in *b"ab" {
@@ -2879,7 +2925,7 @@ mod tests {
             retained: retained.clone(),
             binary_batch_size: 1,
             binary_batch_bytes: 4096,
-            ordered_point: false,
+            policy: None,
             metrics: metrics.clone(),
         };
         let chunks = (*b"ab").map(|key| {
