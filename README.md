@@ -6,6 +6,145 @@ For a distributed run, follow the [CloudLab guide](docs/cloudlab.md). After coll
 
 V8 raised the consensus batch cap to 64 and used peer protocol RB06. The [batching comparison](docs/cloudlab.md#compare-consensus-batches-of-32-and-64) pairs batches of 32 and 64 at each supported test lane count on the same build.
 
+## V16a — application semantics and oracle (partial candidate)
+
+Frozen baseline: `b0b058dc8ae3227ba235836b41edb1a4f4905053` on
+`dev/v15b.6-binary-replies`; [Rust baseline CI](https://github.com/ltseng3/rabia-rs/actions/runs/49796085795)
+and [formal baseline CI](https://github.com/ltseng3/rabia-rs/actions/runs/49796085868).
+Development branch: `dev/v16a-application-model`. The long-term goal is a
+formally verified high-throughput leaderless etcd v3-compatible service,
+eventually exercised by Kubernetes. Rabia orders immutable commands;
+the sequential application owner assigns revisions and interprets them.
+
+**Owner decisions.** Reuse Rust's existing ordered map and the pinned Verus
+specifications; no custom B/B+ tree or storage engine. Legacy scalar and RC01
+backward compatibility is no longer a requirement; retire interfaces only
+when replacing them deliberately, not as an incidental change in this
+reference-model increment. Historical scalar imbalance and large-value
+latency investigation are deferred; correctness and application functionality
+take priority. CloudLab access is available to the owner, but no usable SSH
+session or raw experiment archive was supplied to this execution environment.
+
+**Actual changes (reference only).** `checks/v16_application_model.py`
+defines immutable version-1 normalized request objects, exact/unbounded/half-open
+byte spans, Entry metadata, responses and ordered before/after Change records.
+It separates applying an installed slot from executing a logical request.
+An empty or repeated exact batch advances only the slot watermark; a conflicting
+batch ID or skipped slot is an invalid history. Within a new batch responses
+are paired by position. The optional stable logical ID is scoped to the
+in-memory reference history (client bytes, sequence); exact request equality
+replays the original response including its revision; conflicting supported-schema
+reuse returns an error without changing state. Unidentified identical requests
+are independent. No retirement, durability, network retry guarantee or
+production deduplication is implemented. Unknown schema is rejected before
+deduplication. Input objects are assumed normalized and well typed; this is
+not a wire decoder or a validated public API.
+
+Revision starts at 1 (candidate etcd semantics); Put always increments once,
+including identical values; DeleteRange increments once if any keys exist,
+otherwise not at all. Create and modification revisions and version follow
+the live key lifecycle. Revisions and versions are checked signed-64 counters;
+the model also bounds slot progression for testing (not a change to actual
+consensus slot types). Reads and duplicate requests preserve keyspace and
+revision. Range sorts unsigned byte keys, returns the requested half-open or
+unbounded interval, supports limit=0, keys_only, count_only and full count/more
+metadata; previous entries are optional. Negative limits are rejected as a
+provisional subset restriction, not a claim about etcd. Oversize limits,
+historical reads, transactions, leases, and protobuf encoding are not yet
+implemented. Model semantics are provisional until differential and formal
+evidence; no production error mapping or initial-state rule has changed.
+
+**Reply contract for review.** A reply corresponds to (batch ID, position)
+and, when preserved, stable logical ID. An applied success reports the
+logical result, not durable persistence or a proven real-time order. A
+definite pre-admission rejection means the submission was not admitted;
+a timeout/disconnect after possible admission has unknown outcome. Failure
+to encode a legacy reply after applying a command must not undo the command
+or imply no effect. The model returns logical responses only; actual reply
+delivery and invocation/response refinement remain open. No arbitrary
+etcd client exactly-once guarantee is implied.
+
+**Differential runner.** `checks/v16_etcd_oracle.py` selects stable etcd
+`v3.6.15`. It uses the official JSON gateway mapping of
+[`api/etcdserverpb/rpc.proto`](https://github.com/etcd-io/etcd/blob/v3.6.15/api/etcdserverpb/rpc.proto)
+(Git blob `983dc01725f43f3ceedab25ae1ff63802ce58ae6`), not a hand-written
+binary protobuf codec. It requires an externally verified binary SHA-256,
+checks the version, starts a disposable single-node loopback server with
+a fresh temporary data directory, and records command, version, digest,
+raw response JSON/status, and model expectations in oracle.json plus
+server.log. Its 22 planned cases cover current-state reads, empty/absent
+values, identical writes, binary boundaries, bounded/unbounded ranges,
+count and more, key metadata, delete/recreation, invalid empty key and
+duplicate writes in an unselected Txn branch, and a post-error read.
+It fails on the first mismatch while retaining evidence. Transaction
+execution and positive modifying-branch cases remain open. The gateway
+does not replace the future native gRPC adapter tests. Binary digest has
+not yet been obtained/locked and no live server comparison has run here.
+
+**Local verification actually performed.** On the isolated new files,
+`python3 -m unittest discover -s tests/python -v` passed 11/11 tests;
+`python3 -m compileall -q checks tests/python` and
+`python3 checks/v16_etcd_oracle.py --help` exited 0.
+Tests cover eight model cases and three adapter cases, including deliberate
+mismatch rejection; they are finite tests, not proofs or etcd results.
+Published file blobs match the locally tested content:
+
+| File | SHA-256 |
+|---|---|
+| checks/v16_application_model.py | 5f6beec0bf929a11c2696f7c29d29a402e21a7290988106342af00b56b41a168 |
+| tests/python/test_v16_application_model.py | 3cd2a9403dd991f327b54f6fb79736e424e12ad2d00eb35ec374d09e3883e29e |
+| checks/v16_etcd_oracle.py | 0e79b78f8715d55ab5b43c7efccba68858dbbd887f9e23c6cb5b0cd78a141c77 |
+| tests/python/test_v16_etcd_oracle.py | 7ab568c807e9bfdf87bf732c5a0cb0a413260c819434120e30508edfb5d81def |
+
+Run the live oracle with the executable from a release archive whose official
+checksum has been verified, then record the exact executable digest in the
+reference artifact lock before accepting the oracle:
+
+```bash
+python3 checks/v16_etcd_oracle.py --etcd /path/to/etcd \
+  --sha256 "$VERIFIED_EXECUTABLE_SHA256" --out evidence/v16-etcd-oracle
+```
+
+**Tradeoffs and performance.** The reference model intentionally copies a
+dictionary and sorts keys, and retains exact request/batch history. It is
+O(n log n) for a full sorted scan or copied mutation and unbounded in history
+size; it must never be used on the service hot path. The oracle is deliberately
+small and single-node, checks application semantics rather than consensus,
+and has no throughput significance. No production Rust code, consensus,
+payload or response paths, reference lock, original proofs, dependency pins
+or 59 negative controls changed in this increment. Therefore no production
+performance change is expected; no new performance measurement is claimed.
+
+**Ordered index investigation (source inspection only).** The pinned
+[Verus BTreeMap specs](https://github.com/verus-lang/verus/blob/7d829946231d6413a398f6e4160cdfe951261dad/source/vstd/std_specs/btree.rs)
+cover get/insert/remove/iter and mutable lower/upper-bound cursors with
+position, map and next-element contracts; no direct range specification
+found. The existing model uses concrete Key equality in map updates;
+deep-view/borrowed-key lemmas require conditions such as injectivity.
+Equal bytes in distinct shared Blob allocations must not become distinct
+logical keys. Investigate canonical owned byte keys and verified ordering
+laws before committing to an index; owned keys may copy bytes but release
+batch ownership earlier, while shared values preserve zero-copy potential.
+Check cursor availability in normal pinned Rust as well as Verus.
+If no efficient proven bounded scan is available, return the library gap
+and alternatives for review rather than implementing a custom tree or
+adding an unjustified assumption. Stdlib contracts remain in the TCB.
+Source inspection is not a successful proof spike.
+
+**Outstanding acceptance gates.** This is a partial candidate, not a
+verified V16a checkpoint. The local environment lacks network Git clone,
+Rust 1.99.1, Verus 0.2026.10.18.7d82994 and etcd; full Rust/SMT/Verus/Coq
+and all historical mutation controls must pass for the exact candidate.
+Machine-checked application model and proofs, proof-spike executable source,
+new genuine negative proof controls, observability increment and overhead
+measurements are not complete. No new end-to-end, durability or strict
+serializability claim. Independent review remains mandatory. Before V16b:
+settle deterministic scan/result/affected-key/change-record limits, atomic
+oversize failure, normalized wire schema, transaction semantics, logical ID
+retirement, Range options/error mapping, and proof-backed index representation.
+Do not merge into main or start the storage rewrite until the owner approves
+the V16b decision gate.
+
 ## V15b.6 — bounded binary response coalescing (candidate)
 
 Baseline: V15b.5 `94052531347c3584695eabfb205ed0b6d6a91ffe`.
