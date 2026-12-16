@@ -68,6 +68,9 @@ jobs:
           "$VERUS_BIN" --version | tee evidence/v16-application/version.txt
           sha256sum spec/v16_application_model.rs | tee evidence/v16-application/source.sha256
           "$VERUS_BIN" --no-cheating spec/v16_application_model.rs 2>&1 | tee evidence/v16-application/verification.log
+      - name: Investigate standard ordered-index integration
+        shell: bash
+        run: bash checks/run_v16_index_probe.sh
       - name: Verify candidate without cheating
         shell: bash
         run: |
@@ -160,6 +163,7 @@ jobs:
             evidence/payload/
             evidence/binary-store/
             evidence/v16-application/
+            evidence/v16-index/
           if-no-files-found: warn
   coq:
     runs-on: ubuntu-24.04
