@@ -121,10 +121,7 @@ async fn read_frame_into(s: &mut (impl AsyncRead + Unpin), b: &mut Vec<u8>) -> i
     s.read_exact(b).await?;
     Ok(())
 }
-async fn read_peer_frame_into(
-    s: &mut (impl AsyncRead + Unpin),
-    b: &mut Vec<u8>,
-) -> io::Result<()> {
+async fn read_peer_frame_into(s: &mut (impl AsyncRead + Unpin), b: &mut Vec<u8>) -> io::Result<()> {
     let n = s.read_u32().await? as usize;
     if !valid_frame_length(n, MAX_FRAME) {
         return Err(invalid("peer frame length"));
@@ -1214,7 +1211,10 @@ fn enqueue(
             metrics.dropped.fetch_add(1, Ordering::Relaxed);
             return Ok(());
         };
-        match writer.tx.try_send(QueuedFrame { frame, _credit: credit }) {
+        match writer.tx.try_send(QueuedFrame {
+            frame,
+            _credit: credit,
+        }) {
             Ok(()) => {}
             Err(mpsc::error::TrySendError::Full(_)) => {
                 metrics.dropped.fetch_add(1, Ordering::Relaxed);
@@ -1238,8 +1238,8 @@ async fn dispatch(
             NetWork::Broadcast(m) => (None, m),
         };
         let bytes = wire::encode_framed(&message).map_err(|_| invalid("encoded peer frame"))?;
-        let frame =
-            SharedPayload::from_vec(bytes, MAX_FRAME + wire::PEER_PREFIX).ok_or(invalid("encoded frame length"))?;
+        let frame = SharedPayload::from_vec(bytes, MAX_FRAME + wire::PEER_PREFIX)
+            .ok_or(invalid("encoded frame length"))?;
         if let Some(peer) = destination {
             enqueue(&writers, peer, frame, &metrics)?;
         } else {
@@ -1263,8 +1263,15 @@ async fn peer_service(
     let queue = setting("RABIA_QUEUE_CAPACITY", DEFAULT_QUEUE, MAX_QUEUE)?;
     let largest = MAX_FRAME + wire::PEER_PREFIX;
     // Default preserves the previous count-based worst case (queued + writer batch).
-    let default_bytes = (queue + batch).checked_mul(largest).ok_or(invalid("peer queue byte limit"))?;
-    let byte_limit = setting_range("RABIA_PEER_QUEUE_BYTES", default_bytes, largest, default_bytes)?;
+    let default_bytes = (queue + batch)
+        .checked_mul(largest)
+        .ok_or(invalid("peer queue byte limit"))?;
+    let byte_limit = setting_range(
+        "RABIA_PEER_QUEUE_BYTES",
+        default_bytes,
+        largest,
+        default_bytes,
+    )?;
     let mut writers = Vec::new();
     for i in 0..c.nodes.len() {
         if i == own.0 as usize {
@@ -1272,7 +1279,10 @@ async fn peer_service(
             continue;
         }
         let (send, recv) = mpsc::channel(queue);
-        writers.push(Some(PeerWriter { tx: send, bytes: Arc::new(Semaphore::new(byte_limit)) }));
+        writers.push(Some(PeerWriter {
+            tx: send,
+            bytes: Arc::new(Semaphore::new(byte_limit)),
+        }));
         tokio::spawn(peer_writer(c.clone(), own, PeerId(i as u16), recv, batch));
     }
     let writers = Arc::new(writers);
@@ -1589,14 +1599,24 @@ mod tests {
         let mut scratch = vec![42];
         let header = ((MAX_FRAME as u32) + 1).to_be_bytes();
         let mut bytes = header.as_slice();
-        assert!(read_peer_frame_into(&mut bytes, &mut scratch).await.is_err());
+        assert!(
+            read_peer_frame_into(&mut bytes, &mut scratch)
+                .await
+                .is_err()
+        );
         assert_eq!(scratch, vec![42]);
         let header = 0u32.to_be_bytes();
         let mut bytes = header.as_slice();
-        assert!(read_peer_frame_into(&mut bytes, &mut scratch).await.is_err());
+        assert!(
+            read_peer_frame_into(&mut bytes, &mut scratch)
+                .await
+                .is_err()
+        );
         assert_eq!(scratch, vec![42]);
         let mut bytes: &[u8] = &[0, 0, 0, 3, 1, 2, 3];
-        read_peer_frame_into(&mut bytes, &mut scratch).await.unwrap();
+        read_peer_frame_into(&mut bytes, &mut scratch)
+            .await
+            .unwrap();
         assert_eq!(scratch, vec![1, 2, 3]);
     }
 

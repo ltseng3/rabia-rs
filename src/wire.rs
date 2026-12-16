@@ -120,10 +120,12 @@ pub(crate) fn encoded_len(m: &PeerMessage) -> usize {
         PeerMessage::Consensus { message, .. } => match message {
             Message::Proposal(c) => 9 + batch(c),
             Message::State { value: v, .. } => 17 + value(v),
-            Message::Vote { vote, .. } => 18 + match vote {
-                Vote::Unknown => 0,
-                Vote::Known(v) => value(v),
-            },
+            Message::Vote { vote, .. } => {
+                18 + match vote {
+                    Vote::Unknown => 0,
+                    Vote::Known(v) => value(v),
+                }
+            }
         },
         PeerMessage::Decision { value: v, .. } => 9 + value(v),
         PeerMessage::CatchUp { .. } => 9,
