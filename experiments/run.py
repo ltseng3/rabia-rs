@@ -80,6 +80,10 @@ def cases(suite, topo):
         integer(suite,key,lo,hi)
     suite.setdefault("v16_point_bench", 0)
     integer(suite, "v16_point_bench", 0, 1)
+    suite.setdefault("v16_sample_every", 0)
+    integer(suite, "v16_sample_every", 0, 65536)
+    suite.setdefault("v16_pool_snapshot", 0)
+    integer(suite, "v16_pool_snapshot", 0, 1)
     suite.setdefault("client_protocol", "scalar")
     suite.setdefault("key_bytes", 4)
     suite.setdefault("value_bytes", 8)
@@ -137,7 +141,7 @@ def cases(suite, topo):
                 "pipeline_rounds","app_window","queue_capacity","admission_operations","client_connections",
                 "keys","write_pct","warmup_seconds","send_lag_us",
                 "duration_seconds","drain_gap_seconds","request_timeout","seed","profile",
-                "client_protocol","key_bytes","value_bytes","binary_batch_target_bytes","v16_point_bench",*_BYTE_SETTINGS)}))
+                "client_protocol","key_bytes","value_bytes","binary_batch_target_bytes","v16_point_bench","v16_sample_every","v16_pool_snapshot",*_BYTE_SETTINGS)}))
     if not out:
         raise ValueError("no compatible cases")
     return out
@@ -176,6 +180,8 @@ def server_env(case):
         ("ADMISSION_OPERATIONS","admission_operations"),("CLIENT_CONNECTIONS","client_connections"),
         ("BATCH_WAIT_US","batch_wait_us"))} | {"RABIA_STATS":"1"}
     settings["RABIA_V16_POINT_BENCH"] = str(case.get("v16_point_bench", 0))
+    settings["RABIA_V16_SAMPLE_EVERY"] = str(case.get("v16_sample_every", 0))
+    settings["RABIA_V16_POOL_SNAPSHOT"] = str(case.get("v16_pool_snapshot", 0))
     settings["RABIA_BATCH_SPREADER"] = str(case.get("batch_spreader", 0))
     settings["RABIA_IDLE_GRACE_US"] = str(case.get("idle_grace_us", 0))
     settings["RABIA_IDLE_PROPOSALS"] = str(case.get("idle_proposals", 1))

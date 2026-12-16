@@ -5,6 +5,7 @@ mod binary_reply;
 mod idle_alarm;
 mod peer_queue;
 mod v16_point;
+mod v16_profile;
 
 use crate::application_order::{ApplicationOrder, Install};
 use crate::application_reply::pair_replies;
@@ -714,6 +715,8 @@ struct HandoffTiming {
 #[derive(Default)]
 struct Metrics {
     handoffs: Option<Box<[HandoffTiming; HANDOFF_NAMES.len()]>>,
+    v16_sample_every: usize,
+    v16_pool_snapshot: bool,
     applied: AtomicU64,
     executed: AtomicU64,
     batch_replays: AtomicU64,
@@ -857,8 +860,10 @@ fn application_loop(
 
 fn reply_loop(mut rx: mpsc::Receiver<ReplyWork>, metrics: &Metrics) -> io::Result<()> {
     let mut waiting = BTreeMap::new();
+    let mut stages = v16_profile::Stages::new(metrics.v16_sample_every);
     while let Some(work) = rx.blocking_recv() {
-        match work {
+        let sampled = stages.begin();
+        let stage = match work {
             ReplyWork::Register {
                 batch,
                 replies,
@@ -868,6 +873,7 @@ fn reply_loop(mut rx: mpsc::Receiver<ReplyWork>, metrics: &Metrics) -> io::Resul
                 if waiting.insert(batch, replies).is_some() {
                     return Err(invalid("duplicate batch reply registration"));
                 }
+                0
             }
             ReplyWork::Applied {
                 batch,
@@ -886,8 +892,11 @@ fn reply_loop(mut rx: mpsc::Receiver<ReplyWork>, metrics: &Metrics) -> io::Resul
                         let _ = applied.send(());
                     }
                 }
+                1
             }
-        }
+        };
+        stages.end(stage, sampled);
+        stages.report("reply");
     }
     Err(invalid("reply channel closed"))
 }
@@ -1239,7 +1248,14 @@ impl LaneWorker {
             .owned
             .get_mut(&lane)
             .ok_or(invalid("wrong lane worker"))?;
-        for effect in owner.step(event).map_err(io::Error::other)? {
+        let effects = match owner.step(event) {
+            Ok(effects) => effects,
+            Err(error) => {
+                owner.report_identity_profile(lane, true);
+                return Err(io::Error::other(error));
+            }
+        };
+        for effect in effects {
             match effect {
                 OrderEffect::Apply(slot, value, decoded) => {
                     let global = pipeline::join(lane, slot.0, self.lanes)
@@ -1351,6 +1367,7 @@ impl LaneWorker {
                     let keys: Vec<_> = self.owned.keys().copied().collect();
                     for lane in keys {
                         self.run_event(lane, Event::Tick)?;
+                        self.owned[&lane].report_identity_profile(lane, false);
                         self.merge
                             .blocking_send(MergeWork::Snapshot(lane, self.owned[&lane].stats()))
                             .map_err(io::Error::other)?;
@@ -1419,6 +1436,7 @@ impl Merger {
         let mut idle = 0u64;
         let mut last = std::time::Instant::now();
         let mut reported_dropped = 0;
+        let mut transfer = v16_profile::Stages::new(self.metrics.v16_sample_every);
         let report_interval = if self.metrics.handoffs.is_some() {
             Duration::from_millis(250)
         } else {
@@ -1467,6 +1485,7 @@ impl Merger {
                             Value::Empty => None,
                             Value::Command(command) => Some(BatchId::of(&command)),
                         };
+                        let sampled = transfer.begin();
                         self.app
                             .blocking_send(AppWork {
                                 slot: Slot(s),
@@ -1475,6 +1494,8 @@ impl Merger {
                                 queued: self.metrics.stamp(),
                             })
                             .map_err(io::Error::other)?;
+                        transfer.end(0, sampled);
+                        transfer.report("merge_send");
                         buffered -= 1;
                         self.progress.merged.store(s + 1, Ordering::Release);
                         changed = true;
@@ -1592,6 +1613,10 @@ impl Merger {
                                 self.metrics.profile_fields()
                             ),
                         );
+                        if self.metrics.v16_pool_snapshot {
+                            self.retained_client.report_snapshot("client");
+                            self.retained_peer.report_snapshot("peer");
+                        }
                         last = std::time::Instant::now();
                     }
                 }
@@ -1885,7 +1910,16 @@ pub async fn serve(mut c: Cluster, own: PeerId) -> io::Result<()> {
     )?;
     let wait = Duration::from_micros(setting_range("RABIA_BATCH_WAIT_US", 0, 0, 100_000)? as u64);
     let profile = std::env::var_os("RABIA_PROFILE").is_some_and(|v| v == "1");
-    let report = profile || std::env::var_os("RABIA_STATS").is_some_and(|v| v == "1");
+    let v16_sample_every = setting_range("RABIA_V16_SAMPLE_EVERY", 0, 0, 65536)?;
+    let v16_pool_snapshot = setting_range("RABIA_V16_POOL_SNAPSHOT", 0, 0, 1)? == 1;
+    let report = profile
+        || v16_sample_every != 0
+        || v16_pool_snapshot
+        || std::env::var_os("RABIA_STATS").is_some_and(|v| v == "1");
+    eprintln!(
+        "EXPERIMENT v16_sample_every={v16_sample_every} v16_pool_snapshot={}",
+        u8::from(v16_pool_snapshot)
+    );
     c.lanes = lanes;
     c.spreader = setting_range("RABIA_BATCH_SPREADER", 0, 0, 1)? == 1;
     c.idle_proposals = setting_range("RABIA_IDLE_PROPOSALS", 1, 0, 1)? == 1;
@@ -1902,6 +1936,8 @@ pub async fn serve(mut c: Cluster, own: PeerId) -> io::Result<()> {
     let c = Arc::new(c);
     let metrics = Arc::new(Metrics {
         handoffs: profile.then(Box::default),
+        v16_sample_every,
+        v16_pool_snapshot,
         peer_queues: (0..c.nodes.len())
             .map(|_| Arc::new(QueueStats::default()))
             .collect(),
@@ -1938,6 +1974,7 @@ pub async fn serve(mut c: Cluster, own: PeerId) -> io::Result<()> {
             if let Some(policy) = policy {
                 o.configure_policy(policy);
             }
+            o.configure_identity_profile(v16_sample_every);
             o.configure_recovery_bytes(future_bytes, catchup_bytes);
             o.configure_spreader(c.spreader, profile);
             o.configure_idle_proposals(c.idle_proposals);

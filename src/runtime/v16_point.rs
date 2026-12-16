@@ -1,5 +1,6 @@
 //! Experimental point-only serving adapter for measuring the actual ordered
 //! application kernel. No V16 command/reply wire activation or new proof claim.
+use super::v16_profile::{Stages, unix_ns};
 use super::{AppWork, Handoff, Metrics, Origin, ReplyWork, invalid};
 use crate::batch::DecodedBatch;
 use crate::binary::{self, AppliedValue};
@@ -142,6 +143,8 @@ pub(super) fn run(
     }
     let mut application = OrderedApplication::new(policy.application());
     let mut executed = 0;
+    let mut stages = Stages::new(metrics.v16_sample_every);
+    let mut shape = [0u64; 9];
     while let Some(AppWork {
         slot,
         batch,
@@ -152,11 +155,32 @@ pub(super) fn run(
         metrics.observe(Handoff::Apply, queued);
         // All fields, including learned/catch-up bodies, are checked before
         // advancing the installer. Correct origins reject invalid groups.
+        let sample = stages.begin();
         let points = normalize(&requests, policy)?;
         let operations: Vec<_> = points.iter().map(Point::operation).collect();
+        stages.end(0, sample);
+        if sample.is_some() {
+            for point in &points {
+                shape[point.tag as usize] += 1;
+                if let Cow::Owned(key) = &point.key {
+                    shape[3] += key.len() as u64;
+                }
+                if let Some(value) = &point.value {
+                    shape[4] += value.as_slice().len() as u64;
+                }
+            }
+        }
+        let install_start = Stages::next(sample);
         let installed = application
             .install(slot, batch, &operations)
             .map_err(|e| io::Error::other(format!("ordered point install: {e:?}")))?;
+        let install_stage = match &installed {
+            Installed::Empty => 1,
+            Installed::Replay => 2,
+            Installed::Applied { .. } => 3,
+        };
+        stages.end(install_stage, install_start);
+        let output_start = Stages::next(sample);
         let result = match installed {
             Installed::Empty => None,
             Installed::Replay => {
@@ -172,6 +196,16 @@ pub(super) fn run(
                     // terminal, not a fabricated legacy success or absence.
                     let applied = result
                         .map_err(|e| io::Error::other(format!("ordered point result: {e:?}")))?;
+                    if sample.is_some() {
+                        shape[5] += applied.changes.len() as u64;
+                        shape[6] += match &applied.response {
+                            Response::Range { entries, .. } => entries.len() as u64,
+                            Response::Put { previous } => u64::from(previous.is_some()),
+                            Response::DeleteRange { previous, .. } => previous.len() as u64,
+                        };
+                        shape[7] += u64::from(local);
+                        shape[8] += u64::from(!local);
+                    }
                     if local {
                         replies.push(project(applied.response));
                     }
@@ -184,12 +218,19 @@ pub(super) fn run(
                 })
             }
         };
+        stages.end(4, output_start);
         metrics
             .applied
             .store(application.next_slot().0, Ordering::Relaxed);
         metrics.executed.store(executed, Ordering::Relaxed);
         if let Some(result) = result {
+            let send_start = Stages::next(sample);
             reply.blocking_send(result).map_err(io::Error::other)?;
+            stages.end(5, send_start);
+        }
+        if stages.due() {
+            stages.emit("ordered_apply");
+            eprintln!("rabia_v16_shape unix_ns={} counts={shape:?}", unix_ns());
         }
     }
     Err(invalid("application channel closed"))

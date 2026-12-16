@@ -54,7 +54,8 @@ jobs:
           python3 experiments/run.py --dry-run --replicas 3 --suite experiments/suites/open-throughput.json
           python3 experiments/run.py --dry-run --replicas 3 --suite experiments/suites/replica-profile.json
           python3 experiments/run.py --dry-run --replicas 3 --suite experiments/suites/binary-quick.json
-          python3 -m py_compile experiments/v16_point_compare.py
+          python3 -m py_compile experiments/v16_point_compare.py experiments/v16_d_repeat.py
+          python3 experiments/v16_d_repeat.py --help
           python3 experiments/run.py --dry-run --topology experiments/topologies/apt8_five.json --max-trials 1
       - name: Test debug
         run: cargo test --locked

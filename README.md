@@ -2334,3 +2334,143 @@ malformed reserved idle envelopes, and speculative capacity drops
 that must neither bind an identity nor make a command eligible.
 All gates must run on the new exact revision. No tests, thresholds,
 formal contracts or accepted TCB source were weakened.
+
+## V16b.2a — sampled owner-local observability and D-repeat preparation
+
+V16b.1 formatting-only checkpoint candidate:
+6419aeb2a64bee4b39e68aea25c5c0ca299e3c9c. Its parent 0a341c6b
+passed formal CI 49919762985 and all 122 locked Rust tests per profile,
+strict Clippy, TCP checks and etcd oracle in 49919762983; the only failure
+was a rustfmt line wrap in the new handshake test. The formatting-only
+revision is preserved separately on dev/v16b-policy-identity; consult
+its exact-revision CI, not the parent conclusion. This branch is a
+measurement candidate, not a serving or optimization milestone.
+
+### Measurement implementation
+
+- RABIA_V16_SAMPLE_EVERY=0 (default) disables the new timing and registry
+  diagnostics. Set 256 initially (1..65536 accepted). The existing
+  RABIA_PROFILE switch remains independent and retains its handoff clocks
+  and Linux thread CPU evidence. Both must be matched across comparison
+  arms; measure with the new switch off and on at the same revision.
+- src/runtime/v16_profile.rs provides owner-local cumulative sampled
+  elapsed nanoseconds and counts, with no shared timing atomics, new
+  locks or per-operation clock calls. The first sample and every 16th
+  sample emit rabia_v16_stage with wall-clock Unix ns for offline
+  alignment. Samples are every N owner events, not independent random
+  draws; periodic traffic can alias. Compare multiple intervals and
+  operation mixes before attributing costs. The disabled path reads no
+  clock. Timing is elapsed, not CPU time; blocking send times include
+  queue backpressure. Existing thread CPU samples are authoritative for
+  CPU/op. Logs are cumulative since process start; snapshots need not
+  align to the exact measurement window.
+- src/runtime/v16_point.rs samples normalization including both temporary
+  vectors, then verified install (separate empty/replay/applied buckets),
+  then projection/result disposal, then reply-queue blocking_send.
+  rabia_v16_stage owner=ordered_apply array indices:
+  0 normalization, 1 empty install, 2 replay install, 3 applied install
+  (order tracking + application execution + response/change construction),
+  4 output processing, 5 reply enqueue. Unused indices are zero.
+  rabia_v16_shape cumulative array:
+  0 Range inputs, 1 Put inputs, 2 DeleteRange inputs, 3 scalar owned
+  key bytes, 4 normalized value bytes, 5 output change count, 6 response
+  entry count, 7 local results, 8 remote results. Input counts include
+  replayed batches. Shape counts and byte totals are logical observations,
+  not malloc counts or physical allocation sizes. Shape observation is
+  outside the verified install timing; projection/disposal includes
+  sampled output observation. No kernel contracts or trusted index code
+  changed. The verified transition couples order admission, operation
+  execution and result construction; the applied-install time is not
+  falsely split among those costs. Homogeneous read/write controls and
+  future focused operation benchmarks are needed for finer attribution.
+- src/runtime.rs adds merge_send (stage 0 blocking send to application)
+  and reply (stage 0 registration, stage 1 applied-result dispatch)
+  sampled owner timings. Existing q_apply/q_reply transit diagnostics
+  remain unchanged. The profile switch is local, not a deterministic
+  replicated policy field.
+- src/smr.rs records per-lane validation calls and sampled full-validation
+  elapsed time (including cache reuse and binding when applicable),
+  exact identity lookups/matches/conflicts, bind calls/sampled elapsed
+  time, new/reused bindings, capacity failures, installed and uninstalled
+  counts and peak uninstalled. Bind time is nested in validation time
+  for some paths; never sum them as disjoint CPU stages. Uninstalled
+  binary backing capacities are counted per identity reference, not
+  unique physical allocations and not exact retained charges. Scalar
+  inline commands are excluded from that byte metric. Counters are
+  updated only when profiling is enabled; the existing registry and
+  identity checks remain authoritative. Per-lane cumulative
+  rabia_v16_identity is emitted at recovery ticks and on terminal lane
+  failures, so a capacity failure is visible even without a later tick.
+  No speculative binding is retired, and uninstalled does not mean
+  abandoned. Separate age/ownership attribution remains open.
+- RABIA_V16_POOL_SNAPSHOT=1 is an independent, default-off invasive
+  diagnostic. src/byte_pool.rs uses a nonblocking attempt at the
+  existing pool lock, inspects at most 4096 tracked entries, releases
+  the lock before emitting rabia_v16_pool. Live/expired charges count
+  each tracked allocation once (including overhead); complete=0 means
+  a nonrepresentative prefix, not an estimate of the whole pool.
+  Unclassified charge includes unvisited entries and in-flight
+  reservations. Even complete observations are not a simultaneous
+  strong-reference snapshot across threads. Hash-table traversal can
+  take longer than the entry cap suggests; never use this option in
+  headline performance runs. No collection, reclamation, new lock,
+  or RSS claim. Existing pool counters still report total charged bytes.
+
+### Reproducible CloudLab driver
+
+experiments/v16_d_repeat.py uses the shared point-compare runner and
+committed detached worktrees. Default: three repetitions of seven
+workloads with rotated arm order and matched per-repeat seed, three
+replicas and two client hosts on the existing APT5 topology, 8 server
+cores, 16 client cores, 16 lanes, 4 consensus/peer/client workers,
+consensus batch 128, transport group 64, 250 clients, 64 keys, 50% writes,
+1s warmup / 5s measurement / 1s drain. Same caps and settings as D.
+Arms: frozen V15b.6 b0b058dc, ordered point parent 7b28c116, formatting-only
+6419aeb2, candidate instrumentation off, candidate on. Optional separate
+pool-diagnostic arm; optional all-read/all-write controls. Scalar
+800K/1.3M, binary 4B key/8B value 400K/800K/1.3M, 4B/256B 150K,
+4B/4096B at explicit --large-rate (default and initial cap 10K).
+At 10K with all distinct 4KiB writes, six warmup/measurement seconds
+would introduce about 246 MB body bytes before overhead and replication;
+this conservative initial cap is not a network saturation estimate.
+Check actual retained charges, late/unsent requests and link speed before
+increasing duration or load. The 256B case uses 4B keys rather than the
+historical D 16B keys; comparisons must be matched within D-repeat.
+
+From a clean controller checkout with all commits fetched and topology
+validated:
+
+    python3 experiments/v16_d_repeat.py --candidate HEAD --dry-run
+    python3 experiments/v16_d_repeat.py --candidate HEAD --reps 3
+    python3 experiments/v16_d_repeat.py --candidate HEAD --reps 3 --no-profile
+    python3 experiments/v16_d_repeat.py --candidate HEAD --reps 3 --pool-diagnostic --operation-mix-controls
+
+Record exact candidate SHA, topology, suite, plan, per-arm raw logs,
+source, per-replica binary hashes, summary and archive digest. The
+driver checks expected backend, exact source, three identical server
+binary hashes and instrumentation marker/evidence; fails on non-OK
+trial rather than hiding it in averages. Existing harness preserves
+thread CPU windows and raw evidence. Compare A/B/C separately, then
+candidate off/on under matching existing-profile setting. Raw samples
+are not exact interval CPU or independent trial replicates; compare
+paired per-repeat deltas and report spread. The driver prepares and
+collects evidence; no new CloudLab experiment or performance result is
+claimed here. Do not interpret a read-only workload starting from empty
+state as a populated-key Range benchmark.
+
+### Verification and scope
+
+Existing formal/negative controls and CI gates remain unchanged;
+Rust CI additionally compiles the D-repeat driver and checks its CLI.
+New tests check sampling and identity metrics across bind/install/replay/
+conflict; existing tests remain authoritative for behavior. No change
+to consensus, revision metadata, replay suppression, reply semantics,
+history lifetime, policy, or the approved trusted index boundary.
+The target remains an eventually formally verified, high-throughput
+leaderless etcd v3-compatible service: retain exact count/metadata/change
+semantics, avoid point-only shortcuts in the general API and keep
+measurement separate from protocol state. Fine-grained per-operation
+execution versus materialization attribution, sampled ownership age,
+actual D-repeat/overhead numbers, formal whole-Orderer identity
+refinement, handshake ACK, and live canonical reply-credit integration
+remain open. Do not activate full canonical serving or transactions.

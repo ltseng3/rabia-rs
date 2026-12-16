@@ -105,6 +105,44 @@ struct KnownBatch {
     installed: bool,
 }
 
+// Optional diagnostics owned by the lane, never part of consensus decisions.
+#[derive(Default)]
+struct IdentityProfile {
+    every: usize,
+    remaining: usize,
+    validations: u64,
+    validation_samples: u64,
+    validation_ns: u64,
+    lookups: u64,
+    matches: u64,
+    conflicts: u64,
+    bind_calls: u64,
+    bind_samples: u64,
+    bind_ns: u64,
+    insertions: u64,
+    reuses: u64,
+    capacity_failures: u64,
+    installed: u64,
+    uninstalled_body_bytes: u64,
+    peak_uninstalled: u64,
+}
+
+impl IdentityProfile {
+    fn sample(&mut self) -> Option<Instant> {
+        if self.remaining != 0 {
+            self.remaining -= 1;
+            None
+        } else {
+            self.remaining = self.every - 1;
+            Some(Instant::now())
+        }
+    }
+}
+
+fn body_bytes(command: &Command) -> u64 {
+    command.tail.binary().map_or(0, |body| body.capacity() as u64)
+}
+
 #[derive(Default)]
 struct StagedBatch {
     decoded: Option<DecodedBatch>,
@@ -179,6 +217,7 @@ pub(crate) struct Orderer {
     trace_proposals: bool,
     known: BTreeMap<BatchId, KnownBatch>,
     policy: Option<crate::v16_policy::Policy>,
+    identity_profile: Option<Box<IdentityProfile>>,
     log: DecidedLog,
     // The standalone Engine retains the logical-request contract.
     ordered: Option<BTreeSet<RequestId>>,
@@ -285,6 +324,46 @@ impl Orderer {
         self.policy = Some(policy);
     }
 
+    pub(crate) fn configure_identity_profile(&mut self, every: usize) {
+        assert!(self.known.is_empty());
+        self.identity_profile = (every != 0).then(|| {
+            Box::new(IdentityProfile {
+                every,
+                ..IdentityProfile::default()
+            })
+        });
+    }
+
+    pub(crate) fn report_identity_profile(&self, lane: u16, terminal: bool) {
+        if let Some(p) = &self.identity_profile {
+            let unix_ns = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos();
+            eprintln!(
+                "rabia_v16_identity lane={lane} unix_ns={unix_ns} terminal={} known={} installed={} uninstalled={} peak_uninstalled={} uninstalled_body_bytes={} validations={} validation_samples={} validation_ns={} lookups={} matches={} conflicts={} bind_calls={} bind_samples={} bind_ns={} insertions={} reuses={} capacity_failures={}",
+                u8::from(terminal),
+                self.known.len(),
+                p.installed,
+                self.known.len() as u64 - p.installed,
+                p.peak_uninstalled,
+                p.uninstalled_body_bytes,
+                p.validations,
+                p.validation_samples,
+                p.validation_ns,
+                p.lookups,
+                p.matches,
+                p.conflicts,
+                p.bind_calls,
+                p.bind_samples,
+                p.bind_ns,
+                p.insertions,
+                p.reuses,
+                p.capacity_failures
+            );
+        }
+    }
+
     pub(crate) fn configure_recovery_bytes(&mut self, future: usize, catchup: usize) {
         assert!(self.log.is_empty() && self.future_consensus.is_empty());
         assert!(future >= wire::MAX_FRAME + wire::PEER_PREFIX);
@@ -360,6 +439,7 @@ impl Orderer {
             trace_proposals: false,
             known: BTreeMap::new(),
             policy: None,
+            identity_profile: None,
             log: DecidedLog::new(),
             ordered: Some(BTreeSet::new()),
             batch_size: 1,
@@ -440,6 +520,19 @@ impl Orderer {
     }
 
     fn validate(&mut self, c: &Command) -> Result<DecodedBatch, Error> {
+        let started = self.identity_profile.as_mut().and_then(|p| {
+            p.validations += 1;
+            p.sample()
+        });
+        let result = self.validate_inner(c);
+        if let (Some(p), Some(started)) = (&mut self.identity_profile, started) {
+            p.validation_samples += 1;
+            p.validation_ns += started.elapsed().as_nanos() as u64;
+        }
+        result
+    }
+
+    fn validate_inner(&mut self, c: &Command) -> Result<DecodedBatch, Error> {
         if self.idle(c) {
             return Ok(DecodedBatch::default());
         }
@@ -451,13 +544,17 @@ impl Orderer {
         let key = self.batch_key(c);
         // State/vote and learned future decisions must agree with the first
         // validated full command for their ID, before any cached decode.
-        if self.policy.is_some()
-            && self
-                .known
-                .get(&key)
-                .is_some_and(|known| &known.command != c)
-        {
-            return Err(Error::ConflictingOrder);
+        if self.policy.is_some() {
+            let known = self.known.get(&key);
+            let conflict = known.is_some_and(|known| &known.command != c);
+            if let Some(p) = &mut self.identity_profile {
+                p.lookups += 1;
+                p.matches += u64::from(known.is_some() && !conflict);
+                p.conflicts += u64::from(conflict);
+            }
+            if conflict {
+                return Err(Error::ConflictingOrder);
+            }
         }
         if let Some(pending) = self.pending.get(&key)
             && &pending.command == c
@@ -508,18 +605,46 @@ impl Orderer {
         self.remember_validated(c, decoded)
     }
     fn remember_identity(&mut self, key: BatchId, c: Command) -> Result<bool, Error> {
+        let started = self.identity_profile.as_mut().and_then(|p| {
+            p.bind_calls += 1;
+            // Sample binding independently of validation; avoid phase locking.
+            (p.bind_calls % p.every as u64 == 1 % p.every as u64).then(Instant::now)
+        });
+        let result = self.remember_identity_inner(key, c);
+        if let (Some(p), Some(started)) = (&mut self.identity_profile, started) {
+            p.bind_samples += 1;
+            p.bind_ns += started.elapsed().as_nanos() as u64;
+        }
+        result
+    }
+
+    fn remember_identity_inner(&mut self, key: BatchId, c: Command) -> Result<bool, Error> {
         let cap = self.limits.max_log.saturating_add(self.limits.max_pending);
         let at_capacity = self.known.len() >= cap;
         let known = match self.known.entry(key) {
             std::collections::btree_map::Entry::Occupied(entry) => {
                 if entry.get().command != c {
+                    if let Some(p) = &mut self.identity_profile {
+                        p.conflicts += 1;
+                    }
                     return Err(Error::ConflictingOrder);
+                }
+                if let Some(p) = &mut self.identity_profile {
+                    p.reuses += 1;
                 }
                 entry.into_mut()
             }
             std::collections::btree_map::Entry::Vacant(entry) => {
                 if at_capacity {
+                    if let Some(p) = &mut self.identity_profile {
+                        p.capacity_failures += 1;
+                    }
                     return Err(Error::Capacity);
+                }
+                if let Some(p) = &mut self.identity_profile {
+                    p.insertions += 1;
+                    p.uninstalled_body_bytes += body_bytes(&c);
+                    p.peak_uninstalled = p.peak_uninstalled.max(p.insertions - p.installed);
                 }
                 entry.insert(KnownBatch {
                     command: c,
@@ -1234,6 +1359,10 @@ impl Orderer {
                 self.stats.new_requests =
                     self.stats.new_requests.saturating_add(decoded.len() as u64);
                 known.installed = true;
+                if let Some(p) = &mut self.identity_profile {
+                    p.installed += 1;
+                    p.uninstalled_body_bytes -= body_bytes(&known.command);
+                }
             }
             self.pending.remove(&key);
             if let Some(spreader) = &mut self.spreader {
@@ -1593,6 +1722,36 @@ mod recovery_tests {
                 assert_eq!(o.future_consensus_len, 0);
             }
         }
+    }
+
+    #[test]
+    fn identity_profile_counts_binding_install_replay_and_conflict() {
+        let policy = boundary_policy(true);
+        let mut o = boundary_orderer(policy, 3);
+        o.configure_identity_profile(1);
+        let command = boundary_command(policy, 0, 1);
+        let bytes = body_bytes(&command);
+        o.step(boundary_event(3, command.clone(), Slot(0))).unwrap();
+        {
+            let p = o.identity_profile.as_ref().unwrap();
+            assert_eq!(p.insertions, 1);
+            assert_eq!(p.uninstalled_body_bytes, bytes);
+            assert_eq!(p.installed, 0);
+        }
+        o.step(boundary_event(5, command.clone(), Slot(0))).unwrap();
+        o.step(boundary_event(5, command, Slot(1))).unwrap();
+        assert_eq!(
+            o.step(boundary_event(5, boundary_command(policy, 0, 2), Slot(2))),
+            Err(Error::ConflictingOrder)
+        );
+        let p = o.identity_profile.as_ref().unwrap();
+        assert_eq!(p.insertions, 1);
+        assert_eq!(p.installed, 1);
+        assert_eq!(p.uninstalled_body_bytes, 0);
+        assert_eq!(p.conflicts, 1);
+        assert_eq!(p.peak_uninstalled, 1);
+        assert_eq!(p.validations, p.validation_samples);
+        assert_eq!(p.bind_calls, p.bind_samples);
     }
 
     #[test]

@@ -65,6 +65,36 @@ impl BytePool {
         self.state.lock().unwrap().charged
     }
 
+    /// Opt-in diagnostic, not a reclamation pass. Count each tracked backing
+    /// allocation once; an incomplete prefix is not a representative sample.
+    pub(crate) fn report_snapshot(&self, pool: &str) {
+        const MAX_TRACKED: usize = 4096;
+        let Ok(state) = self.state.try_lock() else {
+            eprintln!("rabia_v16_pool pool={pool} busy=1");
+            return;
+        };
+        let mut entries = state.live.values().flatten();
+        let mut live = 0;
+        let mut expired = 0;
+        let mut visited = 0;
+        for entry in entries.by_ref().take(MAX_TRACKED) {
+            visited += 1;
+            if entry.owner.strong_count() == 0 {
+                expired += entry.charge;
+            } else {
+                live += entry.charge;
+            }
+        }
+        let complete = entries.next().is_none();
+        let charged = state.charged;
+        drop(state);
+        eprintln!(
+            "rabia_v16_pool pool={pool} busy=0 complete={} visited={visited} live_charge_prefix={live} expired_charge_prefix={expired} charged={charged} unclassified_charge={}",
+            u8::from(complete),
+            charged - live - expired
+        );
+    }
+
     pub(crate) fn reserve(self: &Arc<Self>, capacity: usize) -> Option<Reservation> {
         let charge = capacity.checked_add(BODY_OVERHEAD)?;
         let mut state = self.state.lock().unwrap();

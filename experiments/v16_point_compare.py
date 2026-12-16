@@ -23,10 +23,16 @@ def git(*args, **kwargs):
     return subprocess.run(["git", *args], check=True, **kwargs)
 
 
-def main():
+def main(d_repeat=False):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--candidate", default="HEAD")
-    parser.add_argument("--reps", type=int, default=1)
+    parser.add_argument("--reps", type=int, default=3 if d_repeat else 1)
+    if d_repeat:
+        parser.add_argument("--sample-every", type=int, default=256)
+        parser.add_argument("--large-rate", type=int, default=10_000)
+        parser.add_argument("--pool-diagnostic", action="store_true")
+        parser.add_argument("--no-profile", action="store_true")
+        parser.add_argument("--operation-mix-controls", action="store_true")
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--closed-loop", action="store_true",
                         help="also test scalar closed-loop for 10 seconds")
@@ -75,25 +81,61 @@ def main():
     if args.closed_loop:
         workloads.append(("scalar-closed", "scalar", 4, 8, 0))
     versions = [
-        ("v15b6", BASELINE, None),
-        ("v16-legacy", candidate, 0),
-        ("v16-ordered", candidate, 1),
+        ("v15b6", BASELINE, None, 0, 0),
+        ("v16-legacy", candidate, 0, 0, 0),
+        ("v16-ordered", candidate, 1, 0, 0),
     ]
+    if d_repeat:
+        if not 1 <= args.sample_every <= 65536:
+            parser.error("--sample-every must be 1..65536")
+        if not 1 <= args.large_rate <= 10_000:
+            parser.error("--large-rate must be 1..10000 (conservative initial 4KiB bound)")
+        point_parent = "7b28c116a0e572a57139e6aefef7f64d29845b5a"
+        policy_checkpoint = "6419aeb2a64bee4b39e68aea25c5c0ca299e3c9c"
+        for sha in (point_parent, policy_checkpoint):
+            git("cat-file", "-e", f"{sha}^{{commit}}", cwd=repo)
+        git("merge-base", "--is-ancestor", policy_checkpoint, candidate, cwd=repo)
+        base["profile"] = not args.no_profile
+        workloads = [
+            ("scalar-800k", "scalar", 4, 8, 800_000),
+            ("scalar-1.3m", "scalar", 4, 8, 1_300_000),
+            ("binary-8b-400k", "binary", 4, 8, 400_000),
+            ("binary-8b-800k", "binary", 4, 8, 800_000),
+            ("binary-8b-1.3m", "binary", 4, 8, 1_300_000),
+            ("binary-256b-150k", "binary", 4, 256, 150_000),
+            ("binary-4k", "binary", 4, 4096, args.large_rate),
+        ]
+        if args.operation_mix_controls:
+            workloads.extend([
+                ("binary-read-only", "binary", 4, 8, 400_000),
+                ("binary-write-only", "binary", 4, 8, 400_000),
+            ])
+        versions = [
+            ("v15b6", BASELINE, None, 0, 0),
+            ("point-parent", point_parent, 1, 0, 0),
+            ("policy-checkpoint", policy_checkpoint, 1, 0, 0),
+            ("instrumented-off", candidate, 1, 0, 0),
+            ("instrumented-on", candidate, 1, args.sample_every, 0),
+        ]
+        if args.pool_diagnostic:
+            versions.append(("pool-diagnostic", candidate, 1, args.sample_every, 1))
     results = repo / "results"
     results.mkdir(exist_ok=True)
-    root = Path(mkdtemp(prefix="v16b-point-", dir=results)).resolve()
+    root = Path(mkdtemp(prefix="v16b-d-repeat-" if d_repeat else "v16b-point-",
+                        dir=results)).resolve()
     checkout = root / ".checkout"
     (root / "driver.py").write_bytes(Path(__file__).read_bytes())
+    (root / "topology.json").write_text(json.dumps(topo, indent=2) + "\n")
     (root / "plan.json").write_text(json.dumps({
         "versions": versions, "workloads": workloads,
-        "base": base, "repetitions": args.reps,
+        "base": base, "repetitions": args.reps, "d_repeat": d_repeat,
     }, indent=2) + "\n")
     rows = []
     failed = False
 
     def run_trial(workload, version, rep):
         name, protocol, kb, vb, rate = workload
-        label, sha, ordered = version
+        label, sha, ordered, sample_every, pool_snapshot = version
         arm = root / f"rep-{rep+1:02d}" / name / label
         arm.mkdir(parents=True)
         suite = dict(base, name=f"{name}-{label}-r{rep+1}",
@@ -103,6 +145,12 @@ def main():
             suite.update(warmup_seconds=0, duration_seconds=10)
         if ordered is not None:
             suite["v16_point_bench"] = ordered
+        if d_repeat and sha == candidate and label.startswith(("instrumented-", "pool-")):
+            suite.update(v16_sample_every=sample_every, v16_pool_snapshot=pool_snapshot)
+        if name == "binary-read-only":
+            suite["write_pct"] = 0
+        elif name == "binary-write-only":
+            suite["write_pct"] = 100
         suite_path = arm / "suite.json"
         suite_path.write_text(json.dumps(suite, indent=2) + "\n")
         output = arm / "run"
@@ -134,10 +182,27 @@ def main():
                     p.read_text(errors="replace") for p in logs))
                 print(f"BACKEND {marker}: verified={backend_ok} logs={len(logs)}",
                       flush=True)
+            hashes_path = output / "binary-hashes.json"
+            hashes = json.loads(hashes_path.read_text()) if hashes_path.is_file() else {}
+            hashes_ok = len(hashes) == 3 and len(set(hashes.values())) == 1
+            diagnostic_ok = True
+            if d_repeat and label.startswith(("instrumented-", "pool-")):
+                logs = sorted(output.rglob("node-*-server.log"))
+                marker = (f"EXPERIMENT v16_sample_every={sample_every} "
+                          f"v16_pool_snapshot={pool_snapshot}")
+                diagnostic_ok = len(logs) == 3 and all(
+                    marker in log.read_text(errors="replace") for log in logs)
+                if sample_every:
+                    diagnostic_ok &= all(
+                        "rabia_v16_identity " in log.read_text(errors="replace")
+                        and "rabia_v16_stage owner=ordered_apply" in log.read_text(errors="replace")
+                        for log in logs)
             for row in data:
                 row.update(workload=name, version=label, commit=sha,
                            outer_repeat=rep+1, trial_path=str(arm.relative_to(root)),
-                           source_verified=source_ok, backend_verified=backend_ok)
+                           source_verified=source_ok, backend_verified=backend_ok,
+                           hashes_verified=hashes_ok, diagnostics_verified=diagnostic_ok,
+                           v16_sample_every=sample_every, v16_pool_snapshot=pool_snapshot)
                 rows.append(row)
                 print("TRIAL", json.dumps({k: row.get(k) for k in (
                     "status", "ops_per_second", "p50_ms", "p95_ms",
@@ -158,7 +223,7 @@ def main():
                             "outbound_drops", "future_consensus_dropped",
                             "catchup_decisions", "retained_peer_charged_bytes",
                         )), flush=True)
-            return (status == 0 and source_ok and backend_ok
+            return (status == 0 and source_ok and backend_ok and hashes_ok and diagnostic_ok
                     and len(data) == 1 and data[0]["status"] == "OK")
         finally:
             git("worktree", "remove", str(checkout), cwd=repo)
@@ -188,10 +253,11 @@ def main():
             print("\nWorkload                 Version          n         ops/s"
                   "       p50       p95       p99", flush=True)
             for workload in workloads:
-                for label, _, _ in versions:
+                for label, _, _, _, _ in versions:
                     selected = [r for r in rows if r["workload"] == workload[0]
                                 and r["version"] == label and r["status"] == "OK"
-                                and r["source_verified"] and r["backend_verified"]]
+                                and r["source_verified"] and r["backend_verified"]
+                                and r["hashes_verified"] and r["diagnostics_verified"]]
                     values = []
                     for key in ("ops_per_second", "p50_ms", "p95_ms", "p99_ms"):
                         nums = [float(r[key]) for r in selected if r.get(key)]
