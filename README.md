@@ -2091,3 +2091,78 @@ The real three-process TCP pause/resume regression uses four lanes, two rounds, 
 The peer protocol now uses magic `RB10` and a four-byte big-endian length prefix (client framing remains the legacy two-byte format). Peers reject RB09 before reading its body. The decoder rejects zero or excessive lengths before resizing the receive buffer. The payload body still encodes scalar keys/values, and MAX_FRAME remains 3747 bytes; the wider prefix does not itself enable larger requests. Exact encoded lengths allocate the outbound vector to the requested size rather than always reserving MAX_FRAME. Encoding checks the computed size against the actual body.
 
 Each destination now enforces both its existing queue count and a logical framed-byte budget (`RABIA_PEER_QUEUE_BYTES`). The default is (queue capacity + coalescing batch count) × (MAX_FRAME + 4); the configurable range is one maximum frame through that default. Credits are charged per destination and retained until successful transmission (including dequeue, coalescing and reconnect/retry). Queue-count or byte refusal retains the existing drop/replay policy and drop counter; cancellation releases the permits. No change to consensus thresholds, ordering, recovery or client semantics. Tests cover malformed prefix before resize and credits held after dequeue. This is bounded logical outbound traffic, not a process RSS cap: shared frames are conservatively charged per recipient, coalescing copies, allocator capacity/metadata, decoded messages, admission, future and retained decision history, catch-up and application state are not covered by this byte budget. Full binary KV support and end-to-end memory accounting remain outstanding. Measure allocation/CPU, p99, drop/recovery counters and throughput; no performance improvement is asserted without benchmarking. Transport and semaphore behavior are Rust-tested, not end-to-end Verus-proved.
+
+
+## V16b experimental point-serving integration (separate benchmark branch)
+
+Base: `05f71b609b5e6940f51a65bc2aa7739587f98b64`. This branch is
+intentionally an incremental performance probe, not full V16b activation.
+Use `RABIA_V16_POINT_BENCH=1` (suite field `v16_point_bench: 1`) on
+**all** replicas of a fresh disposable cluster. Default 0 preserves the
+V15 serving backend. Startup logs explicitly identify the backend.
+The experimental handshake uses R16P instead of RB11 and compares the
+fixed V16 policy descriptor; mixed legacy/ordered replicas cannot exchange
+accepted peer traffic. The descriptor's V16 codec version is reserved
+for future activation; actual scalar and RC01 command bytes are unchanged.
+
+The real application thread now normalizes validated scalar/RC01
+decisions into exact Range, Put with previous KV, and exact DeleteRange
+with previous KV, then invokes the existing OrderedApplication installer.
+Its cursor, replay suppression, revision increments, metadata, response
+and change generation execute on every replica. Local results project
+back to the existing AppliedValue/RC01 or scalar reply path; the existing
+V15b.6 ready-prefix vectored writer remains in use. No alternate KV
+state is authoritative in ordered mode. Non-origin results are generated
+and discarded, not used to change replicated semantics. Canonical legacy
+commands are checked again at apply, including learned/catch-up decisions.
+Invalid point fields fail before admission or before installer invocation.
+The fixed experiment policy allows nonempty keys of at most 64 bytes,
+values at most 4096 bytes, one scanned/deleted entry, 4184 logical reply
+bytes and 8368 change bytes. Empty keys and oversize fields close the
+RC01 connection before admission (not an API error claiming a mutation).
+Counter bounds follow the existing global slot cap. Unexpected installer
+or application errors are process-terminal. Scalar/RC01 share one byte
+namespace and retain the V15 previous-value projection.
+
+The point benchmark **does not** serve V16 Range intervals, R16 responses,
+V16 command framing, transactions or etcd gRPC. Full canonical V16
+activation, runtime identity/refinement, positional reply reservations
+and accounting for independently owned value allocations through writer
+queues are still open. This is a bounded-duration private-LAN experiment,
+not a process-wide memory bound. Existing admission, retained-body and
+connection limits still apply; independent decoded value allocations
+and transient result vectors are additional costs. No new proof
+assumptions, thresholds, proof sources or index trust sites are changed.
+The ordered kernel remains conditional on the existing reviewed
+standard-library adapter, not unrestricted no-cheating verification.
+Owner approval of the TCB and complete resource integration remain
+required for release. Do not extrapolate point-mode results to wide
+Range or full metadata-bearing response cost.
+
+Experiment D-point compares (a) V15b.6 exact checkpoint, (b) this revision
+with old backend, and (c) this same revision with ordered mode. Use
+identical scalar/RC01 workloads and controlled rates, alternating arm
+order on repeats. Existing Experiment C measured 1,299,565 binary ops/s,
+4.35 ms p99, 1.05 us aggregate client I/O CPU/op and 12.11 us aggregate
+server CPU/op at 1.3M offered. Those are single-trial reference numbers,
+not acceptance thresholds. Ordered normalization allocates owned keys
+for scalar operations and independent Put values; the installer
+materializes results/changes for a batch, even on non-origin replicas.
+This deliberately measures the actual current kernel before optimizing
+it. Preserve short windows because retained history is not reclaimed.
+
+Tests: extend the existing three-process binary smoke with ordered mode,
+split/coalesced workload, concurrent reference history, scalar interop,
+invalid whole groups and pause/resume catch-up. Unit tests cover empty
+slots, replay, exact previous-value projection, bounds and mixed
+handshake modes. Existing verification and differential gates remain
+required. Candidate CI and CloudLab measurements must be inspected
+before acceptance. No claims of end-to-end verification or performance
+improvement are made.
+
+Run on the controller: `python3 experiments/v16_point_compare.py --dry-run`
+then `python3 experiments/v16_point_compare.py` from this branch.
+The driver uses detached worktrees, preserves suites, logs, summaries,
+source revisions, hashes and SCP instructions. The new workload is a
+point-only regression measurement; full V16b integration follows after
+measuring and reviewing these results.

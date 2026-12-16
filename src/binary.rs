@@ -120,6 +120,29 @@ pub(crate) fn validate(bytes: &[u8], count_limit: usize) -> Result<usize, Decode
     Ok(count)
 }
 
+/// Visit a canonical legacy binary body without allocating decoded fields.
+/// Callers must not mutate application state during validation.
+pub(crate) fn visit_points<'a>(
+    bytes: &'a [u8],
+    mut visit: impl FnMut(u8, &'a [u8], Option<&'a [u8]>) -> bool,
+) -> Result<(), DecodeError> {
+    let count = *bytes.first().ok_or(DecodeError::Truncated)? as usize;
+    if count == 0 || count > crate::MAX_BATCH || bytes.len() > MAX_BATCH_BYTES {
+        return Err(DecodeError::Invalid);
+    }
+    let mut reader = Reader { bytes, pos: 1 };
+    for _ in 0..count {
+        let entry = reader.next()?;
+        if !visit(entry.tag, &bytes[entry.key], entry.value.map(|r| &bytes[r])) {
+            return Err(DecodeError::Invalid);
+        }
+    }
+    if reader.pos != bytes.len() {
+        return Err(DecodeError::Trailing);
+    }
+    Ok(())
+}
+
 /// Split an already validated client body at operation boundaries. The byte
 /// target is soft for a single operation; the validated group is the hard cap.
 pub(crate) fn partition(
@@ -157,6 +180,13 @@ impl Default for ApplicationStore {
 pub(crate) struct AppliedValue(Option<Blob>);
 
 impl AppliedValue {
+    pub(crate) fn from_payload(value: Option<SharedPayload>) -> Self {
+        Self(value.map(|body| {
+            let end = body.as_slice().len();
+            Blob::Shared { body, start: 0, end }
+        }))
+    }
+
     pub(crate) fn as_bytes(&self) -> Option<&[u8]> {
         self.0.as_ref().map(Blob::bytes)
     }

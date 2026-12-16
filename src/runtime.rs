@@ -4,6 +4,7 @@
 mod binary_reply;
 mod idle_alarm;
 mod peer_queue;
+mod v16_point;
 
 use crate::application_order::{ApplicationOrder, Install};
 use crate::application_reply::pair_replies;
@@ -58,6 +59,7 @@ const _: () = assert!(GLOBAL_LOG_LIMIT * crate::MAX_BATCH as u64 <= u32::MAX as 
 const CLIENT_BATCH_TAG: u8 = 6;
 const IO_TIMEOUT: Duration = Duration::from_secs(10);
 const MAGIC: [u8; 4] = *b"RB11";
+const POINT_BENCH_MAGIC: [u8; 4] = *b"R16P";
 #[derive(Clone, Debug)]
 pub struct Node {
     pub peer: SocketAddr,
@@ -72,6 +74,7 @@ pub struct Cluster {
     spreader: bool,
     idle_proposals: bool,
     weak_mvc_all: bool,
+    ordered_point: bool,
 }
 fn invalid(s: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, s)
@@ -117,7 +120,12 @@ impl Cluster {
             spreader: false,
             idle_proposals: true,
             weak_mvc_all: false,
+            ordered_point: false,
         })
+    }
+
+    fn peer_magic(&self) -> [u8; 4] {
+        if self.ordered_point { POINT_BENCH_MAGIC } else { MAGIC }
     }
 
     fn proposal_mode(&self) -> u8 {
@@ -171,7 +179,7 @@ async fn write_frame(s: &mut TcpStream, b: &[u8]) -> io::Result<()> {
 async fn outbound_connect(c: &Cluster, own: PeerId, peer: PeerId) -> io::Result<TcpStream> {
     let mut s = TcpStream::connect(c.nodes[peer.0 as usize].peer).await?;
     s.set_nodelay(true)?;
-    s.write_all(&MAGIC).await?;
+    s.write_all(&c.peer_magic()).await?;
     s.write_u64(c.id).await?;
     s.write_u64(c.seed).await?;
     s.write_u16(c.nodes.len() as u16).await?;
@@ -179,12 +187,15 @@ async fn outbound_connect(c: &Cluster, own: PeerId, peer: PeerId) -> io::Result<
     s.write_u8(c.proposal_mode()).await?;
     s.write_u16(own.0).await?;
     s.write_u16(peer.0).await?;
+    if c.ordered_point {
+        s.write_all(v16_point::policy().peer_descriptor()).await?;
+    }
     Ok(s)
 }
 async fn inbound_hello(c: &Cluster, own: PeerId, s: &mut TcpStream) -> io::Result<PeerId> {
     let mut magic = [0; 4];
     s.read_exact(&mut magic).await?;
-    if magic != MAGIC {
+    if magic != c.peer_magic() {
         return Err(invalid("bad handshake"));
     }
     let cluster = s.read_u64().await?;
@@ -210,6 +221,14 @@ async fn inbound_hello(c: &Cluster, own: PeerId, s: &mut TcpStream) -> io::Resul
         .ok_or(invalid("unknown peer"))?;
     if s.peer_addr()?.ip() != p.peer.ip() {
         return Err(invalid("peer address mismatch"));
+    }
+    if c.ordered_point {
+        let policy = v16_point::policy();
+        let mut descriptor = vec![0; policy.peer_descriptor().len()];
+        s.read_exact(&mut descriptor).await?;
+        if !policy.accepts_peer(&descriptor) {
+            return Err(invalid("point benchmark policy mismatch"));
+        }
     }
     Ok(sender)
 }
@@ -384,6 +403,7 @@ struct Admission {
     retained: Arc<BytePool>,
     binary_batch_size: usize,
     binary_batch_bytes: usize,
+    ordered_point: bool,
     metrics: Arc<Metrics>,
 }
 
@@ -393,6 +413,11 @@ impl Admission {
     }
 
     fn try_group(&self, operations: ClientOperations) -> io::Result<Option<ClientResults>> {
+        if self.ordered_point && let ClientOperations::Binary { batches, .. } = &operations {
+            for body in batches {
+                v16_point::validate(body.as_slice())?;
+            }
+        }
         let count = operations.count();
         let rejected = || {
             self.metrics
@@ -1763,6 +1788,9 @@ pub async fn serve(mut c: Cluster, own: PeerId) -> io::Result<()> {
         .ok_or(invalid("local ID"))?
         .clone();
     c.weak_mvc_all = setting_range("RABIA_WEAK_MVC_ALL", 0, 0, 1)? == 1;
+    c.ordered_point = setting_range("RABIA_V16_POINT_BENCH", 0, 0, 1)? == 1;
+    let ordered_point = c.ordered_point;
+    eprintln!("EXPERIMENT application_backend={}", if ordered_point { "v16-ordered-point" } else { "v15-fingerprint" });
     let config = Config::new(c.nodes.len() as u16)
         .map_err(io::Error::other)?
         .with_all_members(c.weak_mvc_all);
@@ -1860,6 +1888,7 @@ pub async fn serve(mut c: Cluster, own: PeerId) -> io::Result<()> {
         retained,
         binary_batch_size: batch_size,
         binary_batch_bytes: binary_target,
+        ordered_point,
         metrics: metrics.clone(),
     };
     let (app_tx, app_rx) = mpsc::channel(app_window);
@@ -1914,7 +1943,11 @@ pub async fn serve(mut c: Cluster, own: PeerId) -> io::Result<()> {
     let m = metrics.clone();
     let apply_reply = reply_tx.clone();
     worker("rabia-apply", fault_tx.clone(), move || {
-        application_loop(app_rx, apply_reply, m, origin)
+        if ordered_point {
+            v16_point::run(app_rx, apply_reply, m, origin)
+        } else {
+            application_loop(app_rx, apply_reply, m, origin)
+        }
     })?;
     let m = metrics.clone();
     worker("rabia-reply", fault_tx.clone(), move || {
@@ -2285,6 +2318,22 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn point_backend_handshake_rejects_mixed_modes() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut legacy = Cluster::parse("1\n2\n127.0.0.1:10000 127.0.0.1:10001\n127.0.0.1:10002 127.0.0.1:10003\n127.0.0.1:10004 127.0.0.1:10005\n").unwrap();
+        legacy.nodes[1].peer = listener.local_addr().unwrap();
+        let mut ordered = legacy.clone();
+        ordered.ordered_point = true;
+        for (sender, receiver, expected) in [(&legacy, &ordered, false), (&ordered, &legacy, false), (&ordered, &ordered, true)] {
+            let (sent, accepted) = tokio::join!(outbound_connect(sender, PeerId(0), PeerId(1)), listener.accept());
+            let _sent = sent.unwrap();
+            let (mut stream, _) = accepted.unwrap();
+            let result = timeout(IO_TIMEOUT, inbound_hello(receiver, PeerId(1), &mut stream)).await.unwrap();
+            assert_eq!(result.is_ok(), expected);
+        }
+    }
+
+    #[tokio::test]
     async fn peer_handshake_requires_matching_idle_mode() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let mut enabled = Cluster::parse(
@@ -2533,6 +2582,7 @@ mod tests {
             retained: BytePool::new(DEFAULT_RETAINED_BYTES),
             binary_batch_size: crate::MAX_BATCH,
             binary_batch_bytes: TARGET_BINARY_BATCH_BYTES,
+            ordered_point: false,
             metrics: metrics.clone(),
         };
         let operations = vec![Operation::Get { key: 1 }, Operation::Get { key: 2 }];
@@ -2618,6 +2668,7 @@ mod tests {
             retained: BytePool::new(DEFAULT_RETAINED_BYTES),
             binary_batch_size: crate::MAX_BATCH,
             binary_batch_bytes: TARGET_BINARY_BATCH_BYTES,
+            ordered_point: false,
             metrics: metrics.clone(),
         };
         let full: Vec<_> = (0..crate::MAX_BATCH)
@@ -2697,6 +2748,7 @@ mod tests {
                 retained: retained.clone(),
                 binary_batch_size: 2,
                 binary_batch_bytes: 4096,
+                ordered_point: false,
                 metrics: metrics.clone(),
             };
             for key in *b"ab" {
@@ -2777,6 +2829,7 @@ mod tests {
             retained: retained.clone(),
             binary_batch_size: 1,
             binary_batch_bytes: 4096,
+            ordered_point: false,
             metrics: metrics.clone(),
         };
         let chunks = (*b"ab").map(|key| {

@@ -78,11 +78,15 @@ def cases(suite, topo):
         ("repetitions",1,100), ("seed",0,2**63),
     ]:
         integer(suite,key,lo,hi)
+    suite.setdefault("v16_point_bench", 0)
+    integer(suite, "v16_point_bench", 0, 1)
     suite.setdefault("client_protocol", "scalar")
     suite.setdefault("key_bytes", 4)
     suite.setdefault("value_bytes", 8)
     integer(suite, "key_bytes", 1, 65536)
     integer(suite, "value_bytes", 0, 65536)
+    if suite["v16_point_bench"] and (suite["key_bytes"] > 64 or suite["value_bytes"] > 4096):
+        raise ValueError("V16 point benchmark requires keys <= 64 and values <= 4096 bytes")
     if suite["client_protocol"] == "scalar":
         if (suite["key_bytes"], suite["value_bytes"]) != (4, 8):
             raise ValueError("scalar protocol requires four-byte keys and eight-byte values")
@@ -133,7 +137,7 @@ def cases(suite, topo):
                 "pipeline_rounds","app_window","queue_capacity","admission_operations","client_connections",
                 "keys","write_pct","warmup_seconds","send_lag_us",
                 "duration_seconds","drain_gap_seconds","request_timeout","seed","profile",
-                "client_protocol","key_bytes","value_bytes","binary_batch_target_bytes",*_BYTE_SETTINGS)}))
+                "client_protocol","key_bytes","value_bytes","binary_batch_target_bytes","v16_point_bench",*_BYTE_SETTINGS)}))
     if not out:
         raise ValueError("no compatible cases")
     return out
@@ -171,6 +175,7 @@ def server_env(case):
         ("PEER_BATCH","peer_batch"),("APP_WINDOW","app_window"),("QUEUE_CAPACITY","queue_capacity"),
         ("ADMISSION_OPERATIONS","admission_operations"),("CLIENT_CONNECTIONS","client_connections"),
         ("BATCH_WAIT_US","batch_wait_us"))} | {"RABIA_STATS":"1"}
+    settings["RABIA_V16_POINT_BENCH"] = str(case.get("v16_point_bench", 0))
     settings["RABIA_BATCH_SPREADER"] = str(case.get("batch_spreader", 0))
     settings["RABIA_IDLE_GRACE_US"] = str(case.get("idle_grace_us", 0))
     settings["RABIA_IDLE_PROPOSALS"] = str(case.get("idle_proposals", 1))

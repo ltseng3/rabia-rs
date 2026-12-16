@@ -100,7 +100,7 @@ def check_concurrent_history(connect):
     assert possible({}, history), history
 
 
-def exercise(folder):
+def exercise(folder, ordered=False):
     with ExitStack() as stack:
         holders = [stack.enter_context(socket.socket()) for _ in range(6)]
         for sock in holders:
@@ -113,6 +113,8 @@ def exercise(folder):
     ))
     env = dict(
         os.environ,
+        RABIA_V16_POINT_BENCH=str(int(ordered)),
+        RABIA_BINARY_BATCH_TARGET_BYTES="4096" if ordered else str(256 * 1024),
         RABIA_PIPELINE_LANES="4",
         RABIA_CONSENSUS_WORKERS="2",
         RABIA_CONSENSUS_BATCH="2",
@@ -146,7 +148,7 @@ def exercise(folder):
                 procs.append(subprocess.Popen([SERVER, config, str(i)], env=env, stdout=log, stderr=log))
             with connect(0) as a, connect(1) as b, connect(2) as c:
                 key = b"\x00\xff\xc0\x00\x07"
-                large = bytes(range(256)) * 600
+                large = bytes(range(256)) * (8 if ordered else 600)
                 # Both the operation-count target and the byte target split these
                 # related operations; application order must survive lane routing.
                 assert group(a, put(key, b""), put(key, large), put(key, large + b"x"), get(key)) == [
@@ -173,12 +175,21 @@ def exercise(folder):
                     assert group(c, get(scalar_key)) == [None]
 
                 check_concurrent_history(connect)
-                largest = b"z" * (MAX_BODY - 11)
-                assert group(a, put(b"", largest)) == [None]
-                # One more byte fits the wire body but exceeds the live
-                # admission budget after including the four-byte prefix.
-                assert group(a, put(b"", largest + b"x")) == OVERLOAD
-                assert group(c, get(b"")) == [largest]
+                if ordered:
+                    assert group(a, put(b"max", b"z" * 4096)) == [None]
+                    for invalid in (put(b"", b"x"), put(b"too-large", b"x" * 4097)):
+                        with connect(0) as refused:
+                            body = b"\x02" + put(b"not-admitted", b"x") + invalid
+                            refused.sendall(u32(len(body)) + body)
+                            assert refused.recv(1) == b""
+                    assert group(c, get(b"not-admitted"), get(b"max")) == [None, b"z" * 4096]
+                else:
+                    largest = b"z" * (MAX_BODY - 11)
+                    assert group(a, put(b"", largest)) == [None]
+                    # One more byte fits the wire body but exceeds the live
+                    # admission budget after including the four-byte prefix.
+                    assert group(a, put(b"", largest + b"x")) == OVERLOAD
+                    assert group(c, get(b"")) == [largest]
 
                 with connect(0) as malformed:
                     bad = b"\x02" + put(b"bad-prefix", b"would change state") + b"\x01" + u32(MAX_BODY + 1)
@@ -191,7 +202,7 @@ def exercise(folder):
 
                 procs[2].send_signal(signal.SIGSTOP)
                 paused = procs[2]
-                value = large * 7
+                value = large if ordered else large * 7
                 for i in range(5):
                     assert group(a, put(b"recovered-" + bytes([i]), value + bytes([i]))) == [None]
                 paused.send_signal(signal.SIGCONT)
@@ -199,7 +210,7 @@ def exercise(folder):
                 for i in range(5):
                     assert group(c, get(b"recovered-" + bytes([i]))) == [value + bytes([i])]
                 assert all(proc.poll() is None for proc in procs)
-            print("PASS: binary bounds, ordered split batches, legacy interop, overload, and replica catch-up")
+            print(f"PASS: ordered_point={ordered}: binary bounds, split batches, legacy interop, concurrent history, and replica catch-up")
         except BaseException:
             for path in paths:
                 print(path.name, path.read_text(errors="replace")[-4000:])
@@ -255,4 +266,5 @@ def capacity_boundary(folder):
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as directory:
         exercise(Path(directory))
+        exercise(Path(directory), ordered=True)
         capacity_boundary(Path(directory))
