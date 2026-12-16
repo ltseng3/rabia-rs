@@ -6,6 +6,87 @@ For a distributed run, follow the [CloudLab guide](docs/cloudlab.md). After coll
 
 V8 raised the consensus batch cap to 64 and used peer protocol RB06. The [batching comparison](docs/cloudlab.md#compare-consensus-batches-of-32-and-64) pairs batches of 32 and 64 at each supported test lane count on the same build.
 
+## V15b.1 — non-Copy receipt/selection and verified shared bytes (candidate)
+
+This is the first **partial** V15b migration, based on V15a formatting-fixed
+`71d0624f92a197dca1d7cfdaffaa1680a60a3921`. Both exact-revision
+[Rust](https://github.com/ltseng3/rabia-rs/actions/runs/49700459583) and
+[formal](https://github.com/ltseng3/rabia-rs/actions/runs/49700459489) CI
+passed for that baseline. Three matched CloudLab trials per version
+(4-byte keys/8-byte values) gave mean 2.293M ops/s V14 versus 2.274M V15a
+(-0.82%) and mean trial p99 9.64 versus 12.26 ms (+27%); CPU nearly unchanged.
+The sequential, small-sample trial comparison cannot establish equivalence
+or causation for the tail latency increase.
+
+**Ownership changes in the real executable path.** The sender-indexed
+`SenderRow<T>` no longer requires Copy. Initialize a row with empty entries
+and move the local value into its exact sender cell once. An occupied
+insertion returns the *incoming* value untouched (`Record::Occupied`)
+and leaves the original entry and count unchanged; the actual Collector
+borrows the original to classify exact equality, without cloning either.
+The proof contract still covers exact membership, threshold, first
+receipt, count and non-overwrite. A full or out-of-bounds row retains its
+original behavior. The existing executable ExactEq trait now takes
+references and has no Copy bound; exact mathematical equality remains
+its contract. The actual uniform rule scans references using
+`uniform_ref`, preserving the existing `uniform_ok` contract through
+a projection of the returned borrowed winner. Its existing owned
+wrapper copies only the selected value, for compatibility with the
+current concrete Command. The other rules retain their original
+concrete types and decision semantics. Value/Vote equality borrows
+their contents. No ID-only or hash-only agreement.
+
+**Shared bytes.** The pinned Verus compiler's own rc_arc test demonstrates
+referent-preserving Arc clone (see
+[upstream pinned test](https://github.com/verus-lang/verus/blob/7d829946231d6413a398f6e4160cdfe951261dad/source/rust_verify_test/tests/std.rs)).
+`SharedPayload` wraps Arc<Payload>; its constructor, share,
+immutable access and exact content comparison have executable contracts
+expressed over Seq<u8>. The real peer dispatcher/writer now uses this
+type directly rather than manually sharing Arc<Payload>. No added
+trusted body or new assumption. The standard library Arc model and
+Rust memory safety remain in the TCB, and this is not a whole-runtime
+ownership/refinement proof. Note that arbitrary Vec structural spec
+equality is not assumed equivalent to its contents; the new shared
+payload contract uses the sequence view explicitly.
+
+**Tradeoffs and measurement.** Borrowed receipt classification avoids
+unnecessary large-value copies at the source level, and an owned
+uniform winner is materialized only at return. The initialization
+path now performs one extra indexed write; occupied classification
+reads the stored entry after record. No new allocations per receipt.
+Arc sharing remains one reference count increment per additional
+owner; transport allocation and frame format are unchanged from V15a.
+Compiler optimizations may already remove copies; do not infer a
+speedup from source inspection. Compare with V14 and V15a at identical
+batch sizes and idle/recovery policy; record p50/p99, CPU, learned fraction,
+future buffer occupancy and drops. The tested scalar workload is not
+a large-value benchmark.
+
+**Verification.** Reuse the actual verified row and round rule files,
+not a second consensus implementation. Retain the original 44 proof
+negative controls (adapt the existing duplicate-count anchor to the
+new occupied return), add wrong self sender, overwrite first receipt,
+ignore mixed payload and wrong shared referent mutations. Add Rust
+coverage of non-Copy shared binary entries, conflict and frozen row,
+a non-Copy borrowed uniform selection (ordinary Rust test fixture),
+and content/lifetime checks of SharedPayload. Existing SMT, original
+Coq, Verus, Rust debug/release, formatting, Clippy and TCP gates remain
+mandatory. CI evidence must match this source revision.
+
+**Remaining V15b work.** This increment removes the Copy bound in the
+actual sender row, Collector and uniform selection kernel and proves
+a shared byte owner's logical content preservation. Command/Value/Vote
+are still inline scalar Copy types in production, and the wire and KV
+API are unchanged. This does not yet implement variable-size KV or
+dynamic full consensus batches. Next migrate the concrete command to
+an immutable, complete ordered payload view; generalize the remaining
+vote/candidate rules, logs, ledger/application and runtime ownership
+transfers to that view, prove compatibility with scalar semantics
+and retain original formal baselines. Then introduce binary keys and
+values, explicit canonical bounded codecs and count+byte admission,
+including catch-up and lifetime retention accounting. No new quorum,
+coin, idle, recovery or membership semantics. Keep the roadmap below.
+
 ## V15a — immutable binary payload foundation (experimental, incomplete V15)
 
 V14 performance checkpoint: `199ac463020c12c445bfa92da183d78e7765fa3b` (both

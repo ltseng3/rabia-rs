@@ -6,7 +6,7 @@ verus! {
 
 pub enum Record<T> {
     Inserted,
-    Existing(T),
+    Occupied(T),
     Full,
     OutOfBounds,
 }
@@ -45,7 +45,7 @@ proof fn fill_empty<T>(r:Seq<Option<T>>,i:int,v:T)
     reveal_with_fuel(occupied,2);
 }
 
-impl<T: Copy> SenderRow<T> {
+impl<T> SenderRow<T> {
     pub closed spec fn row(&self) -> Seq<Option<T>> { self.entries@ }
     pub closed spec fn threshold(&self) -> nat { self.q as nat }
     pub closed spec fn count(&self) -> nat { self.filled as nat }
@@ -75,31 +75,38 @@ impl<T: Copy> SenderRow<T> {
         while i<n
             invariant
                 i<=n,own<n,0<q<=n,entries@.len()==i,
-                occupied(entries@)==if own<i {1nat} else {0nat},
-                forall|j:int|0<=j<i ==> #[trigger] entries@[j]
-                    == if j==own {Some(value)} else {None},
+                occupied(entries@)==0,
+                forall|j:int|0<=j<i ==> (#[trigger] entries@[j]).is_none(),
             decreases n-i
         {
             let ghost before=entries@;
-            let item=if i==own {Some(value)} else {None};
-            entries.push(item);
+            entries.push(None);
             proof {
                 assert(entries@.drop_last() =~= before);
-                assert(entries@.last()==item);
+                assert(entries@.last()==None::<T>);
                 reveal_with_fuel(occupied,2);
-                assert forall|j:int|0<=j<i+1 implies #[trigger] entries@[j]
-                    ==if j==own {Some(value)} else {None} by {
+                assert forall|j:int|0<=j<i+1 implies (#[trigger] entries@[j]).is_none() by {
                     if j<i { assert(entries@[j]==before[j]); }
                 }
             }
             i+=1;
         }
+        let ghost before=entries@;
+        proof { fill_empty(before,own as int,value); }
+        entries[own]=Some(value);
+        proof {
+            assert(entries@ =~= before.update(own as int,Some(value)));
+            assert forall|j:int|0<=j<n implies #[trigger] entries@[j]
+                == if j==own {Some(value)} else {None} by {
+                if j!=own { assert(entries@[j]==before[j]); }
+            }
+        }
         Some(Self{entries,filled:1,q})
     }
 
-    /// Record an immutable first message. Existing, full or out-of-bounds
-    /// entries never change the row or its count. Equality classification of
-    /// an existing message is handled by the caller, not by this data structure.
+    /// Record an immutable first message. Occupied returns the incoming
+    /// value (not a clone of the existing entry); the caller borrows the
+    /// existing entry to classify equality. No change on rejected insertions.
     pub fn record(&mut self,sender:usize,value:T) -> (r:Record<T>)
         requires old(self).well_formed()
         ensures
@@ -112,8 +119,9 @@ impl<T: Copy> SenderRow<T> {
                     && old(self).count()<old(self).threshold()
                     && final(self).row()==old(self).row().update(sender as int,Some(value))
                     && final(self).count()==old(self).count()+1,
-                Record::Existing(v) => sender<old(self).row().len()
-                    && old(self).row()[sender as int]==Some(v)
+                Record::Occupied(incoming) => sender<old(self).row().len()
+                    && old(self).row()[sender as int].is_some()
+                    && incoming==value
                     && final(self).row()==old(self).row() && final(self).count()==old(self).count(),
                 Record::Full => sender<old(self).row().len()
                     && old(self).row()[sender as int].is_none()
@@ -126,8 +134,8 @@ impl<T: Copy> SenderRow<T> {
         if sender>=self.entries.len() {
             return Record::OutOfBounds;
         }
-        if let Some(v)=self.entries[sender] {
-            return Record::Existing(v);
+        if self.entries[sender].is_some() {
+            return Record::Occupied(value);
         }
         if self.filled==self.q {
             return Record::Full;
@@ -161,6 +169,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn noncopy_binary_entries_keep_first_receipt() {
+        use crate::payload::SharedPayload;
+
+        let make = |bytes| SharedPayload::from_vec(bytes, 4096).unwrap();
+        let original = make(vec![0, 255, 1, 0]);
+        let mut row = SenderRow::new(3, 2, 0, original.share()).unwrap();
+        let different = make(vec![0, 255, 1, 1]);
+        match row.record(0, different.share()) {
+            Record::Occupied(incoming) => {
+                assert!(incoming.exact_eq(&different));
+                assert!(!incoming.exact_eq(row.entries()[0].as_ref().unwrap()));
+            }
+            _ => panic!("first receipt overwritten"),
+        }
+        assert!(row.entries()[0].as_ref().unwrap().exact_eq(&original));
+        assert!(matches!(
+            row.record(1, make(vec![128; 4096])),
+            Record::Inserted
+        ));
+        assert!(row.ready());
+        assert!(matches!(row.record(2, make(vec![])), Record::Full));
+        assert!(row.entries()[2].is_none());
+    }
+
+    #[test]
     fn first_receipt_is_immutable_and_quorum_is_frozen() {
         for n in 1..=5 {
             for q in 1..=n {
@@ -172,7 +205,10 @@ mod tests {
                         let before = expected[sender];
                         let ready = expected.iter().flatten().count() == q;
                         match row.record(sender, sender as u64) {
-                            Record::Existing(v) => assert_eq!(Some(v), before),
+                            Record::Occupied(v) => {
+                                assert!(before.is_some());
+                                assert_eq!(v, sender as u64);
+                            }
                             Record::Full => assert!(ready && before.is_none()),
                             Record::Inserted => {
                                 assert!(!ready && before.is_none());

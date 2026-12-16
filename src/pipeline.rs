@@ -69,7 +69,7 @@ pub fn is_idle(c:Command,lane:u16)->(r:bool)
             assert(c==marker);
         }
     }
-    c.exact_eq(marker)
+    c.exact_eq(&marker)
 }
 pub fn normalize(v:Value,lane:u16)->(r:Value)
     ensures r==match v {Value::Command(c) if idle_spec(c,lane)=>Value::Empty,_=>v}
@@ -131,7 +131,7 @@ impl Window {
         if slot==u64::MAX || slot-self.next>=self.cells.len() as u64 {return Offer::Outside;}
         let i=(slot%self.cells.len() as u64) as usize;
         if let Some((s,v))=self.cells[i] {
-            if s==slot && v.exact_eq(value) {return Offer::Duplicate;}
+            if s==slot && v.exact_eq(&value) {return Offer::Duplicate;}
             return Offer::Conflict;
         }
         let ghost before=self.contents();

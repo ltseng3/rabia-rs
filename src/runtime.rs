@@ -5,7 +5,7 @@ mod idle_alarm;
 
 use crate::batch::{self, BatchId, DecodedBatch};
 use crate::kv::Store;
-use crate::payload::{Payload, valid_frame_length};
+use crate::payload::{SharedPayload, valid_frame_length};
 use crate::pipeline::{self, Offer, Window};
 use crate::request::{Operation, Request, RequestId, Response};
 use crate::smr::{Event, Limits, OrderEffect, Orderer, PeerMessage, Stats, sample_slot};
@@ -182,7 +182,7 @@ async fn peer_writer(
     c: Arc<Cluster>,
     own: PeerId,
     peer: PeerId,
-    mut rx: mpsc::Receiver<Arc<Payload>>,
+    mut rx: mpsc::Receiver<SharedPayload>,
     batch: usize,
 ) {
     let mut stream = None;
@@ -1175,9 +1175,9 @@ impl Merger {
     }
 }
 fn enqueue(
-    writers: &[Option<mpsc::Sender<Arc<Payload>>>],
+    writers: &[Option<mpsc::Sender<SharedPayload>>],
     peer: PeerId,
-    frame: Arc<Payload>,
+    frame: SharedPayload,
     metrics: &Metrics,
 ) -> io::Result<()> {
     let tx = writers
@@ -1196,7 +1196,7 @@ fn enqueue(
     }
     Ok(())
 }
-type PeerWriters = Vec<Option<mpsc::Sender<Arc<Payload>>>>;
+type PeerWriters = Vec<Option<mpsc::Sender<SharedPayload>>>;
 async fn dispatch(
     mut outgoing: mpsc::Receiver<NetWork>,
     writers: Arc<PeerWriters>,
@@ -1208,14 +1208,13 @@ async fn dispatch(
             NetWork::Broadcast(m) => (None, m),
         };
         let bytes = wire::encode_framed(&message);
-        let frame = Arc::new(
-            Payload::from_vec(bytes, MAX_FRAME + 2).ok_or(invalid("encoded frame length"))?,
-        );
+        let frame =
+            SharedPayload::from_vec(bytes, MAX_FRAME + 2).ok_or(invalid("encoded frame length"))?;
         if let Some(peer) = destination {
             enqueue(&writers, peer, frame, &metrics)?;
         } else {
             for i in 0..writers.len() {
-                enqueue(&writers, PeerId(i as u16), frame.clone(), &metrics)?;
+                enqueue(&writers, PeerId(i as u16), frame.share(), &metrics)?;
             }
         }
     }

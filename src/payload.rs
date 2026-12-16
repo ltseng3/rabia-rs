@@ -1,5 +1,6 @@
 //! V15a: bounded immutable owned bytes, independent of consensus semantics.
 //! The transport shares these through Arc; the verified kernel owns the Vec.
+use std::sync::Arc;
 use vstd::prelude::*;
 
 verus! {
@@ -48,6 +49,47 @@ impl Payload {
         }
         proof { assert(self.view() =~= other.view()); }
         true
+    }
+}
+
+/// Immutable shared owner. The pinned Verus Arc model preserves its referent
+/// across construction and clone; no new trusted specification is needed.
+#[derive(Debug)]
+pub struct SharedPayload {
+    inner: Arc<Payload>,
+}
+
+impl SharedPayload {
+    pub closed spec fn view(&self) -> Seq<u8> { (*self.inner).view() }
+
+    pub fn from_vec(bytes: Vec<u8>, limit: usize) -> (r: Option<Self>)
+        ensures match r {
+            Some(p) => bytes@.len() <= limit && p.view() == bytes@,
+            None => bytes@.len() > limit,
+        }
+    {
+        match Payload::from_vec(bytes, limit) {
+            Some(p) => Some(Self { inner: Arc::new(p) }),
+            None => None,
+        }
+    }
+
+    pub fn share(&self) -> (r: Self)
+        ensures r.view() == self.view()
+    {
+        Self { inner: self.inner.clone() }
+    }
+
+    pub fn as_slice(&self) -> (r: &[u8])
+        ensures r@ == self.view()
+    {
+        self.inner.as_slice()
+    }
+
+    pub fn exact_eq(&self, other: &Self) -> (r: bool)
+        ensures r == (self.view() =~= other.view())
+    {
+        self.inner.exact_eq(&*other.inner)
     }
 }
 
@@ -115,9 +157,13 @@ mod tests {
     #[test]
     fn shared_payload_survives_original_owner() {
         let bytes = vec![0, 255, 128, 0];
-        let owner = std::sync::Arc::new(Payload::from_vec(bytes.clone(), 4).unwrap());
-        let shared = owner.clone();
+        let owner = SharedPayload::from_vec(bytes.clone(), 4).unwrap();
+        let shared = owner.share();
         drop(owner);
         assert_eq!(shared.as_slice(), bytes.as_slice());
+        let other = SharedPayload::from_vec(bytes, 4).unwrap();
+        assert!(shared.exact_eq(&other));
+        let different = SharedPayload::from_vec(vec![0, 255, 128, 1], 4).unwrap();
+        assert!(!shared.exact_eq(&different));
     }
 }

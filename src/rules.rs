@@ -103,6 +103,11 @@ pub open spec fn resolution_ok(s:Seq<Option<Vote>>,q:nat,r:Resolution) -> bool {
 fn same_value(a:Value,b:Value) -> (r:bool)
     ensures r==(a==b)
 {
+    value_eq(&a,&b)
+}
+fn value_eq(a:&Value,b:&Value) -> (r:bool)
+    ensures r==(*a==*b)
+{
     match (a,b) {
         (Value::Empty,Value::Empty) => true,
         (Value::Command(x),Value::Command(y)) => x.exact_eq(y),
@@ -218,9 +223,9 @@ pub fn resolve_votes(votes:&[Option<Vote>],q:usize) -> (r:Resolution)
 
 // Equality on the actual small, inline payloads is verified, rather than
 // delegated to an arbitrary PartialEq implementation.
-pub trait ExactEq: Copy {
-    fn exact_eq(self, other:Self) -> (r:bool)
-        ensures r==(self==other);
+pub trait ExactEq: Sized {
+    fn exact_eq(&self, other:&Self) -> (r:bool)
+        ensures r==(*self==*other);
 }
 fn item_eq(a:Option<BatchItem>,b:Option<BatchItem>)->(r:bool)
     ensures r==(a==b)
@@ -251,7 +256,7 @@ fn tail_eq(a:&[Option<BatchItem>;MAX_BATCH_TAIL],b:&[Option<BatchItem>;MAX_BATCH
     true
 }
 impl ExactEq for Command {
-    fn exact_eq(self,other:Self) -> (r:bool) {
+    fn exact_eq(&self,other:&Self) -> (r:bool) {
         self.client==other.client && self.sequence==other.sequence
         && self.proxy_sequence==other.proxy_sequence && self.proxy==other.proxy
         && self.operation==other.operation && self.key==other.key && self.value==other.value
@@ -259,13 +264,13 @@ impl ExactEq for Command {
     }
 }
 impl ExactEq for Value {
-    fn exact_eq(self,other:Self) -> (r:bool) { same_value(self,other) }
+    fn exact_eq(&self,other:&Self) -> (r:bool) { value_eq(self,other) }
 }
 impl ExactEq for Vote {
-    fn exact_eq(self,other:Self) -> (r:bool) {
+    fn exact_eq(&self,other:&Self) -> (r:bool) {
         match (self,other) {
             (Vote::Unknown,Vote::Unknown) => true,
-            (Vote::Known(a),Vote::Known(b)) => same_value(a,b),
+            (Vote::Known(a),Vote::Known(b)) => value_eq(a,b),
             _ => false,
         }
     }
@@ -306,31 +311,42 @@ proof fn count_prefix<T>(s:Seq<Option<T>>,i:int)
     reveal_with_fuel(received_count,2);
 }
 
+pub open spec fn owned_ref<T>(r:Option<&T>) -> Option<T> {
+    match r {Some(v)=>Some(*v),None=>None}
+}
+pub open spec fn owned_uniform<T>(r:Uniform<&T>) -> Uniform<T> {
+    match r {
+        Uniform::InvalidQuorum=>Uniform::InvalidQuorum,
+        Uniform::Mixed=>Uniform::Mixed,
+        Uniform::Unanimous(v)=>Uniform::Unanimous(*v),
+    }
+}
+
 /// For exactly q distinct sender entries, a q-majority is unanimity.
 /// Invalid cardinality is reported even when the row is mixed.
-pub fn uniform<T: ExactEq>(entries:&[Option<T>],q:usize) -> (r:Uniform<T>)
-    ensures uniform_ok(entries@,q as nat,r)
+pub fn uniform_ref<'a,T: ExactEq>(entries:&'a [Option<T>],q:usize) -> (r:Uniform<&'a T>)
+    ensures uniform_ok(entries@,q as nat,owned_uniform(r))
 {
     let mut i=0usize;
     let mut count=0usize;
-    let mut first:Option<T>=None;
+    let mut first:Option<&T>=None;
     let mut mixed=false;
     proof { reveal(received_count); }
     while i<entries.len()
         invariant i<=entries.len(),count<=i,
             received_count(entries@.take(i as int))==count,
             first.is_some()==(count>0),
-            first.is_some() ==> exists|j:int|0<=j<i && #[trigger] entries@[j]==first,
+            first.is_some() ==> exists|j:int|0<=j<i && #[trigger] entries@[j]==owned_ref(first),
             !mixed ==> forall|j:int|0<=j<i && (#[trigger] entries@[j]).is_some()
-                ==> entries@[j]==first,
+                ==> entries@[j]==owned_ref(first),
             mixed ==> exists|j:int,k:int|0<=j<i && 0<=k<i
                 && (#[trigger] entries@[j]).is_some() && (#[trigger] entries@[k]).is_some()
                 && entries@[j]!=entries@[k],
         decreases entries.len()-i
     {
-        let ghost old_first=first;
+        let ghost old_first=owned_ref(first);
         let ghost old_mixed=mixed;
-        let e=entries[i];
+        let e=&entries[i];
         if let Some(value)=e {
             count+=1;
             if let Some(previous)=first {
@@ -338,8 +354,8 @@ pub fn uniform<T: ExactEq>(entries:&[Option<T>],q:usize) -> (r:Uniform<T>)
                     mixed=true;
                     proof {
                         let j=choose|j:int|0<=j<i && #[trigger] entries@[j]==old_first;
-                        assert(entries@[i as int]==Some(value));
-                        assert(entries@[j]==Some(previous));
+                        assert(entries@[i as int]==Some(*value));
+                        assert(entries@[j]==Some(*previous));
                         assert(exists|j:int,k:int|0<=j<i+1 && 0<=k<i+1
                             && (#[trigger] entries@[j]).is_some() && (#[trigger] entries@[k]).is_some()
                             && entries@[j]!=entries@[k]);
@@ -354,22 +370,22 @@ pub fn uniform<T: ExactEq>(entries:&[Option<T>],q:usize) -> (r:Uniform<T>)
             if first.is_some() {
                 if old_first.is_some() {
                     let j=choose|j:int|0<=j<i && #[trigger] entries@[j]==old_first;
-                    assert(first==old_first);
-                    assert(0<=j<i+1 && entries@[j]==first);
+                    assert(owned_ref(first)==old_first);
+                    assert(0<=j<i+1 && entries@[j]==owned_ref(first));
                 } else {
-                    assert(entries@[i as int]==first);
+                    assert(entries@[i as int]==owned_ref(first));
                 }
-                assert(exists|j:int|0<=j<i+1 && #[trigger] entries@[j]==first);
+                assert(exists|j:int|0<=j<i+1 && #[trigger] entries@[j]==owned_ref(first));
             }
             if !mixed {
                 assert forall|j:int|0<=j<i+1 && (#[trigger] entries@[j]).is_some()
-                    implies entries@[j]==first by {
-                    if j==i { assert(entries@[j]==e); }
+                    implies entries@[j]==owned_ref(first) by {
+                    if j==i { assert(entries@[j]==*e); }
                     else {
                         assert(!old_mixed);
                         assert(entries@[j]==old_first);
                         assert(old_first.is_some());
-                        assert(first==old_first);
+                        assert(owned_ref(first)==old_first);
                     }
                 }
             } else if old_mixed {
@@ -392,8 +408,8 @@ pub fn uniform<T: ExactEq>(entries:&[Option<T>],q:usize) -> (r:Uniform<T>)
     }
     match first {
         Some(v) => {
-            assert(present_value(entries@,v));
-            assert(all_equal(entries@,Some(v)));
+            assert(present_value(entries@,*v));
+            assert(all_equal(entries@,Some(*v)));
             Uniform::Unanimous(v)
         }
         None => {
@@ -401,6 +417,17 @@ pub fn uniform<T: ExactEq>(entries:&[Option<T>],q:usize) -> (r:Uniform<T>)
             assert(false);
             Uniform::InvalidQuorum
         }
+    }
+}
+
+/// Compatibility wrapper: only the unanimous winner is copied.
+pub fn uniform<T: ExactEq + Copy>(entries:&[Option<T>],q:usize) -> (r:Uniform<T>)
+    ensures uniform_ok(entries@,q as nat,r)
+{
+    match uniform_ref(entries,q) {
+        Uniform::InvalidQuorum=>Uniform::InvalidQuorum,
+        Uniform::Mixed=>Uniform::Mixed,
+        Uniform::Unanimous(v)=>Uniform::Unanimous(*v),
     }
 }
 
@@ -443,7 +470,7 @@ pub fn find_candidate(states:&[Option<Value>]) -> (r:Candidate)
         let e=states[i];
         if let Some(Value::Command(value))=e {
             if let Some(previous)=candidate {
-                if !previous.exact_eq(value) {
+                if !previous.exact_eq(&value) {
                     proof {
                         let j=choose|j:int|0<=j<i && #[trigger] command_of(states@[j])==old_candidate;
                         assert(command_of(states@[i as int])==Some(value));
@@ -540,6 +567,26 @@ pub fn resolve_states(states:&[Option<Value>],q:usize) -> (r:StateResolution)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn borrowed_uniform_accepts_noncopy_values() {
+        #[derive(Debug, Eq, PartialEq)]
+        struct Owned(Vec<u8>);
+        impl ExactEq for Owned {
+            fn exact_eq(&self, other: &Self) -> bool {
+                self.0 == other.0
+            }
+        }
+
+        let row = [Some(Owned(vec![0, 255])), None, Some(Owned(vec![0, 255]))];
+        assert_eq!(
+            uniform_ref(&row, 2),
+            Uniform::Unanimous(row[0].as_ref().unwrap())
+        );
+        assert_eq!(uniform_ref(&row, 3), Uniform::InvalidQuorum);
+        let mixed = [Some(Owned(vec![0, 255])), Some(Owned(vec![0, 254]))];
+        assert_eq!(uniform_ref(&mixed, 2), Uniform::Mixed);
+    }
 
     // Independent small-domain oracle: a row is an array indexed by sender.
     // In addition to valid quorums, exercise incomplete and contradictory rows.

@@ -36,7 +36,7 @@ impl SparseDecisions {
     {
         if slot>=self.capacity {return Learn::Outside;}
         if let Some(v)=self.entries.get(&slot) {
-            if v.exact_eq(value) {return Learn::Duplicate;}
+            if v.exact_eq(&value) {return Learn::Duplicate;}
             return Learn::Conflict;
         }
         let ghost before=self.contents();

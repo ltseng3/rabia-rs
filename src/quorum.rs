@@ -18,8 +18,16 @@ impl<T: ExactEq> Collector<T> {
     pub(crate) fn insert(&mut self, sender: PeerId, value: T) -> Result<bool, Error> {
         match self.row.record(usize::from(sender.0), value) {
             Record::Inserted => Ok(true),
-            Record::Existing(old) if old.exact_eq(value) => Ok(false),
-            Record::Existing(_) => Err(Error::ConflictingDuplicate { sender }),
+            Record::Occupied(incoming) => {
+                let old = self.row.entries()[usize::from(sender.0)]
+                    .as_ref()
+                    .ok_or(Error::InvalidQuorum)?;
+                if old.exact_eq(&incoming) {
+                    Ok(false)
+                } else {
+                    Err(Error::ConflictingDuplicate { sender })
+                }
+            }
             Record::Full | Record::OutOfBounds => Err(Error::InvalidQuorum),
         }
     }
