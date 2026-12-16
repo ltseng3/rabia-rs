@@ -324,7 +324,7 @@ pub open spec fn owned_uniform<T>(r:Uniform<&T>) -> Uniform<T> {
 
 /// For exactly q distinct sender entries, a q-majority is unanimity.
 /// Invalid cardinality is reported even when the row is mixed.
-pub fn uniform_ref<'a,T: ExactEq>(entries:&'a [Option<T>],q:usize) -> (r:Uniform<&'a T>)
+pub fn uniform_ref<T: ExactEq>(entries:&[Option<T>],q:usize) -> (r:Uniform<&T>)
     ensures uniform_ok(entries@,q as nat,owned_uniform(r))
 {
     let mut i=0usize;

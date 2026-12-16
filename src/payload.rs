@@ -68,10 +68,10 @@ impl SharedPayload {
             None => bytes@.len() > limit,
         }
     {
-        match Payload::from_vec(bytes, limit) {
-            Some(p) => Some(Self { inner: Arc::new(p) }),
-            None => None,
+        if let Some(p) = Payload::from_vec(bytes, limit) {
+            return Some(Self { inner: Arc::new(p) });
         }
+        None
     }
 
     pub fn share(&self) -> (r: Self)
@@ -89,7 +89,7 @@ impl SharedPayload {
     pub fn exact_eq(&self, other: &Self) -> (r: bool)
         ensures r == (self.view() =~= other.view())
     {
-        self.inner.exact_eq(&*other.inner)
+        self.inner.exact_eq(&other.inner)
     }
 }
 
