@@ -54,6 +54,7 @@ pub fn scan(map: &mut BTreeMap<u64, u64>, lo: u64, hi: u64)
             invariant
                 cursor@.wf(),
                 cursor@.map == original,
+                after_borrow(map)@ == cursor.final_map(),
                 cursor@.keys == keys,
                 0 <= start <= cursor@.position <= keys.len(),
                 keys.to_set() == original.dom(),
@@ -61,7 +62,6 @@ pub fn scan(map: &mut BTreeMap<u64, u64>, lo: u64, hi: u64)
                 forall|i: int| start <= i < keys.len() ==> lo <= keys[i],
                 forall|i: int, j: int| 0 <= i < j < keys.len()
                     ==> keys[i] < keys[j],
-                out@.len() == cursor@.position - start,
                 forall|i: int| 0 <= i < out@.len() ==> {
                     let item = #[trigger] out@[i];
                     &&& item.0 == keys[start + i]
@@ -69,6 +69,13 @@ pub fn scan(map: &mut BTreeMap<u64, u64>, lo: u64, hi: u64)
                     &&& original.contains_key(item.0)
                     &&& original[item.0] == item.1
                 },
+            invariant_except_break
+                out@.len() == cursor@.position - start,
+            ensures
+                forall|k: u64| original.contains_key(k) && in_range(k, lo, hi)
+                    ==> out@.contains((k, original[k])),
+                forall|i: int, j: int| 0 <= i < j < out@.len()
+                    ==> (#[trigger] out@[i]).0 < (#[trigger] out@[j]).0,
             decreases keys.len() - cursor@.position,
         {
             let ghost pos = cursor@.position;
@@ -122,7 +129,13 @@ pub fn scan(map: &mut BTreeMap<u64, u64>, lo: u64, hi: u64)
                 }
             }
         }
+        proof {
+            assert(has_resolved(cursor));
+            assert(cursor.final_map() == cursor@.map);
+            assert(after_borrow(map)@ == original);
+        }
     }
+    assert(map@ == original);
     out
 }
 }

@@ -28,6 +28,18 @@ probe() {
 : > "$OUT/summary.txt"
 probe primitive_verus "$VERUS" --no-cheating --crate-type=lib experiments/cursor-spike/control.rs
 probe range_verus "$VERUS" --no-cheating --crate-type=lib experiments/cursor-spike/range.rs
+# Negative control only meaningful after the positive proof succeeds.
+if [[ $(cat "$OUT/range_verus.exit") == 0 ]]; then
+    python3 - "$OUT/range_mutant.rs" <<'PY'
+from pathlib import Path
+import sys
+source = Path("experiments/cursor-spike/range.rs").read_text()
+old = "if key >= hi {"
+assert source.count(old) == 1
+Path(sys.argv[1]).write_text(source.replace(old, "if key > hi {"))
+PY
+    probe range_mutation "$VERUS" --no-cheating --crate-type=lib "$OUT/range_mutant.rs"
+fi
 # Use the exact same sources, original lockfile and dependency declarations.
 # Separate temporary crates; never change the production pin.
 probe install_nightly rustup toolchain install "$NIGHTLY" --profile minimal

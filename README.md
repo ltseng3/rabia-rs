@@ -32,7 +32,25 @@ ghost mode; try an explicit unconditional feature declaration in these
 isolated files, not a production toolchain change. First-run raw evidence:
 [artifact 17024580587](https://github.com/ltseng3/rabia-rs/actions/runs/49849636690/artifacts/17024580587)
 (SHA-256 `4948ed6bf79c2c3209a4e2bef81f0e1edd3cd6b342aa46bbdaccc85643a0eddc`).
-Do not count feature errors as proof results. Byte ordering
+Do not count feature errors as proof results.
+
+Second run at `297cb169a2dd9adfdc9a236f30c6ee0e45820290`:
+[CI 49850001240](https://github.com/ltseng3/rabia-rs/actions/runs/49850001240).
+With the unconditional feature flag, pinned Verus control and control
+--compile both passed (1 verified / 0 errors). The arbitrary u64 bounded
+scan reached actual proof checking but failed map-frame, completeness,
+and loop-break invariant obligations (0 verified / 2 errors; 3 diagnostics).
+All nightly execution tests passed again. Raw evidence:
+[artifact 17024437873](https://github.com/ltseng3/rabia-rs/actions/runs/49850001240/artifacts/17024437873),
+SHA-256 `5e7a6e4d511571c00c2e51455c5446d8df22e2d06d5777bee1e1693db5fc63be`.
+The next probe preserves the exact executable scan and strengthens loop
+proof annotations: keep the after-borrow relation, specify exit completeness
+and order, and distinguish the number of consumed entries from the number
+emitted at an upper-bound break. An exclusive-upper-bound mutation is
+attempted only if the positive scan proves. The pinned verifier and nightly
+have different compiler/standard-library source revisions; source-level
+build success alone does not establish that the same std implementation
+was used. Byte ordering
 laws, byte-key refinement, real negative proof controls and independent
 review remain required before a V16b representation decision.
 
