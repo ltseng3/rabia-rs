@@ -155,6 +155,14 @@ CASES=[
      "if counter < 0 { return None; }", "if counter < -1 { return None; }"),
     ("v16_counter_fails_to_increment", "v16_limits.rs",
      "counter.checked_add(1)", "counter.checked_add(0)"),
+    ("application_slot_accepts_gap", "application_slot.rs",
+     "if slot != next || slot >= GLOBAL_LOG_LIMIT {", "if slot >= GLOBAL_LOG_LIMIT {"),
+    ("application_slot_accepts_limit", "application_slot.rs",
+     "if slot != next || slot >= GLOBAL_LOG_LIMIT {", "if slot != next || slot > GLOBAL_LOG_LIMIT {"),
+    ("application_slot_ignores_batch_kind", "application_slot.rs",
+     "if has_batch == empty {", "if false {"),
+    ("application_slot_advances_twice", "application_slot.rs",
+     "Ok(slot + 1)", "Ok(slot + 2)"),
 
 ]
 
@@ -166,7 +174,7 @@ def main():
             p=pathlib.Path(td)
             for src in ("weak_mvc.rs","operational.rs","value_carrying.rs","v16_application_model.rs"):
                 shutil.copyfile(ROOT/"spec"/src,p/src)
-            for src in ("rules.rs","sender_row.rs","kv.rs","ledger.rs","batch_apply.rs","decided_log.rs","pipeline.rs","sparse_decisions.rs","payload.rs","binary_store.rs","v16_limits.rs"):
+            for src in ("rules.rs","sender_row.rs","kv.rs","ledger.rs","batch_apply.rs","decided_log.rs","pipeline.rs","sparse_decisions.rs","payload.rs","binary_store.rs","v16_limits.rs","application_slot.rs"):
                 shutil.copyfile(ROOT/"src"/src,p/src)
             target=p/file
             s=target.read_text()
@@ -175,7 +183,7 @@ def main():
             target.write_text(s.replace(old,new))
             command=[VERUS,"--no-cheating"]
             entry=file
-            if file in ("rules.rs","sender_row.rs","kv.rs","payload.rs","v16_limits.rs"):
+            if file in ("rules.rs","sender_row.rs","kv.rs","payload.rs","v16_limits.rs","application_slot.rs"):
                 command.append("--crate-type=lib")
             if file=="binary_store.rs":
                 entry="binary_store_entry.rs"

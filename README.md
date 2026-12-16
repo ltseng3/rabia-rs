@@ -100,7 +100,7 @@ gateway. The original Coq reproduction was not rerun locally. The
 parent checkpoint has [green Rust CI](https://github.com/ltseng3/rabia-rs/actions/runs/49850951804)
 and [green formal CI](https://github.com/ltseng3/rabia-rs/actions/runs/49850951926).
 
-| Checked source | SHA-256 |
+| Isolated checkpoint source | SHA-256 |
 |---|---|
 | `src/v16_application.rs` | `855ad22185b5acbd464c1d717ba45ec4aeffc66848947da5a57e27b538ad59d0` |
 | `src/v16_limits.rs` | `1d51df65680dd3223f455b0363a0400d58700a18aa2a2d31489482ca4aa3feb5` |
@@ -170,6 +170,120 @@ CloudLab reservation has a different node mapping. A completed run writes a
 bundle, SHA-256, and (for a network sweep) an `scp` command under
 `results/v16b-quick-*`. The bundle preserves the revision list, topology,
 kernel output, and per-arm summaries and logs.
+
+#### CloudLab results for the isolated checkpoint
+
+The supplied stdout records the APT5 controller run `v16b-quick-l0yvbfov`
+against V15b.6 `b0b058dc8ae3227ba235836b41edb1a4f4905053` and V16b
+`8832c4920ca429d1072e858c02451e2c2cbefa07`. Each arm ran three sequential
+10-second closed-loop trials with three replicas, two client hosts,
+16 lanes, four consensus workers, 128 operations per consensus batch,
+64 per transport group, 250 clients, a 500 µs batch wait, and 1 s recovery.
+The workload used the scalar TCP protocol and the existing serving store
+in both arms. The trial percentiles pool clients within each trial.
+
+| Arm | Trial | Ops/s | p50 ms | p95 ms | p99 ms | Late | Rejected |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| V15b.6 | 1 | 2,234,025.20 | 4.60 | 10.08 | 101.64 | 15,652 | 0 |
+| V15b.6 | 2 | 2,203,779.20 | 4.62 | 8.17 | 96.23 | 15,776 | 0 |
+| V15b.6 | 3 | 2,221,495.70 | 4.67 | 9.20 | 87.55 | 15,635 | 0 |
+| V16b | 1 | 2,241,106.90 | 4.75 | 14.72 | 71.30 | 15,811 | 0 |
+| V16b | 2 | 2,253,197.30 | 4.75 | 7.66 | 100.93 | 15,675 | 0 |
+| V16b | 3 | 2,206,352.40 | 4.66 | 14.01 | 67.94 | 15,836 | 0 |
+
+All six trials passed. Means were 2,219,766.70 and 2,233,552.20 ops/s
+(+0.62%). Mean trial p95 rose from 9.15 to 12.13 ms (+32.6%) and mean
+trial p99 fell from 95.14 to 80.06 ms (−15.9%). Late counts were 47,063
+and 47,322. Peak sampled peer queue bytes reached the 64 MiB cap on
+both arms. Cumulative per-trial byte drops ranged from 40,754 to 49,495
+on V15b.6 and from 9,891 to 130,738 on V16b. The variation and the small,
+sequential sample leave the latency movement unexplained. These runs
+establish the prior serving baseline and supply no network measurement
+of the ordered store.
+
+The controller passed the four isolated Rust kernel tests. Kernel timing
+uses the warm, repeated reads described above, in median ns per call.
+
+| Operation | 1,024 live keys | 131,072 live keys |
+|---|---:|---:|
+| Exact key | 198.1 | 337.8 |
+| One matching key, limit 1 | 238.2 | 383.7 |
+| 256 matching keys, limit 1 | 1,956.5 | 2,065.2 |
+| 256 matching keys, count only | 1,891.1 | 2,000.1 |
+
+The supplied stdout has SHA-256
+`fe7874e9d3a9ee35b43bbfab953a64bf4e46d7fb8d029793ee4845d5947cee9d`.
+It reports `bundle.tar.gz` SHA-256
+`57de084e495e3b76e06a1c7bf43f176dd03b0036208b222a74c7ee7abb055dd3`.
+The archive bytes were not available for independent inspection.
+
+#### Ordered-apply integration
+
+`src/application_order.rs` extracts the serving owner's contiguous slot
+cursor and batch-ID replay set. `src/runtime.rs` uses that shared code,
+keeps dispatch to the existing store, and still publishes progress after
+execution and sends results only to the originating peer and incarnation.
+`src/application_slot.rs` contains the executable slot checks used by both
+paths. These checks require the next contiguous slot below the existing
+global limit and a batch identity exactly when the decision carries
+operations. Slot errors precede batch-kind errors.
+
+`OrderedApplication` in `src/v16_application.rs` uses the same gate for
+already ordered, normalized V16b operations. It consumes empty and
+replayed slots without executing operations. For a new batch it returns
+one position-aligned result per operation, including application errors,
+and includes the batch identity for reply routing. It takes a complete
+borrowed slice and rejects batches above the existing 128-operation cap
+before advancing the cursor. A rejected operation within an accepted
+batch preserves the keyspace and still occupies its reply position.
+Later operations in that batch execute in order. Batch identity includes
+the proxy, process incarnation, and sequence. As in the serving path,
+the ordering layer must establish immutable content under that identity.
+Replay suppression uses the identity and relies on the orderer's existing
+conflicting-command checks. Per-operation accounting applies to each
+retained result. An aggregate live-reply byte policy is still required
+before serving these results over TCP.
+
+`examples/v16b_oracle.rs` now runs each normalized differential operation
+through the ordered entry in its own installed slot. The new mixed-batch
+tests cover empty and replayed slots, different incarnations, gaps,
+wrong batch kinds, the batch size cap, and a rejected DeleteRange followed
+by a read in the same batch. The shared gate retains one identity per
+accepted nonempty batch under the existing slot bound and uses one set
+insertion on first application. The original CloudLab run predates this
+refactor, so its measurements provide the baseline for a future rerun.
+
+Local integration verification used the same pinned Rust, Verus, and etcd
+versions listed above. `cargo test --locked --all-targets` passed 101
+tests in debug and with `--release`. The separate ignored index-growth
+test, rustfmt, Clippy with warnings denied, and the TCP, binary,
+persistent, pipeline, recovery, and admission smoke checks passed.
+The Python test suite passed 68 tests. `checks/run_smt.sh` matched all 15
+parametric and 11 history outcomes before and after the change. The
+ordered oracle matched 28 etcd cases and all 27 applicable Rust cases.
+
+Pinned `verus --no-cheating --crate-type=lib src/application_slot.rs`
+reported 3 verified and 0 errors. The proof covers acceptance, exact
+cursor arithmetic, the exclusive slot limit, and error priority. All 70
+Verus mutation controls were rejected by `checks/check_verus_mutations.py`.
+Each of the four new controls produced 2 verified and 1 proof error for
+admitting a gap, admitting the slot cap, ignoring batch kind, or advancing
+twice. The accounting helpers, abstract V16a model, and existing binary
+store also passed their pinned Verus checks. Executable replay tracking
+and reply composition are exercised by Rust tests. The pinned index
+probe again rejected stable `BTreeMap::range` before proof checking.
+
+| Integration source | SHA-256 |
+|---|---|
+| `src/application_order.rs` | `6b1d29c4db95a41e36b46c6b2cfc54e18eaafcc0f7c41a195e497b6b02825978` |
+| `src/application_slot.rs` | `28fe9312fa52709b2ca068ade7e33d4511d216c8f3291574525c9b31ef07c4a0` |
+| `src/v16_application.rs` | `88ec2250b2ade07409f8a1e6d3e5416a2f1f9b329444b952e20fa6166b7a9aea` |
+| `src/runtime.rs` | `92aa56faf080d49e44a6167fd3a7f3a68a3244b0fcd155f290b2ba7e61604107` |
+| `examples/v16b_oracle.rs` | `a08d8197787e8741c058d6d83c5794e62037f5442769b024f0fe6d6233a8525a` |
+
+The typed result path has no native wire command, admission policy, or
+TCP reply mapping yet. Serving activation is gated on the byte-index
+proof below.
 
 ### Production proof gate
 

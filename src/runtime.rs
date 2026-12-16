@@ -5,6 +5,8 @@ mod binary_reply;
 mod idle_alarm;
 mod peer_queue;
 
+use crate::application_order::{ApplicationOrder, Install};
+use crate::application_slot::{GLOBAL_LOG_LIMIT, SlotError};
 use crate::batch::{self, BatchId, DecodedBatch};
 use crate::binary::{self, ApplicationStore, AppliedValue};
 use crate::byte_pool::{BODY_OVERHEAD, BytePool};
@@ -17,7 +19,7 @@ use crate::{Config, PeerId, Slot, Value};
 use idle_alarm::{IdleAlarm, IdleTimers};
 use peer_queue::{QueueCredit, QueueStats};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     fmt::Write as _,
     io::{self, IoSlice, Read as _},
     net::SocketAddr,
@@ -745,11 +747,7 @@ impl Origin {
     }
 
     fn batch(self, sequence: u64) -> BatchId {
-        BatchId {
-            sequence,
-            proxy: self.peer.0,
-            incarnation: self.incarnation,
-        }
+        BatchId::new(self.peer, self.incarnation, sequence)
     }
 }
 
@@ -760,8 +758,7 @@ fn application_loop(
     origin: Origin,
 ) -> io::Result<()> {
     let mut store = ApplicationStore::default();
-    let mut applied_batches = BTreeSet::new();
-    let mut next = 0;
+    let mut order = ApplicationOrder::default();
     let mut executed = 0;
     while let Some(AppWork {
         slot,
@@ -771,19 +768,21 @@ fn application_loop(
     }) = rx.blocking_recv()
     {
         metrics.observe(Handoff::Apply, queued);
-        if slot.0 != next || slot.0 >= GLOBAL_LOG_LIMIT {
-            return Err(invalid("application slot out of order"));
-        }
-        if batch.is_none() != requests.is_empty() {
-            return Err(invalid(
-                "application batch identity disagrees with slot kind",
-            ));
-        }
         // A repeated decision still consumes its global slot. Only the first
         // occurrence can execute or deliver results to the origin.
-        let mut result = None;
-        if let Some(batch) = batch {
-            if applied_batches.insert(batch) {
+        let result = match order.install(slot, batch, requests.is_empty()) {
+            Err(SlotError::OutOfOrder) => return Err(invalid("application slot out of order")),
+            Err(SlotError::BatchKind) => {
+                return Err(invalid(
+                    "application batch identity disagrees with slot kind",
+                ));
+            }
+            Ok(Install::Empty) => None,
+            Ok(Install::Replay) => {
+                metrics.batch_replays.fetch_add(1, Ordering::Relaxed);
+                None
+            }
+            Ok(Install::Execute(batch)) => {
                 let local = batch == origin.batch(batch.sequence);
                 let mut replies = Vec::with_capacity(if local { requests.len() } else { 0 });
                 let mut reply = |response| {
@@ -799,20 +798,15 @@ fn application_loop(
                         }
                     }
                 }
-                if local {
-                    result = Some(ReplyWork::Applied {
-                        batch,
-                        replies,
-                        queued: metrics.stamp(),
-                    });
-                }
                 executed += requests.len() as u64;
-            } else {
-                metrics.batch_replays.fetch_add(1, Ordering::Relaxed);
+                local.then(|| ReplyWork::Applied {
+                    batch,
+                    replies,
+                    queued: metrics.stamp(),
+                })
             }
-        }
-        next += 1;
-        metrics.applied.store(next, Ordering::Relaxed);
+        };
+        metrics.applied.store(order.next(), Ordering::Relaxed);
         metrics.executed.store(executed, Ordering::Relaxed);
         if let Some(result) = result {
             reply.blocking_send(result).map_err(io::Error::other)?;
@@ -874,7 +868,6 @@ struct Progress {
     merged: AtomicU64,
     demand: AtomicU64,
 }
-const GLOBAL_LOG_LIMIT: u64 = 1_000_000;
 fn lane_count_before(end: u64, lane: u16, lanes: u16) -> u64 {
     if end <= lane as u64 {
         0

@@ -23,15 +23,24 @@ pub struct BatchId {
 }
 
 impl BatchId {
-    pub(crate) fn of(command: &Command) -> Self {
+    /// Identity assigned to an immutable batch by its origin.
+    pub fn new(proxy: PeerId, incarnation: RequestId, sequence: u64) -> Self {
         Self {
-            sequence: command.proxy_sequence,
-            proxy: command.proxy,
-            incarnation: RequestId {
+            sequence,
+            proxy: proxy.0,
+            incarnation,
+        }
+    }
+
+    pub(crate) fn of(command: &Command) -> Self {
+        Self::new(
+            PeerId(command.proxy),
+            RequestId {
                 client: command.client,
                 sequence: command.sequence,
             },
-        }
+            command.proxy_sequence,
+        )
     }
 }
 

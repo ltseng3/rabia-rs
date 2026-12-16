@@ -1,8 +1,12 @@
 //! Experimental sequential current-state application for normalized byte operations.
 //! The server does not dispatch commands to this module.
 
+use crate::application_order::{ApplicationOrder, Install};
+pub use crate::application_slot::SlotError;
+use crate::batch::BatchId;
 use crate::payload::SharedPayload;
 use crate::v16_limits::{charge_entry, next_counter};
+use crate::{MAX_BATCH, Slot};
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::ops::Bound::{Excluded, Included, Unbounded};
@@ -143,6 +147,76 @@ pub struct Application {
     limits: Limits,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum InstallError {
+    Slot(SlotError),
+    BatchTooLarge,
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub enum Installed {
+    Empty,
+    Replay,
+    Applied {
+        batch: BatchId,
+        results: Vec<Result<Applied, Error>>,
+    },
+}
+
+/// Applies normalized operations at the global ordered application boundary.
+pub struct OrderedApplication {
+    application: Application,
+    order: ApplicationOrder,
+}
+
+impl OrderedApplication {
+    pub fn new(limits: Limits) -> Self {
+        Self {
+            application: Application::new(limits),
+            order: ApplicationOrder::default(),
+        }
+    }
+
+    pub fn next_slot(&self) -> Slot {
+        Slot(self.order.next())
+    }
+
+    pub fn revision(&self) -> i64 {
+        self.application.revision()
+    }
+
+    /// Install a decision whose provenance and immutable batch identity were
+    /// validated by the ordering layer. Empty and replayed slots advance
+    /// the cursor without executing operations or generating reply entries.
+    /// Each operation in a new batch occupies its original reply position,
+    /// including operations rejected by the application.
+    pub fn install(
+        &mut self,
+        slot: Slot,
+        batch: Option<BatchId>,
+        operations: &[Operation<'_>],
+    ) -> Result<Installed, InstallError> {
+        if operations.len() > MAX_BATCH {
+            return Err(InstallError::BatchTooLarge);
+        }
+        match self
+            .order
+            .install(slot, batch, operations.is_empty())
+            .map_err(InstallError::Slot)?
+        {
+            Install::Empty => Ok(Installed::Empty),
+            Install::Replay => Ok(Installed::Replay),
+            Install::Execute(batch) => Ok(Installed::Applied {
+                batch,
+                results: operations
+                    .iter()
+                    .map(|op| self.application.execute(op))
+                    .collect(),
+            }),
+        }
+    }
+}
+
 impl Application {
     pub fn new(limits: Limits) -> Self {
         Self {
@@ -159,19 +233,23 @@ impl Application {
     /// Execute one already ordered, normalized operation. Errors leave the
     /// map and revision intact and produce no changes.
     pub fn apply(&mut self, operation: Operation<'_>) -> Result<Applied, Error> {
+        self.execute(&operation)
+    }
+
+    fn execute(&mut self, operation: &Operation<'_>) -> Result<Applied, Error> {
         match operation {
             Operation::Range {
                 span,
                 limit,
                 keys_only,
                 count_only,
-            } => self.range(&span, limit, keys_only, count_only),
+            } => self.range(span, *limit, *keys_only, *count_only),
             Operation::Put {
                 key,
                 value,
                 prev_kv,
-            } => self.put(key, value, prev_kv),
-            Operation::DeleteRange { span, prev_kv } => self.delete_range(&span, prev_kv),
+            } => self.put(key, value, *prev_kv),
+            Operation::DeleteRange { span, prev_kv } => self.delete_range(span, *prev_kv),
         }
     }
 
@@ -361,6 +439,8 @@ impl Application {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::PeerId;
+    use crate::kv::RequestId;
 
     const LIMITS: Limits = Limits {
         scan_entries: 16,
@@ -368,6 +448,135 @@ mod tests {
         response_bytes: 4096,
         change_bytes: 4096,
     };
+
+    fn batch(sequence: u64, incarnation: u64) -> BatchId {
+        BatchId::new(
+            PeerId(0),
+            RequestId {
+                client: incarnation,
+                sequence: 0,
+            },
+            sequence,
+        )
+    }
+
+    #[test]
+    fn ordered_install_preserves_positions_and_suppresses_replays() {
+        let mut app = OrderedApplication::new(Limits {
+            delete_entries: 1,
+            ..LIMITS
+        });
+        let value = SharedPayload::from_vec(vec![9], 1).unwrap();
+        let id = batch(1, 1);
+        let operations = || {
+            [
+                Operation::Put {
+                    key: b"a",
+                    value: &value,
+                    prev_kv: true,
+                },
+                Operation::Put {
+                    key: b"b",
+                    value: &value,
+                    prev_kv: true,
+                },
+                Operation::DeleteRange {
+                    span: Span::From(b"a"),
+                    prev_kv: true,
+                },
+                Operation::Range {
+                    span: Span::From(b"a"),
+                    limit: 1,
+                    keys_only: true,
+                    count_only: false,
+                },
+            ]
+        };
+        assert_eq!(app.install(Slot(0), None, &[]), Ok(Installed::Empty));
+        let Installed::Applied {
+            batch: applied,
+            results,
+        } = app.install(Slot(1), Some(id), &operations()).unwrap()
+        else {
+            panic!("expected a first application");
+        };
+        assert_eq!(applied, id);
+        assert_eq!(results.len(), 4);
+        assert_eq!(results[0].as_ref().unwrap().revision, 2);
+        assert_eq!(results[1].as_ref().unwrap().revision, 3);
+        assert_eq!(results[2], Err(Error::DeleteLimit));
+        let read = results[3].as_ref().unwrap();
+        assert_eq!(read.revision, 3);
+        let Response::Range {
+            entries,
+            count,
+            more,
+        } = &read.response
+        else {
+            panic!()
+        };
+        assert_eq!(
+            (*count, *more, entries[0].key.as_ref()),
+            (2, true, b"a".as_slice())
+        );
+        assert_eq!(
+            app.install(Slot(2), Some(id), &operations()),
+            Ok(Installed::Replay)
+        );
+        assert_eq!(app.revision(), 3);
+        let put = Operation::Put {
+            key: b"a",
+            value: &value,
+            prev_kv: false,
+        };
+        assert!(matches!(
+            app.install(Slot(3), Some(batch(1, 2)), &[put]),
+            Ok(Installed::Applied { .. })
+        ));
+        assert_eq!(app.revision(), 4);
+        assert_eq!(app.next_slot(), Slot(4));
+    }
+
+    #[test]
+    fn ordered_install_rejects_invalid_envelopes_before_application() {
+        let mut app = OrderedApplication::new(LIMITS);
+        let id = batch(0, 1);
+        let value = SharedPayload::from_vec(vec![7], 1).unwrap();
+        let put = || Operation::Put {
+            key: b"a",
+            value: &value,
+            prev_kv: false,
+        };
+        assert_eq!(
+            app.install(Slot(1), Some(id), &[put()]),
+            Err(InstallError::Slot(SlotError::OutOfOrder))
+        );
+        assert_eq!(
+            app.install(Slot(0), Some(id), &[]),
+            Err(InstallError::Slot(SlotError::BatchKind))
+        );
+        assert_eq!(
+            app.install(Slot(0), None, &[put()]),
+            Err(InstallError::Slot(SlotError::BatchKind))
+        );
+        let oversize: Vec<_> = (0..MAX_BATCH + 1).map(|_| put()).collect();
+        assert_eq!(
+            app.install(Slot(0), Some(id), &oversize),
+            Err(InstallError::BatchTooLarge)
+        );
+        assert_eq!(app.next_slot(), Slot(0));
+        assert_eq!(app.revision(), 1);
+        assert!(matches!(
+            app.install(Slot(0), Some(id), &[put()]),
+            Ok(Installed::Applied { .. })
+        ));
+        assert_eq!(
+            app.install(Slot(0), Some(id), &[put()]),
+            Err(InstallError::Slot(SlotError::OutOfOrder))
+        );
+        assert_eq!(app.next_slot(), Slot(1));
+        assert_eq!(app.revision(), 2);
+    }
 
     fn put(
         app: &mut Application,

@@ -15,6 +15,8 @@ pub use replica::{
 };
 pub use rules::{BatchItem, Command, MAX_BATCH, Tail, Value, Vote};
 
+mod application_order;
+mod application_slot;
 pub mod batch;
 mod batch_apply;
 mod decided_log;

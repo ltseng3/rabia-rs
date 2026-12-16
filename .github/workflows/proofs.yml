@@ -71,13 +71,14 @@ jobs:
       - name: Investigate standard ordered-index integration
         shell: bash
         run: bash checks/run_v16_index_probe.sh
-      - name: Verify executable V16b accounting and counters
+      - name: Verify executable V16b accounting and shared slot admission
         shell: bash
         run: |
           set -o pipefail
           mkdir -p evidence/v16-accounting
-          sha256sum src/v16_limits.rs | tee evidence/v16-accounting/source.sha256
+          sha256sum src/v16_limits.rs src/application_slot.rs | tee evidence/v16-accounting/source.sha256
           "$VERUS_BIN" --no-cheating --crate-type=lib src/v16_limits.rs 2>&1 | tee evidence/v16-accounting/verification.log
+          "$VERUS_BIN" --no-cheating --crate-type=lib src/application_slot.rs 2>&1 | tee evidence/v16-accounting/slot-verification.log
       - name: Verify candidate without cheating
         shell: bash
         run: |

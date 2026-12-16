@@ -1,6 +1,11 @@
 //! Private line protocol for the Python differential runner.
+use rabia_rs::PeerId;
+use rabia_rs::batch::BatchId;
+use rabia_rs::kv::RequestId;
 use rabia_rs::payload::SharedPayload;
-use rabia_rs::v16_application::{Application, Entry, Limits, Operation, Response, Span};
+use rabia_rs::v16_application::{
+    Applied, Entry, Error, Installed, Limits, Operation, OrderedApplication, Response, Span,
+};
 use std::borrow::Cow;
 use std::io::{self, BufRead};
 
@@ -45,9 +50,27 @@ fn flag(text: &str) -> bool {
     text.parse().unwrap()
 }
 
+fn apply(app: &mut OrderedApplication, operation: Operation<'_>) -> Result<Applied, Error> {
+    let slot = app.next_slot();
+    let batch = BatchId::new(
+        PeerId(0),
+        RequestId {
+            client: 0,
+            sequence: 0,
+        },
+        slot.0,
+    );
+    let Installed::Applied { mut results, .. } =
+        app.install(slot, Some(batch), &[operation]).unwrap()
+    else {
+        unreachable!("the oracle issues unique singleton batches");
+    };
+    results.pop().unwrap()
+}
+
 fn main() -> io::Result<()> {
     // The oracle exercises small etcd traces. These limits are fixture settings.
-    let mut app = Application::new(Limits {
+    let mut app = OrderedApplication::new(Limits {
         scan_entries: 4096,
         delete_entries: 1024,
         response_bytes: 4 << 20,
@@ -61,11 +84,14 @@ fn main() -> io::Result<()> {
             let data = bytes(data);
             let len = data.len();
             let value = SharedPayload::from_vec(data, len).unwrap();
-            app.apply(Operation::Put {
-                key: &key,
-                value: &value,
-                prev_kv: flag(prev_kv),
-            })
+            apply(
+                &mut app,
+                Operation::Put {
+                    key: &key,
+                    value: &value,
+                    prev_kv: flag(prev_kv),
+                },
+            )
         } else {
             let span = match fields[2] {
                 "exact" => Span::Exact(&key),
@@ -76,16 +102,22 @@ fn main() -> io::Result<()> {
                 },
             };
             match fields.as_slice() {
-                ["range", _, _, limit, keys_only, count_only] => app.apply(Operation::Range {
-                    span,
-                    limit: limit.parse().unwrap(),
-                    keys_only: flag(keys_only),
-                    count_only: flag(count_only),
-                }),
-                ["delete", _, _, prev_kv] => app.apply(Operation::DeleteRange {
-                    span,
-                    prev_kv: flag(prev_kv),
-                }),
+                ["range", _, _, limit, keys_only, count_only] => apply(
+                    &mut app,
+                    Operation::Range {
+                        span,
+                        limit: limit.parse().unwrap(),
+                        keys_only: flag(keys_only),
+                        count_only: flag(count_only),
+                    },
+                ),
+                ["delete", _, _, prev_kv] => apply(
+                    &mut app,
+                    Operation::DeleteRange {
+                        span,
+                        prev_kv: flag(prev_kv),
+                    },
+                ),
                 _ => panic!("invalid differential input"),
             }
         };
