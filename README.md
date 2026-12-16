@@ -141,6 +141,36 @@ CPU topology was unavailable in the sandbox.
 Serving-path throughput, tail latency, mixed traffic, and large or
 common-prefix keys require separate measurements.
 
+### CloudLab comparison
+
+Run on the APT5 controller with the same three replicas, two client nodes,
+and closed-loop settings as the V15 quick comparison. The command first
+runs the release kernel tests and timing example on the controller. It
+then compares the V15b.6 serving baseline and the V16b branch on CloudLab.
+Both network arms run the existing application store, so their results
+measure serving-path regression. The kernel CSV measures V16b directly.
+
+```bash
+(
+  set -euo pipefail
+  cd "$HOME/rabia-rs"
+  git fetch origin refs/heads/dev/v16b-ordered-application
+  candidate=$(git rev-parse FETCH_HEAD)
+  git show "$candidate:experiments/compare_v16b.py" |
+    REPS=3 python3 -u - --candidate "$candidate"
+)
+```
+
+Set `DRY_RUN=1` on the Python invocation to inspect plans without SSH or
+building. Add `--kernel-only` to run just the local kernel checks, or add
+`--etcd /path/to/verified/etcd` to include the live differential check.
+The controller needs Rust 1.99.1 for kernel runs. `WITH_V15_HISTORY=1` adds
+the V15a and V15b.4 arms, and `WITH_V14=1` adds V14. Use `--topology` if your
+CloudLab reservation has a different node mapping. A completed run writes a
+bundle, SHA-256, and (for a network sweep) an `scp` command under
+`results/v16b-quick-*`. The bundle preserves the revision list, topology,
+kernel output, and per-arm summaries and logs.
+
 ### Production proof gate
 
 The corrected cursor spike proves a half-open traversal for primitive `u64`
