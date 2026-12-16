@@ -147,6 +147,14 @@ CASES=[
      "                1\n            } else { 1 },"),
     ("v16_delete_keeps_matching_keys", "v16_application_model.rs",
      "entries: s.entries.remove_keys(keys)", "entries: s.entries"),
+    ("v16_charge_omits_metadata", "v16_limits.rs",
+     ".checked_add(24)?", ".checked_add(0)?"),
+    ("v16_charge_rejects_exact_limit", "v16_limits.rs",
+     "if bytes <= limit {", "if bytes < limit {"),
+    ("v16_counter_accepts_negative", "v16_limits.rs",
+     "if counter < 0 { return None; }", "if counter < -1 { return None; }"),
+    ("v16_counter_fails_to_increment", "v16_limits.rs",
+     "counter.checked_add(1)", "counter.checked_add(0)"),
 
 ]
 
@@ -158,7 +166,7 @@ def main():
             p=pathlib.Path(td)
             for src in ("weak_mvc.rs","operational.rs","value_carrying.rs","v16_application_model.rs"):
                 shutil.copyfile(ROOT/"spec"/src,p/src)
-            for src in ("rules.rs","sender_row.rs","kv.rs","ledger.rs","batch_apply.rs","decided_log.rs","pipeline.rs","sparse_decisions.rs","payload.rs","binary_store.rs"):
+            for src in ("rules.rs","sender_row.rs","kv.rs","ledger.rs","batch_apply.rs","decided_log.rs","pipeline.rs","sparse_decisions.rs","payload.rs","binary_store.rs","v16_limits.rs"):
                 shutil.copyfile(ROOT/"src"/src,p/src)
             target=p/file
             s=target.read_text()
@@ -167,7 +175,7 @@ def main():
             target.write_text(s.replace(old,new))
             command=[VERUS,"--no-cheating"]
             entry=file
-            if file in ("rules.rs","sender_row.rs","kv.rs","payload.rs"):
+            if file in ("rules.rs","sender_row.rs","kv.rs","payload.rs","v16_limits.rs"):
                 command.append("--crate-type=lib")
             if file=="binary_store.rs":
                 entry="binary_store_entry.rs"

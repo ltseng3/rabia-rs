@@ -72,8 +72,62 @@ def http(endpoint, path, body=None):
         return error.code, json.load(error)
 
 
-def compare(endpoint, evidence):
+def candidate_line(operation):
+    def flag(value):
+        return str(value).lower()
+
+    if isinstance(operation, Put):
+        fields = ("put", operation.key.hex(), operation.value.hex(), flag(operation.prev_kv))
+    else:
+        span = operation.span
+        end = "from" if span.unbounded else "exact" if span.end is None else span.end.hex()
+        key = span.start.hex()
+        if isinstance(operation, Range):
+            fields = ("range", key, end, str(operation.limit), flag(operation.keys_only), flag(operation.count_only))
+        else:
+            fields = ("delete", key, end, flag(operation.prev_kv))
+    return "\t".join(fields)
+
+
+def candidate_expected(operation, response, changes):
+    def records(entries):
+        return ";".join(f"{e.key.hex()},{e.value.hex()},{e.create_revision},{e.mod_revision},{e.version}" for e in entries)
+
+    fields = [str(response.revision)]
+    if response.error == "empty_key":
+        return "\t".join(fields + ["error", "EmptyKey"])
+    if isinstance(operation, Put):
+        fields += ["put", records(response.previous)]
+    elif isinstance(operation, Range):
+        fields += ["range", str(response.count), str(response.more).lower(), records(response.kvs)]
+    else:
+        fields += ["delete", str(response.deleted), records(response.previous)]
+    fields.append("|".join("/".join((str(c.revision), str(c.ordinal), records((c.before,) if c.before else ()),
+                                     records((c.after,) if c.after else ()))) for c in changes))
+    return "\t".join(fields)
+
+
+def compare_candidate(candidate, trace, evidence):
+    command = [str(candidate.resolve(strict=True))]
+    lines = [candidate_line(operation) for _, operation, _, _ in trace]
+    run = subprocess.run(command, input="\n".join(lines) + "\n", capture_output=True, text=True, timeout=15)
+    evidence["candidate"] = {"command": command, "input": lines, "stdout": run.stdout,
+                             "stderr": run.stderr, "exit": run.returncode}
+    run.check_returncode()
+    replies = run.stdout.splitlines()
+    if len(replies) != len(trace):
+        raise AssertionError(f"Rust candidate returned {len(replies)} lines for {len(trace)} requests")
+    for (case, operation, response, changes), actual in zip(trace, replies, strict=True):
+        expected = candidate_expected(operation, response, changes)
+        case.update(candidate=actual, candidate_expected=expected, candidate_matches=actual == expected)
+        if actual != expected:
+            raise AssertionError(f"Rust candidate mismatch: {case}")
+    evidence["candidate"]["matched"] = len(trace)
+
+
+def compare(endpoint, evidence, candidate=None):
     state = State()
+    trace = []
     operations = (
         Range(Span(b"a")), Put(b"a", b""), Range(Span(b"a")),
         Put(b"a", b"", True), Put(b"a\x00", b"nul"),
@@ -86,12 +140,20 @@ def compare(endpoint, evidence):
         DeleteRange(Span(b"missing")), DeleteRange(Span(b"a", b"b"), True),
         Range(Span(b"a")), Put(b"a", b"recreated"), Range(Span(b"a")),
     )
+    if candidate is not None:
+        operations += (
+            Range(Span(b"a", b"b"), 1, count_only=True),
+            Range(Span(b"a", b"a")), Range(Span(b"b", b"a")),
+            Put(b"\xff\x00", b"descendant"), Range(Span(b"\xff", unbounded=True)),
+            Range(Span(b"\xff")),
+        )
     for operation in operations:
         method, body = encode(operation)
-        state, expected, _ = execute(state, Request(operation))
+        state, expected, changes = execute(state, Request(operation))
         status, raw = http(endpoint, "/v3/kv/" + method, body)
         case = {"rpc": method, "request": body, "status": status, "response": raw, "expected_model": repr(expected)}
         evidence["cases"].append(case)
+        trace.append((case, operation, expected, changes))
         case["matches"] = status == 200 and normalize(operation, raw) == expected
         if not case["matches"]:
             raise AssertionError(f"differential mismatch in case {len(evidence['cases'])}: {case}")
@@ -106,15 +168,22 @@ def compare(endpoint, evidence):
         case["matches"] = status == 400 and int(raw.get("code", -1)) == 3
         if not case["matches"]:
             raise AssertionError(f"validation mismatch: {case}")
+        if method == "put":
+            operation = Put(b"", b"empty-key")
+            _, expected, changes = execute(state, Request(operation))
+            trace.append((case, operation, expected, changes))
     # Invalid transactions must not publish partial state.
     operation = Range(Span(b"a"))
-    _, expected, _ = execute(state, Request(operation))
+    _, expected, changes = execute(state, Request(operation))
     method, body = encode(operation)
     status, raw = http(endpoint, "/v3/kv/" + method, body)
     evidence["cases"].append({"rpc": method, "request": body, "status": status, "response": raw, "expected_model": repr(expected)})
     evidence["cases"][-1]["matches"] = status == 200 and normalize(operation, raw) == expected
     if not evidence["cases"][-1]["matches"]:
         raise AssertionError("invalid operation changed state")
+    trace.append((evidence["cases"][-1], operation, expected, changes))
+    if candidate is not None:
+        compare_candidate(candidate, trace, evidence)
 
 
 def ports():
@@ -128,6 +197,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--etcd", type=Path, required=True)
     parser.add_argument("--sha256", required=True)
+    parser.add_argument("--candidate", type=Path, help="optional compiled examples/v16b_oracle executable")
     parser.add_argument("--out", type=Path, required=True, help="new evidence directory")
     args = parser.parse_args()
     binary = args.etcd.resolve(strict=True)
@@ -164,7 +234,7 @@ def main():
                     evidence["server_version"] = server
                     if status != 200 or server.get("etcdserver") != VERSION:
                         raise RuntimeError("running server version mismatch")
-                    compare(endpoint, evidence)
+                    compare(endpoint, evidence, args.candidate)
                     evidence["result"] = "pass"
                 finally:
                     process.terminate()
@@ -176,6 +246,8 @@ def main():
     finally:
         (args.out / "oracle.json").write_text(json.dumps(evidence, indent=2) + "\n")
     print(f"{len(evidence['cases'])} cases matched; evidence: {args.out}")
+    if args.candidate is not None:
+        print(f"{evidence['candidate']['matched']} Rust candidate cases matched")
 
 
 if __name__ == "__main__":

@@ -6,6 +6,160 @@ For a distributed run, follow the [CloudLab guide](docs/cloudlab.md). After coll
 
 V8 raised the consensus batch cap to 64 and used peer protocol RB06. The [batching comparison](docs/cloudlab.md#compare-consensus-batches-of-32-and-64) pairs batches of 32 and 64 at each supported test lane count on the same build.
 
+## V16b — ordered application candidate
+
+Development branch `dev/v16b-ordered-application` starts at
+`0fcd74a996b5c17ba065726962107b62df18eb42`. V16a already supplied the
+abstract keyspace and revision contracts and the independent etcd oracle.
+Finishing transaction, request-retirement, and reply-refinement work in V16a
+would delay feedback on the ordered index. Those obligations apply when the
+corresponding features enter scope. The production switch depends on a separate
+obligation that V16b exposes directly: refinement of the actual byte index and
+seeked traversal to the abstract keyspace. The TCP service continues to use its
+existing application store. This increment is a runnable storage candidate for
+the formally verified, high-throughput, leaderless etcd v3 target.
+
+### What changed
+
+- `src/v16_application.rs` implements a sequential owner for normalized
+  current-revision Range, Put, and DeleteRange. `src/lib.rs` exports the
+  experimental module. One `BTreeMap<Arc<[u8]>, Stored>` uses owned byte
+  keys and shares immutable values through the existing `SharedPayload`.
+  `Arc` ownership is independent of key identity. Point queries borrow the
+  caller's bytes and seek by content. Intervals are ascending unsigned-byte
+  ranges with an inclusive start and exclusive or unbounded end. Equal or
+  reversed bounds return empty results. Prefix normalization increments the
+  last byte below `0xff` and drops its suffix. An all-`0xff` prefix is
+  unbounded above. Empty starts are rejected and a one-byte zero key is valid.
+- Range reports the full count even under a positive response limit. `limit=0`
+  is unlimited, negative limits are rejected, `keys_only` preserves metadata,
+  and `count_only` returns the count with no entries and `more=false`.
+  Put always advances the revision once, including an identical write.
+  A nonempty DeleteRange advances it once for the whole deletion, leaves
+  unrelated keys in place, and emits before-images in key order with
+  zero-based ordinals. Empty deletes and reads keep the current revision.
+  Put and DeleteRange optionally return previous entries. Changes contain
+  full before/after images for future MVCC consumers.
+- `Limits` are fixed for the life of each candidate instance. A future
+  replicated caller must configure the same limits everywhere. The four
+  inclusive caps cover matched scan entries, deleted entries, response
+  entry bytes, and change-image bytes. The Rust oracle fixture uses 4,096
+  scan entries, 1,024 deleted entries, and 4 MiB for each byte budget.
+  The kernel has no default limits. Each emitted image charges key bytes,
+  projected value bytes, and 24 bytes for three 64-bit metadata fields.
+  Before- and after-images both charge the change budget. A previous entry
+  can charge both independent budgets. These are logical byte counts.
+  Allocator overhead, vector capacity, shared backing storage, change
+  envelope fields, and protobuf framing are outside those counts.
+- DeleteRange checks all limits and the next revision before the first
+  removal. A too-large read returns an explicit error, and a rejected
+  mutation leaves the map and revision intact. Scan-limit rejection can
+  inspect one excess match. The store does not use local load or time to
+  select an outcome. Allocator failure is a process-level failure.
+- `src/v16_limits.rs` contains the exact checked arithmetic called by the
+  candidate. The existing mutation runner adds four proof controls for
+  missing metadata, an exclusive budget boundary, negative counters, and
+  a missing counter increment. The Rust and formal workflows build the
+  differential candidate and check these helpers with the pinned Verus.
+  `examples/v16b_oracle.rs` is a test driver for `checks/v16_etcd_oracle.py`.
+  The driver compares Rust replies and changes with the existing model.
+  The official etcd JSON gateway independently checks those replies.
+
+### Verification
+
+Local runs used Rust `1.99.1` (`58cf8f9c3`), Verus
+`0.2026.10.18.7d82994`, Z3 `4.13.3.0`, and the locked etcd `3.6.15`
+Linux executable (`a334642`). The archive and executable matched the
+digests in `reference/v16-etcd.sha256`.
+
+| Check | Result |
+|---|---|
+| `cargo test --locked --all-targets` in debug and with `--release` | 99 passed in each run. The ignored index-growth case passed separately in release. |
+| `cargo fmt --all -- --check` and `cargo clippy --locked --all-targets -- -D warnings` | Both passed. |
+| TCP, binary, persistent, pipeline, recovery, admission and multilane process checks | Passed. |
+| `python3 -m unittest discover -s tests/python -v` | 68 passed. |
+| Existing `checks/run_smt.sh` before and after the change | 15/15 parametric and 11/11 history outcomes matched in each run. |
+| Pinned Verus `--no-cheating` | All existing Verus entry points passed, including the abstract V16a model. The new executable helpers verified 2/2. |
+| `python3 checks/check_verus_mutations.py` | 66/66 rejected with proof errors. Each new control produced 1 verified and 1 error. |
+| Live etcd oracle with the Rust candidate enabled | 28/28 etcd cases and 27/27 Rust cases matched. The one extra etcd case covers Txn validation, outside the Rust subset. |
+
+```bash
+cargo build --locked --example v16b_oracle
+python3 checks/v16_etcd_oracle.py --etcd /path/to/verified/etcd \
+  --sha256 "$VERIFIED_EXECUTABLE_SHA256" \
+  --candidate target/debug/examples/v16b_oracle --out evidence/v16b-oracle
+verus --no-cheating --crate-type=lib src/v16_limits.rs
+VERUS_BIN=verus python3 checks/check_verus_mutations.py
+```
+
+Rust tests also cover distinct allocations containing the same key,
+prefix edges, exact cap hits, cap rejection after partial preflight,
+revision/version overflow, delete order, and recreation. The live
+comparison is finite evidence against the pinned single-node etcd
+gateway. The original Coq reproduction was not rerun locally. The
+parent checkpoint has [green Rust CI](https://github.com/ltseng3/rabia-rs/actions/runs/49850951804)
+and [green formal CI](https://github.com/ltseng3/rabia-rs/actions/runs/49850951926).
+
+| Checked source | SHA-256 |
+|---|---|
+| `src/v16_application.rs` | `855ad22185b5acbd464c1d717ba45ec4aeffc66848947da5a57e27b538ad59d0` |
+| `src/v16_limits.rs` | `1d51df65680dd3223f455b0363a0400d58700a18aa2a2d31489482ca4aa3feb5` |
+| `examples/v16b_oracle.rs` | `645d23ac7e10bfbb9284c010207749f529cedb54527a7c13ec76abb17a5f4aad` |
+| `checks/v16_etcd_oracle.py` | `223634d221655f84d19a421e9fb62c32dbc2b3d40d8c1cea9342a4922ad3462f` |
+
+### Tradeoffs and performance
+
+For `n` live keys and `k` matches, exact lookup takes one logarithmic tree
+seek. Range costs `O(log n + k)` tree and iteration work. Requesting one
+result still scans the matching interval to compute its exact count.
+Count-only keeps no result vector. Put seeks the old value and inserts the
+new image, with two tree descents and shared-pointer traffic. New keys copy
+their bytes once so the index can own them independently of command bodies.
+Ranges and changes share keys and values, so held outputs can extend the
+lifetime of those allocations. DeleteRange stages handles through a single
+seek and scan, then pays `O(k log n)` for removals. It allocates bounded
+output vectors and avoids copying the entire map. Long common byte prefixes
+increase comparison cost. Range counting, delete preflight, and output
+ownership all add work on a future single apply owner, where a broad operation
+can delay the operations behind it. The limits bound per-operation logical
+work. They leave total live memory and output retention to a later resource
+policy.
+
+A local release microbenchmark repeatedly read near the end of a warm
+in-memory map with four-byte keys and a shared 64-byte value. Seven samples
+of 100,000 calls followed a warmup in each case. Median ns per call follow.
+
+| Operation | 1,024 live keys | 131,072 live keys |
+|---|---:|---:|
+| Exact key | 118 | 187 |
+| One matching key, limit 1 | 139 | 221 |
+| 256 matching keys, limit 1 | 1,079 | 1,194 |
+| 256 matching keys, count only | 917 | 994 |
+
+These timings cover candidate execution on one local process with hot keys.
+CPU topology was unavailable in the sandbox.
+Serving-path throughput, tail latency, mixed traffic, and large or
+common-prefix keys require separate measurements.
+
+### Production proof gate
+
+The corrected cursor spike proves a half-open traversal for primitive `u64`
+keys (2 verified, 0 errors) and rejects the inclusive-upper-bound mutation.
+The [cursor CI](https://github.com/ltseng3/rabia-rs/actions/runs/49850951738)
+contains the positive and negative outputs.
+It uses the isolated nightly-capable cursor API. The stable candidate uses
+`BTreeMap::range`, which lacks an applicable specification in the pinned
+Verus library. Borrowed byte-key equality and ordering must also be connected
+to the abstract byte sequence. An upstream key-equivalence fix is available
+in [Verus #3365](https://github.com/verus-lang/verus/pull/3365).
+The pinned toolchain and original proofs remain the baseline. Executable
+proof coverage for the candidate is limited to byte-budget and counter
+arithmetic. Activating the ordered store requires a checked byte index and
+traversal, refinement of revisions, preflight and change order, then
+integration with the actual ordered apply and reply paths. Transactions,
+historical reads, watches, durability, and the native etcd v3 adapter remain
+outside this checkpoint.
+
 ## V16a.2 — isolated cursor feasibility investigation (not a production change)
 
 Owner selected Approach B for exploration. Branch `dev/v16a.2-cursor-spike`
