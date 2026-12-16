@@ -1,4 +1,4 @@
-#![cfg_attr(not(verus_keep_ghost), feature(btree_cursors))]
+#![feature(btree_cursors)]
 // Isolated cursor control, not production application code.
 use std::collections::BTreeMap;
 use std::ops::Bound::Included;

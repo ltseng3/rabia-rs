@@ -22,7 +22,17 @@ isolated script; production remains Rust 1.99.1. The same primitive sources
 are tested with the original Cargo manifest and lock in scratch crates.
 No RUSTC_BOOTSTRAP workaround or new trusted specification. The script
 preserves individual exit codes; a successful workflow orchestration is
-not proof acceptance. Results pending actual CI evidence. Byte ordering
+not proof acceptance. First actual run at `12f75fd73a50216ca0422aeaeb2e1db0c08bfd67`:
+[CI 49849636690](https://github.com/ltseng3/rabia-rs/actions/runs/49849636690).
+Nightly 2026-10-18 (rustc 1.101.0-nightly, 8006091eb) installed; byte-key
+functional tests and both exact-source scratch Cargo tests passed.
+Pinned Verus rejected control, range and control --compile with E0658
+before proof checking. The probe's cfg_attr had hidden the feature in
+ghost mode; try an explicit unconditional feature declaration in these
+isolated files, not a production toolchain change. First-run raw evidence:
+[artifact 17024580587](https://github.com/ltseng3/rabia-rs/actions/runs/49849636690/artifacts/17024580587)
+(SHA-256 `4948ed6bf79c2c3209a4e2bef81f0e1edd3cd6b342aa46bbdaccc85643a0eddc`).
+Do not count feature errors as proof results. Byte ordering
 laws, byte-key refinement, real negative proof controls and independent
 review remain required before a V16b representation decision.
 
