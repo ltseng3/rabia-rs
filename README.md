@@ -6,6 +6,58 @@ For a distributed run, follow the [CloudLab guide](docs/cloudlab.md). After coll
 
 V8 raised the consensus batch cap to 64 and used peer protocol RB06. The [batching comparison](docs/cloudlab.md#compare-consensus-batches-of-32-and-64) pairs batches of 32 and 64 at each supported test lane count on the same build.
 
+## V15b.5c — binary microbatching across client groups
+
+The router can concatenate eligible RC01 chunks into one consensus batch.
+The combined body has one operation count followed by the original operation
+sequences. Each original reply stays paired with its operation and admission
+credit. Batch formation uses `RABIA_CONSENSUS_BATCH`,
+`RABIA_BINARY_BATCH_TARGET_BYTES` (default 256 KiB), the 1.5 MiB hard body
+limit, and `RABIA_BATCH_WAIT_US`. The byte target applies to the encoded
+binary body. A singleton can exceed the target within the hard limit.
+Positive batching wait lets independent submissions aggregate. A format
+change flushes the pending batch, keeping the scalar wire path and binary
+wire path usable on the same replica.
+
+After a split group's chunk applies, a continuation makes its next chunk
+eligible. The original chunk dependency still controls group order across
+lanes. The router can submit unrelated local work while the dependency is
+pending. The existing admission credits bound the number of such
+continuations and remain charged through application. Other requests can
+interleave between a group's chunks. Group submission has ordered replies
+and a shared admission result. Future etcd transactions must be represented
+as a single deterministic application operation with separate atomicity
+semantics.
+
+A combined body needs another contiguous allocation. The router reserves
+that allocation against the retained client pool before copying. If the
+reservation fails, it submits the original, already-credited chunks. This
+avoids waiting on memory held by work already admitted. The tradeoffs are
+additional copying during successful merges, possible fallback at high
+retained pressure, and scheduling overhead for split groups. The scalar
+pending path still uses its existing representation. The manifest records
+the target. Server diagnostics report submitted binary body bytes, binary
+batches, combined batches and merge fallbacks.
+
+Rust tests cover aggregation, capacity fallback, and unrelated progress
+while a split group is waiting for apply. A real three-replica RC01 load
+driver checks that independent groups combine. Cross-lane group order is
+also exercised by the TCP smoke test. The continuation scheduler and
+whole-runtime refinement remain outside the per-operation Verus proof.
+The consensus equality path keeps its complete byte comparison. The pinned
+Verus smart-pointer specifications used here provide no allocation-identity
+contract for `Arc::ptr_eq`. Equality optimization and matched CloudLab
+throughput and latency comparisons remain open.
+
+Local verification passed 91 Rust tests in debug and release, the
+four-million-entry scalar index stress test, 57 Python harness tests,
+15 TCP process configurations, fmt, and Clippy with warnings denied.
+Parent and candidate SMT runs both returned the 15/15 and 11/11 expected
+results. Verus `0.2026.10.18.7d82994` with `--no-cheating` passed all entry
+points, including 30 verified items in the binary store entry point.
+All 59 negative proof controls were rejected through proof errors.
+Coq 8.20.1 reproduced the pinned original proof and its assumption report.
+
 ## V15b.5b — verified indexed binary point operations
 
 The TCP application owner now uses the same `BinaryStore` for RC01 and

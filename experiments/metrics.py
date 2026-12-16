@@ -16,7 +16,9 @@ BYTE_DIAGNOSTICS = {
     "future_consensus_byte_drops": sum, "future_consensus_slot_drops": sum,
     "catchup_pages": sum, "catchup_bytes": sum, "retained_client_refusals": sum,
     "retained_peer_refusals": sum, "retained_client_charged_bytes": max,
-    "retained_peer_charged_bytes": max,
+    "retained_peer_charged_bytes": max, "binary_submitted_body_bytes": sum,
+    "binary_submitted_batches": sum, "binary_combined_batches": sum,
+    "binary_merge_fallbacks": sum,
 }
 
 

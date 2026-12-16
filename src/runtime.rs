@@ -379,6 +379,7 @@ struct Admission {
     bytes: Arc<Semaphore>,
     retained: Arc<BytePool>,
     binary_batch_size: usize,
+    binary_batch_bytes: usize,
     metrics: Arc<Metrics>,
 }
 
@@ -551,7 +552,7 @@ async fn binary_client_connection(
         let plans = binary::partition(
             &bytes,
             admission.binary_batch_size,
-            TARGET_BINARY_BATCH_BYTES,
+            admission.binary_batch_bytes,
         );
         let batches = if plans.len() == 1 {
             Some(vec![
@@ -697,6 +698,10 @@ struct Metrics {
     submitted_ops: AtomicU64,
     full_batches: AtomicU64,
     batch_oldest_ns: AtomicU64,
+    binary_submitted_body_bytes: AtomicU64,
+    binary_submitted_batches: AtomicU64,
+    binary_combined_batches: AtomicU64,
+    binary_merge_fallbacks: AtomicU64,
 }
 impl Metrics {
     fn stamp(&self) -> Option<Instant> {
@@ -943,6 +948,39 @@ fn global_message(m: PeerMessage, lane: u16, lanes: u16) -> io::Result<PeerMessa
     })
 }
 type LaneSenders = Vec<mpsc::Sender<LaneWork>>;
+struct BinaryGroup {
+    batches: std::vec::IntoIter<SharedPayload>,
+    replies: std::vec::IntoIter<PendingReply>,
+}
+
+struct BinaryPart {
+    body: SharedPayload,
+    replies: Vec<PendingReply>,
+}
+
+#[derive(Default)]
+struct BinaryPending {
+    parts: Vec<BinaryPart>,
+    ops: usize,
+    entry_bytes: usize,
+}
+
+impl BinaryPending {
+    fn combine(&self, pool: &Arc<BytePool>) -> Option<SharedPayload> {
+        let size = 1 + self.entry_bytes;
+        let permit = pool.reserve(size)?;
+        let mut body = vec![0; size].into_boxed_slice();
+        body[0] = self.ops as u8;
+        let mut offset = 1;
+        for part in &self.parts {
+            let entries = &part.body.as_slice()[1..];
+            body[offset..offset + entries.len()].copy_from_slice(entries);
+            offset += entries.len();
+        }
+        permit.publish(body.into_vec())
+    }
+}
+
 struct Router {
     workers: LaneSenders,
     reply: mpsc::Sender<ReplyWork>,
@@ -953,6 +991,10 @@ struct Router {
     metrics: Arc<Metrics>,
     sequence: u64,
     pending: Vec<(Operation, PendingReply)>,
+    binary: BinaryPending,
+    binary_target: usize,
+    retained: Arc<BytePool>,
+    continuations: tokio::task::JoinSet<io::Result<BinaryGroup>>,
     opened: Option<Instant>,
 }
 
@@ -961,11 +1003,89 @@ impl Router {
         let Some(opened) = self.opened.take() else {
             return Ok(());
         };
+        if !self.binary.parts.is_empty() {
+            return self.flush_binary(opened).await;
+        }
         let batch = self.origin.batch(self.sequence);
         let command = batch::build_submission(self.pending.iter().map(|entry| entry.0), batch)
             .ok_or(invalid("batch"))?;
         let replies = self.pending.drain(..).map(|(_, reply)| reply).collect();
         self.send_batch(batch, command, replies, opened).await
+    }
+
+    async fn flush_binary(&mut self, opened: Instant) -> io::Result<()> {
+        let binary = std::mem::take(&mut self.binary);
+        if binary.parts.len() > 1 {
+            if let Some(body) = binary.combine(&self.retained) {
+                self.metrics
+                    .binary_combined_batches
+                    .fetch_add(1, Ordering::Relaxed);
+                let replies = binary
+                    .parts
+                    .into_iter()
+                    .flat_map(|part| part.replies)
+                    .collect();
+                return self.send_binary(BinaryPart { body, replies }, opened).await;
+            }
+            // Each original body already has retained capacity. Aggregation
+            // is opportunistic and cannot stall already-admitted work.
+            self.metrics
+                .binary_merge_fallbacks
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        for part in binary.parts {
+            self.send_binary(part, opened).await?;
+        }
+        Ok(())
+    }
+
+    async fn send_binary(&mut self, part: BinaryPart, opened: Instant) -> io::Result<()> {
+        let size = part.body.as_slice().len() as u64;
+        let id = self.origin.batch(self.sequence);
+        let command = batch::build_binary(part.body, id);
+        self.send_batch(id, command, part.replies, opened).await?;
+        self.metrics
+            .binary_submitted_body_bytes
+            .fetch_add(size, Ordering::Relaxed);
+        self.metrics
+            .binary_submitted_batches
+            .fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+
+    async fn enqueue_binary(&mut self, mut group: BinaryGroup) -> io::Result<()> {
+        if !self.pending.is_empty() {
+            self.flush().await?;
+        }
+        let body = group.batches.next().ok_or(invalid("empty binary group"))?;
+        let entries = body.as_slice();
+        let count = entries[0] as usize;
+        let entry_bytes = entries.len() - 1;
+        if !self.binary.parts.is_empty()
+            && (self.binary.ops + count > self.batch_size
+                || 1 + self.binary.entry_bytes + entry_bytes > self.binary_target)
+        {
+            self.flush().await?;
+        }
+        let mut replies: Vec<_> = group.replies.by_ref().take(count).collect();
+        if group.batches.len() != 0 {
+            let (send, receive) = oneshot::channel();
+            replies.last_mut().expect("nonempty part").applied = Some(send);
+            self.continuations.spawn(async move {
+                receive.await.map_err(io::Error::other)?;
+                Ok(group)
+            });
+        }
+        if self.opened.is_none() {
+            self.opened = Some(Instant::now());
+        }
+        self.binary.parts.push(BinaryPart { body, replies });
+        self.binary.ops += count;
+        self.binary.entry_bytes += entry_bytes;
+        if self.binary.ops == self.batch_size || 1 + self.binary.entry_bytes >= self.binary_target {
+            self.flush().await?;
+        }
+        Ok(())
     }
 
     async fn send_batch(
@@ -1016,23 +1136,27 @@ impl Router {
 
     async fn run(mut self, mut rx: mpsc::Receiver<ClientGroup>) -> io::Result<()> {
         loop {
-            let input = if let Some(opened) = self.opened {
-                let deadline = opened + self.wait;
-                if Instant::now() >= deadline {
+            let deadline = self.opened.map(|opened| opened + self.wait);
+            if deadline.is_some_and(|at| Instant::now() >= at) {
+                self.flush().await?;
+                continue;
+            }
+            let next = tokio::select! {
+                group = rx.recv() => group,
+                continue_group = self.continuations.join_next(), if !self.continuations.is_empty() => {
+                    let ready = continue_group.expect("nonempty continuations").map_err(io::Error::other)??;
+                    self.enqueue_binary(ready).await?;
+                    continue;
+                }
+                () = async {
+                    if let Some(at) = deadline { tokio::time::sleep_until(at).await; }
+                    else { std::future::pending::<()>().await; }
+                } => {
                     self.flush().await?;
                     continue;
                 }
-                match timeout_at(deadline, rx.recv()).await {
-                    Ok(input) => input,
-                    Err(_) => {
-                        self.flush().await?;
-                        continue;
-                    }
-                }
-            } else {
-                rx.recv().await
             };
-            let group = input.ok_or(invalid("router channel closed"))?;
+            let group = next.ok_or(invalid("router channel closed"))?;
             self.metrics.observe(Handoff::Ingress, group.queued);
             if self
                 .opened
@@ -1040,13 +1164,16 @@ impl Router {
             {
                 self.flush().await?;
             }
-            let mut replies = group.replies.into_iter().map(|reply| PendingReply {
+            let replies = group.replies.into_iter().map(|reply| PendingReply {
                 reply,
                 _credit: group.credit.clone(),
                 applied: None,
             });
             match group.operations {
                 ClientOperations::Scalar(operations) => {
+                    if !self.binary.parts.is_empty() {
+                        self.flush().await?;
+                    }
                     for (operation, reply) in operations.into_iter().zip(replies) {
                         if self.pending.is_empty() {
                             self.opened = Some(Instant::now());
@@ -1058,29 +1185,12 @@ impl Router {
                     }
                 }
                 ClientOperations::Binary { batches, .. } => {
-                    self.flush().await?;
-                    let mut batches = batches.into_iter().peekable();
-                    while let Some(body) = batches.next() {
-                        let id = self.origin.batch(self.sequence);
-                        let count = body.as_slice()[0] as usize;
-                        let command = batch::build_binary(body, id);
-                        let mut replies: Vec<_> = replies.by_ref().take(count).collect();
-                        let gate = batches.peek().map(|_| {
-                            let (send, receive) = oneshot::channel();
-                            replies.last_mut().expect("nonempty batch").applied = Some(send);
-                            receive
-                        });
-                        self.send_batch(id, command, replies, Instant::now())
-                            .await?;
-                        // The next chunk may route to a different lane.
-                        if let Some(applied) = gate {
-                            applied.await.map_err(io::Error::other)?;
-                        }
-                    }
+                    self.enqueue_binary(BinaryGroup {
+                        batches: batches.into_iter(),
+                        replies: replies.collect::<Vec<_>>().into_iter(),
+                    })
+                    .await?;
                 }
-            }
-            if self.wait.is_zero() {
-                self.flush().await?;
             }
         }
     }
@@ -1429,7 +1539,7 @@ impl Merger {
                             sum(|s| s.future_consensus_replayed),
                             sum(|s| s.future_consensus_superseded),
                             format_args!(
-                                " admission_live_bytes={} retained_client_refusals={} retained_peer_refusals={} retained_client_charged_bytes={} retained_peer_charged_bytes={} future_consensus_bytes={} future_consensus_count_drops={} future_consensus_byte_drops={} future_consensus_slot_drops={} catchup_pages={} catchup_bytes={}{}{}",
+                                " admission_live_bytes={} retained_client_refusals={} retained_peer_refusals={} retained_client_charged_bytes={} retained_peer_charged_bytes={} future_consensus_bytes={} future_consensus_count_drops={} future_consensus_byte_drops={} future_consensus_slot_drops={} catchup_pages={} catchup_bytes={} binary_submitted_body_bytes={} binary_submitted_batches={} binary_combined_batches={} binary_merge_fallbacks={}{}{}",
                                 self.admission_bytes.0 - self.admission_bytes.1.available_permits(),
                                 self.metrics
                                     .retained_client_refusals
@@ -1443,6 +1553,14 @@ impl Merger {
                                 sum(|s| s.future_consensus_slot_drops),
                                 sum(|s| s.catchup_pages),
                                 sum(|s| s.catchup_bytes),
+                                self.metrics
+                                    .binary_submitted_body_bytes
+                                    .load(Ordering::Relaxed),
+                                self.metrics
+                                    .binary_submitted_batches
+                                    .load(Ordering::Relaxed),
+                                self.metrics.binary_combined_batches.load(Ordering::Relaxed),
+                                self.metrics.binary_merge_fallbacks.load(Ordering::Relaxed),
                                 peer_queue::fields(&self.metrics.peer_queues, self.own.0),
                                 self.metrics.profile_fields()
                             ),
@@ -1676,6 +1794,11 @@ pub async fn serve(mut c: Cluster, own: PeerId) -> io::Result<()> {
     let rounds = setting("RABIA_PIPELINE_ROUNDS", 2, 64)?;
     let window = rounds * lanes as usize;
     let batch_size = setting("RABIA_CONSENSUS_BATCH", 1, crate::MAX_BATCH)?;
+    let binary_target = setting(
+        "RABIA_BINARY_BATCH_TARGET_BYTES",
+        TARGET_BINARY_BATCH_BYTES,
+        binary::MAX_BATCH_BYTES,
+    )?;
     let peer_batch = setting("RABIA_PEER_BATCH", 16, 64)?;
     let client_workers = setting("RABIA_CLIENT_WORKERS", 1, 64)?;
     let peer_workers = setting("RABIA_PEER_WORKERS", 1, 64)?;
@@ -1754,6 +1877,7 @@ pub async fn serve(mut c: Cluster, own: PeerId) -> io::Result<()> {
         bytes: Arc::new(Semaphore::new(admission_byte_limit)),
         retained,
         binary_batch_size: batch_size,
+        binary_batch_bytes: binary_target,
         metrics: metrics.clone(),
     };
     let (app_tx, app_rx) = mpsc::channel(app_window);
@@ -1842,6 +1966,10 @@ pub async fn serve(mut c: Cluster, own: PeerId) -> io::Result<()> {
         metrics: metrics.clone(),
         sequence: 0,
         pending: Vec::with_capacity(batch_size),
+        binary: BinaryPending::default(),
+        binary_target,
+        retained: admission.retained.clone(),
+        continuations: tokio::task::JoinSet::new(),
         opened: None,
     };
     worker("rabia-router", fault_tx.clone(), move || {
@@ -2422,6 +2550,7 @@ mod tests {
             bytes: Arc::new(Semaphore::new(DEFAULT_ADMISSION_BYTES)),
             retained: BytePool::new(DEFAULT_RETAINED_BYTES),
             binary_batch_size: crate::MAX_BATCH,
+            binary_batch_bytes: TARGET_BINARY_BATCH_BYTES,
             metrics: metrics.clone(),
         };
         let operations = vec![Operation::Get { key: 1 }, Operation::Get { key: 2 }];
@@ -2469,6 +2598,7 @@ mod tests {
             bytes: Arc::new(Semaphore::new(20)),
             retained: retained.clone(),
             binary_batch_size: 2,
+            binary_batch_bytes: TARGET_BINARY_BATCH_BYTES,
             metrics,
         };
         let group = |len| ClientOperations::Binary {
@@ -2505,6 +2635,7 @@ mod tests {
             bytes: Arc::new(Semaphore::new(DEFAULT_ADMISSION_BYTES)),
             retained: BytePool::new(DEFAULT_RETAINED_BYTES),
             binary_batch_size: crate::MAX_BATCH,
+            binary_batch_bytes: TARGET_BINARY_BATCH_BYTES,
             metrics: metrics.clone(),
         };
         let full: Vec<_> = (0..crate::MAX_BATCH)
@@ -2525,6 +2656,10 @@ mod tests {
             metrics,
             sequence: 0,
             pending: Vec::with_capacity(crate::MAX_BATCH),
+            binary: BinaryPending::default(),
+            binary_target: TARGET_BINARY_BATCH_BYTES,
+            retained: admission.retained.clone(),
+            continuations: tokio::task::JoinSet::new(),
             opened: None,
         };
         let task = tokio::spawn(owner.run(rx));
@@ -2560,6 +2695,164 @@ mod tests {
             }
         }
         assert!(commands.try_recv().is_err());
+        drop(admission);
+        assert!(task.await.unwrap().is_err());
+    }
+
+    #[tokio::test]
+    async fn binary_router_aggregates_and_falls_back_when_copy_has_no_credit() {
+        for fallback in [false, true] {
+            let (input, rx) = mpsc::channel(4);
+            let (reply, mut registrations) = mpsc::channel(4);
+            let (worker, mut commands) = mpsc::channel(4);
+            // Two seven-byte singleton bodies each carry a 192-byte charge.
+            let retained = BytePool::new(if fallback { 398 } else { 4096 });
+            let metrics = Arc::new(Metrics::default());
+            let admission = Admission {
+                input,
+                credits: Arc::new(Semaphore::new(8)),
+                bytes: Arc::new(Semaphore::new(4096)),
+                retained: retained.clone(),
+                binary_batch_size: 2,
+                binary_batch_bytes: 4096,
+                metrics: metrics.clone(),
+            };
+            for key in *b"ab" {
+                let body =
+                    wire::encode_binary_submission(&[BinaryOperation::Get { key: vec![key] }])
+                        .unwrap();
+                let body = retained.copy(&body).unwrap();
+                admission
+                    .try_group(ClientOperations::Binary {
+                        batches: vec![body],
+                        count: 1,
+                    })
+                    .unwrap()
+                    .unwrap();
+            }
+            let router = Router {
+                workers: vec![worker],
+                reply,
+                origin: test_origin(),
+                lanes: 1,
+                batch_size: 2,
+                wait: Duration::from_millis(250),
+                metrics: metrics.clone(),
+                sequence: 0,
+                pending: Vec::new(),
+                binary: BinaryPending::default(),
+                binary_target: 4096,
+                retained,
+                continuations: tokio::task::JoinSet::new(),
+                opened: None,
+            };
+            let task = tokio::spawn(router.run(rx));
+            let sizes: &[usize] = if fallback { &[1, 1] } else { &[2] };
+            for &count in sizes {
+                let work = timeout(Duration::from_secs(3), commands.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let LaneWork::Event(_, event, _) = work else {
+                    panic!("expected submission")
+                };
+                let Event::Admit(command) = *event else {
+                    panic!("expected admission")
+                };
+                let ReplyWork::Register { batch, replies, .. } = registrations.try_recv().unwrap()
+                else {
+                    panic!("expected registration")
+                };
+                assert_eq!(BatchId::of(&command), batch);
+                assert_eq!(crate::batch::len(&command), count);
+                assert_eq!(replies.len(), count);
+            }
+            assert!(commands.try_recv().is_err());
+            assert_eq!(
+                metrics.binary_combined_batches.load(Ordering::Relaxed),
+                u64::from(!fallback)
+            );
+            assert_eq!(
+                metrics.binary_merge_fallbacks.load(Ordering::Relaxed),
+                u64::from(fallback)
+            );
+            drop(admission);
+            assert!(task.await.unwrap().is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn split_binary_continuation_waits_for_apply_without_blocking_scalar_admission() {
+        let (input, rx) = mpsc::channel(4);
+        let (reply, mut registrations) = mpsc::channel(8);
+        let (worker, mut commands) = mpsc::channel(8);
+        let metrics = Arc::new(Metrics::default());
+        let retained = BytePool::new(4096);
+        let admission = Admission {
+            input,
+            credits: Arc::new(Semaphore::new(8)),
+            bytes: Arc::new(Semaphore::new(4096)),
+            retained: retained.clone(),
+            binary_batch_size: 1,
+            binary_batch_bytes: 4096,
+            metrics: metrics.clone(),
+        };
+        let chunks = (*b"ab").map(|key| {
+            let body =
+                wire::encode_binary_submission(&[BinaryOperation::Get { key: vec![key] }]).unwrap();
+            retained.copy(&body).unwrap()
+        });
+        let _results = admission
+            .try_group(ClientOperations::Binary {
+                batches: chunks.into(),
+                count: 2,
+            })
+            .unwrap()
+            .unwrap();
+        let owner = Router {
+            workers: vec![worker],
+            reply,
+            origin: test_origin(),
+            lanes: 2,
+            batch_size: 1,
+            wait: Duration::ZERO,
+            metrics,
+            sequence: 0,
+            pending: Vec::new(),
+            binary: BinaryPending::default(),
+            binary_target: 4096,
+            retained,
+            continuations: tokio::task::JoinSet::new(),
+            opened: None,
+        };
+        let task = tokio::spawn(owner.run(rx));
+        let first = timeout(Duration::from_secs(1), commands.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(first, LaneWork::Event(0, _, _)));
+        let ReplyWork::Register { mut replies, .. } = registrations.try_recv().unwrap() else {
+            panic!("expected registration")
+        };
+        let applied = replies[0].applied.take().unwrap();
+        let _scalar = admission
+            .try_submit(vec![Operation::Get { key: 31 }])
+            .unwrap()
+            .unwrap();
+        let independent = timeout(Duration::from_secs(1), commands.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(independent, LaneWork::Event(1, event, _)
+            if matches!(&*event, Event::Admit(c) if c.tail.binary().is_none())));
+        assert!(commands.try_recv().is_err());
+        applied.send(()).unwrap();
+        let next = timeout(Duration::from_secs(1), commands.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(next, LaneWork::Event(0, event, _)
+            if matches!(&*event, Event::Admit(c) if c.tail.binary().is_some())));
         drop(admission);
         assert!(task.await.unwrap().is_err());
     }

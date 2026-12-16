@@ -91,6 +91,8 @@ def cases(suite, topo):
             raise ValueError("key population exceeds key width")
     else:
         raise ValueError("client_protocol must be scalar or binary")
+    suite.setdefault("binary_batch_target_bytes", 256 * 1024)
+    integer(suite, "binary_batch_target_bytes", 1, BINARY_MAX_BODY)
     for key, (minimum, default) in _BYTE_SETTINGS.items():
         if default is None:
             default = min(64 * 1024**2, max(minimum, (suite["queue_capacity"] + suite["peer_batch"]) * 3751))
@@ -131,7 +133,7 @@ def cases(suite, topo):
                 "pipeline_rounds","app_window","queue_capacity","admission_operations","client_connections",
                 "keys","write_pct","warmup_seconds","send_lag_us",
                 "duration_seconds","drain_gap_seconds","request_timeout","seed","profile",
-                "client_protocol","key_bytes","value_bytes",*_BYTE_SETTINGS)}))
+                "client_protocol","key_bytes","value_bytes","binary_batch_target_bytes",*_BYTE_SETTINGS)}))
     if not out:
         raise ValueError("no compatible cases")
     return out
@@ -177,6 +179,8 @@ def server_env(case):
     for key in _BYTE_SETTINGS:
         if key in case:
             settings["RABIA_" + key.upper()] = str(case[key])
+    if "binary_batch_target_bytes" in case:
+        settings["RABIA_BINARY_BATCH_TARGET_BYTES"] = str(case["binary_batch_target_bytes"])
     if case.get("profile"):
         settings["RABIA_PROFILE"] = "1"
     return settings

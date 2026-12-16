@@ -29,6 +29,8 @@ def main(replicas, *, lanes, workers, batch, group, rate=0, wait_us=0, client_co
                  RABIA_CONSENSUS_BATCH=str(batch), RABIA_PEER_BATCH="16",
                  RABIA_BATCH_WAIT_US=str(wait_us))
         duration = 3 if profile else 1
+        if binary:
+            env["RABIA_STATS"] = "1"
         sources = {i: p / f"replica{i}" for i in range(replicas)}
         files=[(p/f"r{i}.log").open("w") for i in range(replicas)]
         procs=[]; drivers=[]
@@ -84,6 +86,9 @@ def main(replicas, *, lanes, workers, batch, group, rate=0, wait_us=0, client_co
                 assert result["sent_wire_bytes_s"] > result["ops_per_second"] * 20
                 assert result["received_wire_bytes_s"] > result["ops_per_second"] * 4
                 assert result["p999_ms"] >= result["p99_ms"]
+                samples = [sample for i in range(replicas)
+                           for sample in protocol_samples((p / f"r{i}.log").read_text())]
+                assert any(s.get("binary_combined_batches", 0) > 0 for s in samples), samples
             if client_cores > 1:
                 assert all(len(r["worker_cpu_seconds"]) == client_cores for r in records)
             if rate and group > 1:
@@ -148,7 +153,8 @@ if __name__=="__main__":
     parser.add_argument("--binary", action="store_true", help="exercise native RC01 groups")
     args = parser.parse_args()
     if args.binary:
-        main(3, lanes=4, workers=2, batch=8, group=8, rate=1600, client_cores=2, binary=True)
+        main(3, lanes=4, workers=2, batch=16, group=8, rate=1600, client_cores=2,
+             wait_us=40_000, binary=True)
     elif args.batch128:
         main(3, lanes=4, workers=2, batch=128, group=64, rate=12800,
              wait_us=50_000, client_cores=2, profile=True)
