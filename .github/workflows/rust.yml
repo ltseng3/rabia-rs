@@ -105,7 +105,7 @@ jobs:
           mkdir -p evidence/v16-oracle "$RUNNER_TEMP/etcd-v16"
           git rev-parse HEAD | tee evidence/v16-oracle/commit.txt
           python3 --version | tee evidence/v16-oracle/python.txt
-          sha256sum checks/v16_application_model.py checks/v16_etcd_oracle.py tests/python/test_v16_application_model.py tests/python/test_v16_etcd_oracle.py src/v16_application.rs src/v16_limits.rs src/application_order.rs src/application_slot.rs examples/v16b_oracle.rs | tee evidence/v16-oracle/source.sha256
+          sha256sum checks/v16_application_model.py checks/v16_etcd_oracle.py tests/python/test_v16_application_model.py tests/python/test_v16_etcd_oracle.py src/v16_application.rs src/v16_index.rs src/v16_prefix.rs src/v16_limits.rs src/application_order.rs src/application_slot.rs examples/v16b_oracle.rs | tee evidence/v16-oracle/source.sha256
           archive=etcd-v3.6.15-linux-amd64.tar.gz
           url=https://github.com/etcd-io/etcd/releases/download/v3.6.15
           (

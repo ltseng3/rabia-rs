@@ -281,28 +281,115 @@ probe again rejected stable `BTreeMap::range` before proof checking.
 | `src/runtime.rs` | `92aa56faf080d49e44a6167fd3a7f3a68a3244b0fcd155f290b2ba7e61604107` |
 | `examples/v16b_oracle.rs` | `a08d8197787e8741c058d6d83c5794e62037f5442769b024f0fe6d6233a8525a` |
 
-The typed result path has no native wire command, admission policy, or
-TCP reply mapping yet. Serving activation is gated on the byte-index
-proof below.
+### Conditional stable-index refinement
 
-### Production proof gate
+The application now uses the private `src/v16_index.rs` adapter for its
+one stable `BTreeMap<Arc<[u8]>, Stored>`. The ghost map is keyed by byte
+contents. Borrowed queries and interval endpoints use `[u8]`. The empty-map
+constructor uses the pinned library's existing proof. Key borrowing,
+sharing, unsigned lexicographic bound checks, and the empty reversed-range
+case are proved. `src/v16_prefix.rs` proves that incrementing the rightmost
+byte below `0xff` and truncating the suffix selects exactly the prefix
+matches. An all-`0xff` prefix uses an unbounded upper end.
 
-The corrected cursor spike proves a half-open traversal for primitive `u64`
-keys (2 verified, 0 errors) and rejects the inclusive-upper-bound mutation.
-The [cursor CI](https://github.com/ltseng3/rabia-rs/actions/runs/49850951738)
-contains the positive and negative outputs.
-It uses the isolated nightly-capable cursor API. The stable candidate uses
-`BTreeMap::range`, which lacks an applicable specification in the pinned
-Verus library. Borrowed byte-key equality and ordering must also be connected
-to the abstract byte sequence. An upstream key-equivalence fix is available
-in [Verus #3365](https://github.com/verus-lang/verus/pull/3365).
-The pinned toolchain and original proofs remain the baseline. Executable
-proof coverage for the candidate is limited to byte-budget and counter
-arithmetic. Activating the ordered store requires a checked byte index and
-traversal, refinement of revisions, preflight and change order, then
-integration with the actual ordered apply and reply paths. Transactions,
-historical reads, watches, durability, and the native etcd v3 adapter remain
-outside this checkpoint.
+| Trusted standard-library boundary | Contract used by the application |
+|---|---|
+| `own_key` | `Arc::from` preserves the input slice's bytes. |
+| `get` | Borrowed lookup returns the stored pair for exactly that byte sequence, or reports absence. |
+| `insert` and `remove` | Update or remove exactly the content key. All other logical entries are preserved. |
+| `range` | The ordered ghost sequence contains exactly the matching entries and their map values. A bounded seek requires a strictly increasing half-open interval. |
+| `ByteRange` view and `next` | The opaque standard iterator has a remaining sequence. Each successful call consumes its head. Exhaustion leaves the empty remainder. |
+
+`spec/v16_application_entry.rs` verifies the same executable kernel that
+Cargo builds. The proof covers prefix normalization, the match sequence,
+Range order, values, projection, counts and continuation flags, Put's
+revision and metadata transition, complete ordered deletion and
+before-images, and unchanged keyspace and revision on returned errors.
+It also checks Put's error priority and grounds scan, delete, and
+byte-budget errors in the declared limits. Since Range and DeleteRange
+can encounter multiple applicable limits, the proof's error witnesses
+are not a complete specification of the priority between those limits.
+The new-batch executor proves ordered composition of the same per-operation
+dispatcher with one returned position for each operation. The outer
+ordered slot and replay integration retains its separate tests and prior
+slot-admission proof. This is application refinement conditional on the
+listed standard-library contract.
+
+The pinned verifier rejects these standard-library declarations under
+`--no-cheating`. `checks/check_v16_application_proof.py` checks the exact
+reviewed adapter SHA-256, requires the pinned verifier to report just the
+seven expected diagnostics in its `--no-cheating` run, and then runs the
+application proof with the declared boundary enabled. Six diagnostics
+cover the forwarding functions and one covers the remaining-iterator
+view. The opaque iterator representation is part of the same boundary.
+The existing proof targets retain `--no-cheating`. The V16 mutation
+controls change executable code outside the six trusted bodies.
+
+Local verification used Rust `1.99.1`, Verus `0.2026.10.18.7d82994`, and
+the existing etcd `3.6.15` executable digest. The application proof
+reported 65 verified and 0 errors after the trust audit. All 80 mutations
+were rejected with proof errors. The ten new controls cover byte
+comparison, prefix construction, spurious Put rejection, incorrect Put
+metadata, an ignored Range upper bound, an incorrect continuation flag, incomplete deletion,
+mutating on a rejected delete, and re-executing the first command in a
+batch. The stable Rust tests passed 107 cases in each of debug and release,
+plus the separate ignored index-growth case. Formatting, strict Clippy,
+68 Python tests, the TCP, binary, persistent, pipeline, recovery, and
+admission smoke checks, and the before/after SMT outcomes passed. Against
+the pinned etcd executable, 28 gateway cases and all 27 applicable Rust
+candidate cases matched. The original Coq reproduction was not rerun for
+this increment.
+
+```bash
+VERUS_BIN=/path/to/pinned/verus python3 checks/check_v16_application_proof.py
+VERUS_BIN=/path/to/pinned/verus python3 checks/check_verus_mutations.py
+cargo test --locked --all-targets
+cargo test --locked --all-targets --release
+```
+
+| Proof or ownership source | SHA-256 |
+|---|---|
+| `src/v16_application.rs` | `da207c3e79bd120c79ace42c8a87af39823e0a6b230809144f71fbeba8646358` |
+| `src/v16_index.rs` | `6bdb90261403fa90d2037db0feadc9d577fae9a66851bf2eeaebd1fb67b7acd4` |
+| `src/v16_prefix.rs` | `345a09109bdc06ea6efc70591f529b3fb77852a401b43a012aa38101d4ad3c7c` |
+| `src/v16_reply_budget.rs` | `079063508477ae82f6d70fb5b2982a127c06210708e22e0e2fc42648f249bf8e` |
+
+### Candidate reply ownership and serving gate
+
+`src/v16_reply_budget.rs` reserves checked aggregate credits before an
+origin group is admitted. It charges worst-case logical reply and change
+bytes, fixed charges for the emitted records, and a declared transport
+buffer budget. The single-use reservation checks the admitted group size
+and policy before installing its decision. Logical and encoded reply
+owners carry the credit across handoff, cancellation, and writer lifetime.
+Encoding receives a fixed mutable slice and can expose only a checked
+prefix. A too-large length or encoder error returns the same applied
+result and credit for retry or cancellation. Local reservation refusal
+does not enter replicated execution as an operation error.
+
+This accounting bounds the declared charges and fixed encoded buffer
+lengths. Shared backing ownership, spare vector capacity, allocator and
+queue overhead, and scratch allocations need separate accounting before
+the TCP queue can use it as a memory bound. A conservative worst-case
+reservation may reduce concurrent admission for small requests. Encoding
+allocates and zeroes the declared buffer, whose capacity stays charged
+through the writer. The stable index still seeks through the tree. The
+proved bytewise endpoint check may cost more on long common prefixes than
+the previous slice comparison. The CloudLab sweep above predates this
+proof and reply checkpoint.
+
+The local release microbenchmark (`cargo run --locked --release --example
+v16b_timing`) measured 174.0 ns for a near-tail exact read and 787.7 ns
+for a 256-match range returning one entry at 131,072 live keys. It uses
+hot keys in a single process and measures the kernel alone. Throughput
+and tail latency with V16b enabled require a distributed measurement.
+
+The TCP service continues to dispatch to the existing store. Serving the
+candidate requires an agreed versioned wire format and limit policy,
+credit transfer through the live ingress, apply, and reply queues, and a
+homogeneous distributed test run with the candidate enabled. Transactions,
+history, watches, durability, and the native etcd v3 adapter are separate
+milestones.
 
 ## V16a.2 — isolated cursor feasibility investigation (not a production change)
 

@@ -85,6 +85,8 @@ jobs:
           git rev-parse HEAD
           rustc --version
           bash checks/run_verus.sh
+      - name: Verify executable V16b application against the reviewed index contracts
+        run: python3 checks/check_v16_application_proof.py
       - name: Verify operational bridge independently
         if: always()
         shell: bash
@@ -172,6 +174,7 @@ jobs:
             evidence/binary-store/
             evidence/v16-application/
             evidence/v16-accounting/
+            evidence/v16-application-refinement/
             evidence/v16-index/
           if-no-files-found: warn
   coq:

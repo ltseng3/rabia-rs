@@ -163,6 +163,27 @@ CASES=[
      "if has_batch == empty {", "if false {"),
     ("application_slot_advances_twice", "application_slot.rs",
      "Ok(slot + 1)", "Ok(slot + 2)"),
+    ("v16_byte_order_includes_equal", "v16_index.rs",
+     "if a[i] < b[i] {", "if a[i] <= b[i] {"),
+    ("v16_prefix_skips_increment", "v16_prefix.rs",
+     "upper[last] = byte + 1;", "upper[last] = byte;"),
+    ("v16_prefix_keeps_suffix", "v16_prefix.rs",
+     "slice_subrange(prefix, 0, end_len)", "slice_subrange(prefix, 0, prefix.len())"),
+    ("v16_executable_put_wrong_revision", "v16_application.rs",
+     "mod_revision: revision,", "mod_revision: create_revision,"),
+    ("v16_executable_put_rejects_all_keys", "v16_application.rs",
+     "if key.is_empty() {\n            return Err(Error::EmptyKey);", "if true {\n            return Err(Error::EmptyKey);"),
+    ("v16_executable_range_ignores_upper", "v16_application.rs",
+     "Scan::Interval(self.entries.range(start, Some(end)))", "Scan::Interval(self.entries.range(start, None))"),
+    ("v16_executable_range_hides_more", "v16_application.rs",
+     "more: !count_only && entries.len() < count", "more: false"),
+    ("v16_executable_delete_keeps_key", "v16_application.rs",
+     "self.entries.remove(key_bytes(&before.key));", "let _ = key_bytes(&before.key);"),
+    ("v16_executable_delete_mutates_on_error", "v16_application.rs",
+     "let matches = self.plan_delete(span, prev_kv)?;",
+     "let matches = match self.plan_delete(span, prev_kv) { Ok(matches) => matches, Err(err) => { self.revision = 1; return Err(err); } };"),
+    ("v16_executable_batch_repeats_first_operation", "v16_application.rs",
+     "let result = self.execute(&operations[i]);", "let result = self.execute(&operations[0]);"),
 
 ]
 
@@ -177,12 +198,26 @@ def main():
             for src in ("rules.rs","sender_row.rs","kv.rs","ledger.rs","batch_apply.rs","decided_log.rs","pipeline.rs","sparse_decisions.rs","payload.rs","binary_store.rs","v16_limits.rs","application_slot.rs"):
                 shutil.copyfile(ROOT/"src"/src,p/src)
             target=p/file
+            v16_refinement = file in ("v16_index.rs", "v16_prefix.rs", "v16_application.rs")
+            if v16_refinement:
+                (p/"spec").mkdir()
+                (p/"src").mkdir()
+                for src in ("v16_application_entry.rs", "v16_application_model.rs"):
+                    shutil.copyfile(ROOT/"spec"/src,p/"spec"/src)
+                for src in ("v16_application.rs", "v16_index.rs", "v16_prefix.rs", "v16_limits.rs", "payload.rs"):
+                    shutil.copyfile(ROOT/"src"/src,p/"src"/src)
+                target=p/"src"/file
             s=target.read_text()
             if s.count(old)!=1:
                 raise RuntimeError(f"{name}: mutation anchor not unique ({s.count(old)})")
             target.write_text(s.replace(old,new))
             command=[VERUS,"--no-cheating"]
             entry=file
+            if v16_refinement:
+                # The positive V16 gate checks the trusted index and audits the
+                # exact allowlist. These mutants affect executable proof code.
+                command=[VERUS,"--crate-type=lib"]
+                entry="spec/v16_application_entry.rs"
             if file in ("rules.rs","sender_row.rs","kv.rs","payload.rs","v16_limits.rs","application_slot.rs"):
                 command.append("--crate-type=lib")
             if file=="binary_store.rs":

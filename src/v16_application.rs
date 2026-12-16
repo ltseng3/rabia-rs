@@ -1,16 +1,23 @@
 //! Experimental sequential current-state application for normalized byte operations.
 //! The server does not dispatch commands to this module.
+#![allow(unexpected_cfgs)] // verus_keep_ghost selects the standalone kernel proof.
 
+#[cfg(not(verus_keep_ghost))]
 use crate::application_order::{ApplicationOrder, Install};
+#[cfg(not(verus_keep_ghost))]
 pub use crate::application_slot::SlotError;
+#[cfg(not(verus_keep_ghost))]
 use crate::batch::BatchId;
 use crate::payload::SharedPayload;
+use crate::v16_index::{ByteIndex, ByteRange, bytes_lt, key_bytes, own_key, share_key};
 use crate::v16_limits::{charge_entry, next_counter};
+#[cfg(not(verus_keep_ghost))]
 use crate::{MAX_BATCH, Slot};
 use std::borrow::Cow;
-use std::collections::BTreeMap;
-use std::ops::Bound::{Excluded, Included, Unbounded};
 use std::sync::Arc;
+use vstd::prelude::*;
+
+verus! {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Span<'a> {
@@ -20,26 +27,64 @@ pub enum Span<'a> {
 }
 
 impl<'a> Span<'a> {
-    /// Normalize an unsigned-byte prefix to an interval.
-    pub fn prefix(prefix: &'a [u8]) -> Result<Self, Error> {
-        if prefix.is_empty() {
-            return Err(Error::InvalidSpan);
+    pub closed spec fn model(&self) -> crate::v16_application_model::Span {
+        match self {
+            Self::Exact(start) => crate::v16_application_model::Span { start: start@, end: None, unbounded: false },
+            Self::HalfOpen { start, end } => crate::v16_application_model::Span { start: start@, end: Some(end@), unbounded: false },
+            Self::From(start) => crate::v16_application_model::Span { start: start@, end: None, unbounded: true },
         }
-        let Some(last) = prefix.iter().rposition(|&byte| byte != u8::MAX) else {
-            return Ok(Self::From(prefix));
-        };
-        let mut end = prefix[..=last].to_vec();
-        end[last] += 1;
-        Ok(Self::HalfOpen {
-            start: prefix,
-            end: Cow::Owned(end),
-        })
     }
 
-    fn start(&self) -> &[u8] {
+    fn start(&self) -> (out: &[u8])
+        ensures out@ == self.model().start,
+    {
         match self {
             Self::Exact(start) | Self::HalfOpen { start, .. } | Self::From(start) => start,
         }
+    }
+}
+
+// Keep the Cow's view available for the verified borrow-to-slice projection.
+#[allow(clippy::ptr_arg)]
+fn end_bytes<'b>(end: &'b Cow<'_, [u8]>) -> (out: &'b [u8])
+    ensures out@ == end@,
+{
+    match end {
+        Cow::Borrowed(bytes) => bytes,
+        Cow::Owned(bytes) => bytes.as_slice(),
+    }
+}
+
+impl<'a> Span<'a> {
+    /// Normalize an unsigned-byte prefix to an interval.
+    pub fn prefix(prefix: &'a [u8]) -> (out: Result<Self, Error>)
+        ensures match out {
+            Ok(span) => crate::v16_application_model::span_valid(span.model())
+                && forall|key: Seq<u8>| crate::v16_prefix::starts_with(key, prefix@)
+                    == #[trigger] crate::v16_application_model::in_span(span.model(), key),
+            Err(error) => error is InvalidSpan && prefix@.len() == 0,
+        },
+    {
+        if prefix.is_empty() {
+            return Err(Error::InvalidSpan);
+        }
+        let upper = crate::v16_prefix::prefix_end(prefix);
+        let ghost bound = crate::v16_prefix::upper_view(upper);
+        let span = match upper {
+            None => Self::From(prefix),
+            Some(end) => Self::HalfOpen { start: prefix, end: Cow::Owned(end) },
+        };
+        proof {
+            assert forall|key: Seq<u8>|
+                crate::v16_index::key_in(key, prefix@, bound)
+                == #[trigger] crate::v16_application_model::in_span(span.model(), key) by {
+                assert(crate::v16_index::lex_lt(prefix@, key) == crate::v16_application_model::lex_lt(prefix@, key));
+                if let Some(end) = bound {
+                    assert(crate::v16_index::lex_lt(key, end) == crate::v16_application_model::lex_lt(key, end));
+                }
+            };
+        }
+        Ok(span)
     }
 }
 
@@ -130,10 +175,64 @@ struct Stored {
 }
 
 impl Stored {
-    fn entry(&self, key: &Arc<[u8]>, keys_only: bool) -> Entry {
+    spec fn logical(&self) -> crate::v16_application_model::Entry {
+        crate::v16_application_model::Entry {
+            value: self.value.view(),
+            create_revision: self.create_revision as int,
+            mod_revision: self.mod_revision as int,
+            version: self.version as int,
+        }
+    }
+
+    fn entry(&self, key: &Arc<[u8]>, keys_only: bool) -> (out: Entry)
+        ensures
+            out.key_view() == crate::v16_index::key_view(key),
+            out.logical() == (crate::v16_application_model::Entry {
+                value: if keys_only { Seq::empty() } else { self.value.view() },
+                create_revision: self.create_revision as int,
+                mod_revision: self.mod_revision as int,
+                version: self.version as int,
+            }),
+            out.value.is_none() == keys_only,
+    {
         Entry {
-            key: Arc::clone(key),
-            value: (!keys_only).then(|| self.value.share()),
+            key: share_key(key),
+            value: if keys_only { None } else { Some(self.value.share()) },
+            create_revision: self.create_revision,
+            mod_revision: self.mod_revision,
+            version: self.version,
+        }
+    }
+}
+
+impl Entry {
+    spec fn key_view(&self) -> Seq<u8> {
+        crate::v16_index::key_view(&self.key)
+    }
+
+    spec fn logical(&self) -> crate::v16_application_model::Entry {
+        crate::v16_application_model::Entry {
+            value: match self.value {
+                Some(value) => value.view(),
+                None => Seq::empty(),
+            },
+            create_revision: self.create_revision as int,
+            mod_revision: self.mod_revision as int,
+            version: self.version as int,
+        }
+    }
+
+    #[allow(clippy::manual_map)] // Verify the borrowed referent of the Option in each branch.
+    fn share(&self) -> (out: Self)
+        ensures out.key_view() == self.key_view(), out.logical() == self.logical(),
+            out.value.is_none() == self.value.is_none(),
+    {
+        Self {
+            key: share_key(&self.key),
+            value: match &self.value {
+                Some(value) => Some(value.share()),
+                None => None,
+            },
             create_revision: self.create_revision,
             mod_revision: self.mod_revision,
             version: self.version,
@@ -142,17 +241,54 @@ impl Stored {
 }
 
 pub struct Application {
-    entries: BTreeMap<Arc<[u8]>, Stored>,
+    entries: ByteIndex<Stored>,
     revision: i64,
     limits: Limits,
 }
 
+enum Scan<'a> {
+    Exact(Option<(&'a Arc<[u8]>, &'a Stored)>),
+    Interval(ByteRange<'a, Stored>),
+}
+
+impl<'a> View for Scan<'a> {
+    type V = Seq<(Seq<u8>, Stored)>;
+
+    closed spec fn view(&self) -> Self::V {
+        match self {
+            Self::Exact(Some((key, stored))) => seq![(crate::v16_index::key_view(*key), **stored)],
+            Self::Exact(None) => Seq::empty(),
+            Self::Interval(iter) => iter@,
+        }
+    }
+}
+
+impl<'a> Scan<'a> {
+    fn next(&mut self) -> (out: Option<(&'a Arc<[u8]>, &'a Stored)>)
+        ensures match out {
+            Some((key, stored)) => old(self)@.len() > 0
+                && (crate::v16_index::key_view(key), *stored) == old(self)@[0]
+                && final(self)@ == old(self)@.skip(1),
+            None => old(self)@.len() == 0 && final(self)@ == old(self)@,
+        },
+    {
+        match self {
+            Self::Exact(item) => item.take(),
+            Self::Interval(iter) => iter.next(),
+        }
+    }
+}
+
+} // verus!
+
+#[cfg(not(verus_keep_ghost))]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum InstallError {
     Slot(SlotError),
     BatchTooLarge,
 }
 
+#[cfg(not(verus_keep_ghost))]
 #[derive(Debug, Eq, PartialEq)]
 pub enum Installed {
     Empty,
@@ -164,11 +300,13 @@ pub enum Installed {
 }
 
 /// Applies normalized operations at the global ordered application boundary.
+#[cfg(not(verus_keep_ghost))]
 pub struct OrderedApplication {
     application: Application,
     order: ApplicationOrder,
 }
 
+#[cfg(not(verus_keep_ghost))]
 impl OrderedApplication {
     pub fn new(limits: Limits) -> Self {
         Self {
@@ -183,6 +321,10 @@ impl OrderedApplication {
 
     pub fn revision(&self) -> i64 {
         self.application.revision()
+    }
+
+    pub(crate) fn reply_limits(&self) -> Limits {
+        self.application.limits
     }
 
     /// Install a decision whose provenance and immutable batch identity were
@@ -208,22 +350,25 @@ impl OrderedApplication {
             Install::Replay => Ok(Installed::Replay),
             Install::Execute(batch) => Ok(Installed::Applied {
                 batch,
-                results: operations
-                    .iter()
-                    .map(|op| self.application.execute(op))
-                    .collect(),
+                results: self.application.execute_batch(operations),
             }),
         }
     }
 }
 
+verus! {
+
 impl Application {
-    pub fn new(limits: Limits) -> Self {
-        Self {
-            entries: BTreeMap::new(),
+    pub fn new(limits: Limits) -> (out: Self)
+        ensures out.model() == crate::v16_application_model::initial(), out.policy() == limits,
+    {
+        let out = Self {
+            entries: ByteIndex::new(),
             revision: 1,
             limits,
-        }
+        };
+        proof { assert(out.model().entries =~= Map::<Seq<u8>, crate::v16_application_model::Entry>::empty()); }
+        out
     }
 
     pub fn revision(&self) -> i64 {
@@ -232,11 +377,15 @@ impl Application {
 
     /// Execute one already ordered, normalized operation. Errors leave the
     /// map and revision intact and produce no changes.
-    pub fn apply(&mut self, operation: Operation<'_>) -> Result<Applied, Error> {
+    pub fn apply(&mut self, operation: Operation<'_>) -> (out: Result<Applied, Error>)
+        ensures application_step(old(self), final(self), &operation, out),
+    {
         self.execute(&operation)
     }
 
-    fn execute(&mut self, operation: &Operation<'_>) -> Result<Applied, Error> {
+    fn execute(&mut self, operation: &Operation<'_>) -> (out: Result<Applied, Error>)
+        ensures application_step(old(self), final(self), operation, out),
+    {
         match operation {
             Operation::Range {
                 span,
@@ -253,28 +402,366 @@ impl Application {
         }
     }
 
-    fn matching<'a>(
-        &'a self,
-        span: &Span<'_>,
-    ) -> impl Iterator<Item = (&'a Arc<[u8]>, &'a Stored)> + use<'a> {
-        // This is the only seeked traversal boundary. Bounds are borrowed
-        // during the tree seek, and the returned iterator borrows the map.
-        let (exact, interval) = match span {
-            Span::Exact(key) => (self.entries.get_key_value(*key), None),
-            Span::HalfOpen { start, end } if *start < end.as_ref() => (
-                None,
-                Some(
-                    self.entries
-                        .range::<[u8], _>((Included(*start), Excluded(end.as_ref()))),
-                ),
-            ),
-            Span::HalfOpen { .. } => (None, None),
-            Span::From(start) => (
-                None,
-                Some(self.entries.range::<[u8], _>((Included(*start), Unbounded))),
-            ),
-        };
-        exact.into_iter().chain(interval.into_iter().flatten())
+
+    fn execute_batch(&mut self, operations: &[Operation<'_>]) -> (out: Vec<Result<Applied, Error>>)
+        ensures
+            out@.len() == operations@.len(),
+            exists|trace: Seq<Application>| #[trigger] batch_steps(operations@, out@, trace)
+                && trace[0] == *old(self) && trace.last() == *final(self),
+    {
+        let mut results = Vec::with_capacity(operations.len());
+        let mut i = 0;
+        let ghost initial = *self;
+        let ghost mut trace = seq![initial];
+        while i < operations.len()
+            invariant
+                i <= operations.len(), results@.len() == i,
+                trace[0] == initial, trace.last() == *self,
+                batch_steps(operations@.take(i as int), results@, trace),
+            decreases operations.len() - i,
+        {
+            let ghost past = trace;
+            let ghost prior_results = results@;
+            let result = self.execute(&operations[i]);
+            results.push(result);
+            proof {
+                trace = past.push(*self);
+                let next_ops = operations@.take(i as int + 1);
+                let prior_ops = operations@.take(i as int);
+                assert forall|j: int| 0 <= j <= i implies
+                    #[trigger] application_step(&trace[j], &trace[j + 1], &next_ops[j], results@[j]) by {
+                    if j < i {
+                        assert(trace[j] == past[j] && trace[j + 1] == past[j + 1]);
+                        assert(next_ops[j] == prior_ops[j] && results@[j] == prior_results[j]);
+                    } else {
+                        assert(j == i && next_ops[j] == operations@[j] && results@[j] == result);
+                        assert(trace[j] == past.last() && trace[j + 1] == *self);
+                    }
+                };
+                assert(batch_steps(next_ops, results@, trace));
+            }
+            i += 1;
+        }
+        proof {
+            assert(operations@.take(i as int) =~= operations@);
+            assert(exists|history: Seq<Application>| #[trigger] batch_steps(operations@, results@, history)
+                && history[0] == initial && history.last() == *self);
+        }
+        results
+    }
+}
+
+
+spec fn batch_steps(
+    operations: Seq<Operation<'_>>,
+    replies: Seq<Result<Applied, Error>>,
+    trace: Seq<Application>,
+) -> bool {
+    &&& replies.len() == operations.len()
+    &&& trace.len() == operations.len() + 1
+    &&& forall|i: int| 0 <= i < operations.len() ==>
+        #[trigger] application_step(&trace[i], &trace[i + 1], &operations[i], replies[i])
+}
+pub closed spec fn application_step(
+    before: &Application,
+    after: &Application,
+    operation: &Operation<'_>,
+    outcome: Result<Applied, Error>,
+) -> bool {
+    &&& before.limits == after.limits
+    &&& match outcome {
+        Err(error) => before.model() == after.model() && match operation {
+            Operation::Range { span, limit, keys_only, count_only } =>
+                before.range_error(span, *limit, *keys_only, *count_only, error),
+            Operation::Put { key, value, prev_kv } =>
+                put_error(before.model(), before.limits, key@, value.view(), *prev_kv) == Some(error),
+            Operation::DeleteRange { span, prev_kv } => before.delete_error(span, *prev_kv, error),
+        },
+        Ok(applied) => match operation {
+            Operation::Range { span, limit, count_only, .. } => {
+                &&& before.model() == after.model()
+                &&& applied.revision as int == before.model().revision
+                &&& match applied.response {
+                    Response::Range { entries, count, more } => {
+                        &&& count as nat == crate::v16_application_model::range_count(before.model(), span.model())
+                        &&& if *count_only { entries@.len() == 0 && !more } else {
+                            &&& crate::v16_application_model::range_keys(before.model(), span.model(), *limit as int, response_keys(entries@))
+                            &&& more == (entries@.len() < count)
+                        }
+                    },
+                    _ => false,
+                }
+            },
+            Operation::Put { key, value, .. } => {
+                let expected = crate::v16_application_model::put(before.model(), key@, value.view());
+                expected.status is Ok && after.model() == expected.next && applied.response is Put
+            },
+            Operation::DeleteRange { span, .. } => {
+                let expected = crate::v16_application_model::delete(before.model(), span.model());
+                expected.status is Ok && after.model() == expected.next && applied.response is DeleteRange
+            },
+        },
+    }
+}
+
+spec fn project(entries: Map<Seq<u8>, Stored>) -> Map<Seq<u8>, crate::v16_application_model::Entry> {
+    Map::new(entries.dom(), |k: Seq<u8>| entries[k].logical())
+}
+
+spec fn scan_keys(pairs: Seq<(Seq<u8>, Stored)>) -> Seq<Seq<u8>> {
+    pairs.map_values(|pair: (Seq<u8>, Stored)| pair.0)
+}
+
+spec fn response_keys(entries: Seq<Entry>) -> Seq<Seq<u8>> {
+    entries.map_values(|entry: Entry| entry.key_view())
+}
+
+spec fn projected_entry(entry: Entry, pair: (Seq<u8>, Stored), keys_only: bool) -> bool {
+    let stored = pair.1.logical();
+    &&& entry.key_view() == pair.0
+    &&& entry.value.is_none() == keys_only
+    &&& entry.logical().value == if keys_only { Seq::<u8>::empty() } else { stored.value }
+    &&& entry.create_revision as int == stored.create_revision
+    &&& entry.mod_revision as int == stored.mod_revision
+    &&& entry.version as int == stored.version
+}
+
+spec fn result_len(count: int, limit: int, count_only: bool) -> int {
+    if count_only { 0 } else if limit == 0 || count <= limit { count } else { limit }
+}
+
+spec fn image_bytes(entry: Entry) -> nat {
+    entry.key_view().len() + entry.logical().value.len() + 24
+}
+
+spec fn entry_bytes(entries: Seq<Entry>) -> nat
+    decreases entries.len(),
+{
+    if entries.len() == 0 { 0 } else { entry_bytes(entries.drop_last()) + image_bytes(entries.last()) }
+}
+
+spec fn scanned_bytes(pairs: Seq<(Seq<u8>, Stored)>, keys_only: bool) -> nat
+    decreases pairs.len(),
+{
+    if pairs.len() == 0 { 0 } else {
+        let last = pairs.last();
+        scanned_bytes(pairs.drop_last(), keys_only) + last.0.len()
+            + if keys_only { 24 } else { last.1.value.view().len() + 24 }
+    }
+}
+
+proof fn scanned_bytes_step(pairs: Seq<(Seq<u8>, Stored)>, i: int, keys_only: bool)
+    requires 0 <= i < pairs.len(),
+    ensures scanned_bytes(pairs.take(i + 1), keys_only) == scanned_bytes(pairs.take(i), keys_only)
+        + pairs[i].0.len() + if keys_only { 24 } else { pairs[i].1.value.view().len() + 24 },
+{
+    assert(pairs.take(i + 1).drop_last() =~= pairs.take(i));
+    assert(pairs.take(i + 1).last() == pairs[i]);
+}
+
+spec fn scan_is_model(app: &Application, span: &Span<'_>, pairs: Seq<(Seq<u8>, Stored)>) -> bool {
+    &&& scan_keys(pairs).to_set() == crate::v16_application_model::matching(app.model(), span.model())
+    &&& forall|i: int| 0 <= i < pairs.len() ==> {
+        let pair = #[trigger] pairs[i];
+        app.entries@.contains_key(pair.0) && app.entries@[pair.0] == pair.1
+    }
+    &&& forall|i: int, j: int| #![trigger pairs[i], pairs[j]]
+        0 <= i < j < pairs.len() ==> crate::v16_application_model::lex_lt(pairs[i].0, pairs[j].0)
+}
+
+proof fn range_key_prefix(
+    state: crate::v16_application_model::Keyspace,
+    span: crate::v16_application_model::Span,
+    all: Seq<Seq<u8>>,
+    limit: int,
+    len: int,
+)
+    requires
+        crate::v16_application_model::span_valid(span),
+        0 <= limit <= i64::MAX,
+        all.to_set() == crate::v16_application_model::matching(state, span),
+        forall|i: int, j: int| #![trigger all[i], all[j]]
+            0 <= i < j < all.len() ==> crate::v16_application_model::lex_lt(all[i], all[j]),
+        len == result_len(all.len() as int, limit, false),
+    ensures
+        all.len() == crate::v16_application_model::range_count(state, span),
+        crate::v16_application_model::range_keys(state, span, limit, all.take(len)),
+{
+    assert forall|i: int, j: int| #![trigger all[i], all[j]]
+        0 <= i < j < all.len() implies all[i] != all[j] by {
+        if all[i] == all[j] {
+            crate::v16_index::lex_irreflexive(all[i]);
+        }
+    };
+    assert(all.no_duplicates());
+    all.unique_seq_to_set();
+    all.to_set_ensures();
+    let prefix = all.take(len);
+    assert(prefix.no_duplicates());
+    assert forall|i: int| 0 <= i < prefix.len() implies all.to_set().contains(#[trigger] prefix[i]) by {
+        assert(prefix[i] == all[i]);
+    };
+    assert forall|key: Seq<u8>| #[trigger] all.to_set().contains(key) && !prefix.contains(key)
+        implies forall|i: int| 0 <= i < prefix.len() ==>
+            crate::v16_application_model::lex_lt(#[trigger] prefix[i], key) by {
+        let k = choose|k: int| 0 <= k < all.len() && #[trigger] all[k] == key;
+        if k < len { assert(prefix[k] == key); }
+        assert(k >= len);
+    };
+}
+
+spec fn delete_plan_ok(
+    source: Map<Seq<u8>, Stored>,
+    staged: Seq<Entry>,
+    keys: Seq<Seq<u8>>,
+    expected: crate::v16_application_model::DeleteOutcome,
+    revision: i64,
+) -> bool {
+    &&& expected.status is Ok
+    &&& revision as int == expected.next.revision
+    &&& keys == response_keys(staged)
+    &&& keys.to_set() == expected.removed.dom()
+    &&& keys.no_duplicates()
+    &&& forall|i: int, j: int| #![trigger keys[i], keys[j]]
+        0 <= i < j < keys.len() ==> crate::v16_application_model::lex_lt(keys[i], keys[j])
+    &&& forall|i: int| 0 <= i < staged.len() ==> {
+        let entry = #[trigger] staged[i];
+        expected.removed.contains_key(entry.key_view())
+            && entry.logical() == expected.removed[entry.key_view()] && entry.value.is_some()
+    }
+    &&& project(source.remove_keys(keys.to_set())) == expected.next.entries
+}
+
+spec fn index_matches(entries: Map<Seq<u8>, Stored>, span: crate::v16_application_model::Span) -> Set<Seq<u8>> {
+    if span.unbounded || span.end.is_some() {
+        crate::v16_index::keys_in(entries, span.start, span.end)
+    } else if entries.contains_key(span.start) {
+        set![span.start]
+    } else {
+        Set::empty()
+    }
+}
+
+proof fn model_matches(state: crate::v16_application_model::Keyspace, entries: Map<Seq<u8>, Stored>, span: crate::v16_application_model::Span)
+    requires state.entries == project(entries), !span.unbounded || span.end.is_none(),
+    ensures crate::v16_application_model::matching(state, span) == index_matches(entries, span),
+{
+    let left = crate::v16_application_model::matching(state, span);
+    let right = index_matches(entries, span);
+    assert forall|k: Seq<u8>| #[trigger] left.contains(k) <==> #[trigger] right.contains(k) by {
+        assert(crate::v16_index::lex_lt(span.start, k) == crate::v16_application_model::lex_lt(span.start, k));
+        if let Some(end) = span.end {
+            assert(crate::v16_index::lex_lt(k, end) == crate::v16_application_model::lex_lt(k, end));
+        }
+    };
+    assert(left =~= right);
+}
+
+spec fn put_previous(
+    actual: Option<Entry>,
+    expected: Option<crate::v16_application_model::Entry>,
+    key: Seq<u8>,
+    enabled: bool,
+) -> bool {
+    match (actual, expected) {
+        (Some(entry), Some(previous)) => enabled && entry.key_view() == key
+            && entry.logical() == previous && entry.value.is_some(),
+        (None, None) => true,
+        (None, Some(_)) => !enabled,
+        (Some(_), None) => false,
+    }
+}
+
+spec fn put_error(
+    state: crate::v16_application_model::Keyspace,
+    limits: Limits,
+    key: Seq<u8>,
+    value: Seq<u8>,
+    prev_kv: bool,
+) -> Option<Error> {
+    let present = state.entries.contains_key(key);
+    let old = state.entries[key];
+    let old_bytes = if present { key.len() + old.value.len() + 24 } else { 0nat };
+    let new_bytes = key.len() + value.len() + 24;
+    if key.len() == 0 {
+        Some(Error::EmptyKey)
+    } else if state.revision < 0 || state.revision == i64::MAX {
+        Some(Error::CounterExhausted)
+    } else if old_bytes > limits.change_bytes {
+        Some(Error::ChangeLimit)
+    } else if prev_kv && old_bytes > limits.response_bytes {
+        Some(Error::ResponseLimit)
+    } else if present && (old.version < 0 || old.version == i64::MAX) {
+        Some(Error::CounterExhausted)
+    } else if old_bytes + new_bytes > limits.change_bytes {
+        Some(Error::ChangeLimit)
+    } else {
+        None
+    }
+}
+
+impl Application {
+    pub closed spec fn policy(&self) -> Limits {
+        self.limits
+    }
+
+    pub closed spec fn model(&self) -> crate::v16_application_model::Keyspace {
+        crate::v16_application_model::Keyspace {
+            revision: self.revision as int,
+            entries: project(self.entries@),
+        }
+    }
+
+    fn matching<'a>(&'a self, span: &Span<'_>) -> (cursor: Scan<'a>)
+        ensures
+            scan_keys(cursor@).to_set() == crate::v16_application_model::matching(self.model(), span.model()),
+            forall|i: int| 0 <= i < cursor@.len() ==> {
+                let pair = #[trigger] cursor@[i];
+                self.entries@.contains_key(pair.0) && self.entries@[pair.0] == pair.1
+            },
+            forall|i: int, j: int| #![trigger cursor@[i], cursor@[j]]
+                0 <= i < j < cursor@.len() ==> crate::v16_application_model::lex_lt(cursor@[i].0, cursor@[j].0),
+    {
+        proof { model_matches(self.model(), self.entries@, span.model()); }
+        match span {
+            Span::Exact(key) => {
+                let cursor = Scan::Exact(self.entries.get(key));
+                proof {
+                    if self.entries@.contains_key((*key)@) {
+                        assert(scan_keys(cursor@) =~= seq![(*key)@]);
+                        Seq::<Seq<u8>>::empty().lemma_push_to_set_commute((*key)@);
+                        assert(scan_keys(cursor@).to_set() =~= set![(*key)@]);
+                    } else {
+                        assert(scan_keys(cursor@) =~= Seq::<Seq<u8>>::empty());
+                        assert(scan_keys(cursor@).to_set() =~= Set::<Seq<u8>>::empty());
+                    }
+                }
+                cursor
+            },
+            Span::HalfOpen { start, end } => {
+                let end = end_bytes(end);
+                if bytes_lt(start, end) {
+                    Scan::Interval(self.entries.range(start, Some(end)))
+                } else {
+                    proof { crate::v16_index::reversed_keys_empty(self.entries@, (*start)@, end@); }
+                    Scan::Exact(None)
+                }
+            },
+            Span::From(start) => Scan::Interval(self.entries.range(start, None)),
+        }
+    }
+
+    spec fn range_error(&self, span: &Span<'_>, limit: i64, keys_only: bool, count_only: bool, error: Error) -> bool {
+        match error {
+            Error::InvalidSpan => span.model().start.len() == 0,
+            Error::InvalidLimit => span.model().start.len() > 0 && limit < 0,
+            Error::ScanLimit => crate::v16_application_model::range_count(self.model(), span.model()) > self.limits.scan_entries,
+            Error::ResponseLimit => !count_only && exists|pairs: Seq<(Seq<u8>, Stored)>, i: int|
+                scan_is_model(self, span, pairs) && 0 <= i < pairs.len()
+                    && i < self.limits.scan_entries && (limit == 0 || i < limit)
+                    && #[trigger] scanned_bytes(pairs.take(i + 1), keys_only) > self.limits.response_bytes,
+            _ => false,
+        }
     }
 
     fn range(
@@ -283,59 +770,387 @@ impl Application {
         limit: i64,
         keys_only: bool,
         count_only: bool,
-    ) -> Result<Applied, Error> {
-        if span.start().is_empty() {
-            return Err(Error::InvalidSpan);
-        }
-        if limit < 0 {
-            return Err(Error::InvalidLimit);
-        }
-        let max_results = if limit == 0 {
-            usize::MAX
-        } else {
-            usize::try_from(limit).unwrap_or(usize::MAX)
-        };
+    ) -> (out: Result<Applied, Error>)
+        ensures match out {
+            Ok(applied) => {
+                &&& applied.revision == self.revision
+                &&& applied.changes@.len() == 0
+                &&& match applied.response {
+                    Response::Range { entries, count, more } => {
+                        &&& count as nat == crate::v16_application_model::range_count(self.model(), span.model())
+                        &&& count <= self.limits.scan_entries
+                        &&& entry_bytes(entries@) <= self.limits.response_bytes
+                        &&& if count_only { entries@.len() == 0 && !more } else {
+                            &&& crate::v16_application_model::range_keys(self.model(), span.model(), limit as int, response_keys(entries@))
+                            &&& more == (entries@.len() < count)
+                        }
+                        &&& forall|i: int| 0 <= i < entries@.len() ==> {
+                            let entry = #[trigger] entries@[i];
+                            self.entries@.contains_key(entry.key_view()) &&
+                                projected_entry(entry, (entry.key_view(), self.entries@[entry.key_view()]), keys_only)
+                        }
+                    },
+                    _ => false,
+                }
+            },
+            Err(error) => self.range_error(span, limit, keys_only, count_only, error),
+        },
+    {
+        if span.start().is_empty() { return Err(Error::InvalidSpan); }
+        if limit < 0 { return Err(Error::InvalidLimit); }
         let mut entries = Vec::new();
         let mut response_bytes = 0;
         let mut count = 0;
-        for (key, stored) in self.matching(span) {
-            if count == self.limits.scan_entries {
-                return Err(Error::ScanLimit);
-            }
+        let mut scan = self.matching(span);
+        let ghost all = scan@;
+        proof { range_key_prefix(self.model(), span.model(), scan_keys(all), limit as int,
+            result_len(all.len() as int, limit as int, false)); }
+        loop
+            invariant
+                crate::v16_application_model::span_valid(span.model()),
+                limit >= 0,
+                all.len() == crate::v16_application_model::range_count(self.model(), span.model()),
+                scan_keys(all).to_set() == crate::v16_application_model::matching(self.model(), span.model()),
+                forall|i: int, j: int| #![trigger all[i], all[j]]
+                    0 <= i < j < all.len() ==> crate::v16_application_model::lex_lt(all[i].0, all[j].0),
+                forall|i: int| 0 <= i < all.len() ==> {
+                    let pair = #[trigger] all[i];
+                    self.entries@.contains_key(pair.0) && self.entries@[pair.0] == pair.1
+                },
+                count <= all.len(), count <= self.limits.scan_entries,
+                scan@ == all.skip(count as int),
+                entries@.len() == result_len(count as int, limit as int, count_only),
+                response_bytes == entry_bytes(entries@), response_bytes <= self.limits.response_bytes,
+                response_bytes == scanned_bytes(all.take(entries@.len() as int), keys_only),
+                forall|i: int| 0 <= i < entries@.len() ==> projected_entry(#[trigger] entries@[i], all[i], keys_only),
+            decreases scan@.len(),
+        {
+            let next = scan.next();
+            let Some((key, stored)) = next else {
+                proof {
+                    assert(count == all.len());
+                    if !count_only {
+                        range_key_prefix(self.model(), span.model(), scan_keys(all), limit as int, entries@.len() as int);
+                        assert(response_keys(entries@) =~= scan_keys(all).take(entries@.len() as int));
+                    }
+                }
+                return Ok(Applied {
+                    revision: self.revision,
+                    response: Response::Range { more: !count_only && entries.len() < count, entries, count },
+                    changes: Vec::new(),
+                });
+            };
+            if count == self.limits.scan_entries { return Err(Error::ScanLimit); }
+            let ghost index = count as int;
             count += 1;
-            if !count_only && entries.len() < max_results {
-                let value_len = if keys_only {
-                    0
-                } else {
-                    stored.value.as_slice().len()
+            if !count_only && (limit == 0 || (entries.len() as u128) < limit as u128) {
+                let value_len = if keys_only { 0 } else { stored.value.as_slice().len() };
+                let next_bytes = charge_entry(response_bytes, key_bytes(key).len(), value_len, self.limits.response_bytes);
+                proof {
+                    assert(index == entries@.len());
+                    scanned_bytes_step(all, index, keys_only);
+                }
+                let Some(next_bytes) = next_bytes else {
+                    proof {
+                        assert(scan_is_model(self, span, all));
+                        assert(scanned_bytes(all.take(index + 1), keys_only) > self.limits.response_bytes);
+                    }
+                    return Err(Error::ResponseLimit);
                 };
-                response_bytes = charge_entry(
-                    response_bytes,
-                    key.len(),
-                    value_len,
-                    self.limits.response_bytes,
-                )
-                .ok_or(Error::ResponseLimit)?;
-                entries.push(stored.entry(key, keys_only));
+                response_bytes = next_bytes;
+                let ghost before = entries@;
+                let entry = stored.entry(key, keys_only);
+                entries.push(entry);
+                proof {
+                    assert(index == before.len());
+                    assert(entries@.drop_last() =~= before);
+                    assert(entries@.last() == entry);
+                    reveal_with_fuel(entry_bytes, 2);
+                }
             }
+
+
         }
-        Ok(Applied {
-            revision: self.revision,
-            response: Response::Range {
-                more: !count_only && entries.len() < count,
-                entries,
-                count,
-            },
-            changes: Vec::new(),
-        })
+
+
     }
 
-    fn put(&mut self, key: &[u8], value: &SharedPayload, prev_kv: bool) -> Result<Applied, Error> {
+    spec fn delete_plan_error(&self, span: &Span<'_>, prev_kv: bool, error: Error) -> bool {
+        match error {
+            Error::ScanLimit => crate::v16_application_model::range_count(self.model(), span.model()) > self.limits.scan_entries,
+            Error::DeleteLimit => crate::v16_application_model::range_count(self.model(), span.model()) > self.limits.delete_entries,
+            Error::ResponseLimit => prev_kv && exists|pairs: Seq<(Seq<u8>, Stored)>, i: int|
+                scan_is_model(self, span, pairs) && 0 <= i < pairs.len()
+                    && i < self.limits.scan_entries && i < self.limits.delete_entries
+                    && #[trigger] scanned_bytes(pairs.take(i + 1), false) > self.limits.response_bytes,
+            Error::InvalidSpan => span.model().start.len() == 0,
+            Error::ChangeLimit => exists|pairs: Seq<(Seq<u8>, Stored)>, i: int|
+                scan_is_model(self, span, pairs) && 0 <= i < pairs.len()
+                    && i < self.limits.scan_entries && i < self.limits.delete_entries
+                    && #[trigger] scanned_bytes(pairs.take(i + 1), false) > self.limits.change_bytes,
+            _ => false,
+        }
+    }
+
+    fn plan_delete(&self, span: &Span<'_>, prev_kv: bool) -> (out: Result<Vec<Entry>, Error>)
+        ensures match out {
+            Ok(matches) => {
+                let keys = response_keys(matches@);
+                &&& crate::v16_application_model::span_valid(span.model())
+                &&& keys.to_set() == crate::v16_application_model::matching(self.model(), span.model())
+                &&& keys.no_duplicates()
+                &&& forall|i: int, j: int| #![trigger keys[i], keys[j]]
+                    0 <= i < j < keys.len() ==> crate::v16_application_model::lex_lt(keys[i], keys[j])
+                &&& matches@.len() <= self.limits.scan_entries
+                &&& matches@.len() <= self.limits.delete_entries
+                &&& entry_bytes(matches@) <= self.limits.change_bytes
+                &&& (prev_kv ==> entry_bytes(matches@) <= self.limits.response_bytes)
+                &&& forall|i: int| 0 <= i < matches@.len() ==> {
+                    let entry = #[trigger] matches@[i];
+                    self.entries@.contains_key(entry.key_view()) &&
+                        projected_entry(entry, (entry.key_view(), self.entries@[entry.key_view()]), false)
+                }
+            },
+            Err(error) => self.delete_plan_error(span, prev_kv, error),
+        },
+    {
+        if span.start().is_empty() { return Err(Error::InvalidSpan); }
+        let mut matches = Vec::new();
+        let mut change_bytes = 0;
+        let mut response_bytes = 0;
+        let mut scan = self.matching(span);
+        let ghost all = scan@;
+        proof { range_key_prefix(self.model(), span.model(), scan_keys(all), 0, all.len() as int); }
+        loop
+            invariant
+                crate::v16_application_model::span_valid(span.model()),
+                all.len() == crate::v16_application_model::range_count(self.model(), span.model()),
+                scan_keys(all).to_set() == crate::v16_application_model::matching(self.model(), span.model()),
+                scan_keys(all).no_duplicates(),
+                forall|i: int, j: int| #![trigger all[i], all[j]]
+                    0 <= i < j < all.len() ==> crate::v16_application_model::lex_lt(all[i].0, all[j].0),
+                forall|i: int| 0 <= i < all.len() ==> {
+                    let pair = #[trigger] all[i];
+                    self.entries@.contains_key(pair.0) && self.entries@[pair.0] == pair.1
+                },
+                matches@.len() <= all.len(),
+                matches@.len() <= self.limits.scan_entries,
+                matches@.len() <= self.limits.delete_entries,
+                scan@ == all.skip(matches@.len() as int),
+                change_bytes == entry_bytes(matches@), change_bytes <= self.limits.change_bytes,
+                change_bytes == scanned_bytes(all.take(matches@.len() as int), false),
+                prev_kv ==> response_bytes == change_bytes && response_bytes <= self.limits.response_bytes,
+                forall|i: int| 0 <= i < matches@.len() ==> projected_entry(#[trigger] matches@[i], all[i], false),
+            decreases scan@.len(),
+        {
+            let Some((key, stored)) = scan.next() else {
+                proof { assert(response_keys(matches@) =~= scan_keys(all)); }
+                return Ok(matches);
+            };
+            if matches.len() == self.limits.scan_entries { return Err(Error::ScanLimit); }
+            if matches.len() == self.limits.delete_entries { return Err(Error::DeleteLimit); }
+            let len = stored.value.as_slice().len();
+            let next_change = charge_entry(change_bytes, key_bytes(key).len(), len, self.limits.change_bytes);
+            let ghost index = matches@.len() as int;
+            proof { scanned_bytes_step(all, index, false); }
+            let Some(next_change) = next_change else {
+                proof {
+                    assert(scan_is_model(self, span, all));
+                    assert(scanned_bytes(all.take(index + 1), false) > self.limits.change_bytes);
+                }
+                return Err(Error::ChangeLimit);
+            };
+            change_bytes = next_change;
+            if prev_kv {
+                let next_response = charge_entry(response_bytes, key_bytes(key).len(), len, self.limits.response_bytes);
+                let Some(next_response) = next_response else {
+                    proof {
+                        assert(scan_is_model(self, span, all));
+                        assert(scanned_bytes(all.take(index + 1), false) > self.limits.response_bytes);
+                    }
+                    return Err(Error::ResponseLimit);
+                };
+                response_bytes = next_response;
+            }
+            let ghost before = matches@;
+            let entry = stored.entry(key, false);
+            matches.push(entry);
+            proof {
+                assert(matches@.drop_last() =~= before);
+                assert(matches@.last() == entry);
+                reveal_with_fuel(entry_bytes, 2);
+            }
+        }
+    }
+
+    spec fn delete_error(&self, span: &Span<'_>, prev_kv: bool, error: Error) -> bool {
+        if error is CounterExhausted {
+            &&& crate::v16_application_model::range_count(self.model(), span.model()) > 0
+            &&& (self.revision < 0 || self.revision == i64::MAX)
+        } else {
+            self.delete_plan_error(span, prev_kv, error)
+        }
+    }
+
+    fn delete_range(&mut self, span: &Span<'_>, prev_kv: bool) -> (out: Result<Applied, Error>)
+        ensures
+            final(self).limits == old(self).limits,
+            match out {
+                Err(error) => final(self).model() == old(self).model()
+                    && old(self).delete_error(span, prev_kv, error),
+                Ok(applied) => {
+                    let expected = crate::v16_application_model::delete(old(self).model(), span.model());
+                    let keys = applied.changes@.map_values(|c: Change| match c.before {
+                        Some(entry) => entry.key_view(), None => Seq::empty(),
+                    });
+                    &&& expected.status is Ok
+                    &&& final(self).model() == expected.next
+                    &&& applied.revision as int == expected.next.revision
+                    &&& keys.to_set() == expected.removed.dom()
+                    &&& keys.no_duplicates()
+                    &&& forall|i: int, j: int| #![trigger keys[i], keys[j]]
+                        0 <= i < j < keys.len() ==> crate::v16_application_model::lex_lt(keys[i], keys[j])
+                    &&& forall|i: int| 0 <= i < applied.changes@.len() ==> {
+                        let c = #[trigger] applied.changes@[i];
+                        &&& c.revision == applied.revision && c.ordinal as int == i && c.after.is_none()
+                        &&& match c.before {
+                            Some(entry) => expected.removed.contains_key(entry.key_view())
+                                && entry.logical() == expected.removed[entry.key_view()] && entry.value.is_some(),
+                            None => false,
+                        }
+                    }
+                    &&& match applied.response {
+                        Response::DeleteRange { deleted, previous } => {
+                            &&& deleted == applied.changes@.len()
+                            &&& previous@.len() == if prev_kv { deleted as nat } else { 0nat }
+                            &&& forall|i: int| 0 <= i < previous@.len() ==> {
+                                let entry = #[trigger] previous@[i];
+                                entry.key_view() == keys[i] && entry.logical() == expected.removed[keys[i]]
+                                    && entry.value.is_some()
+                            }
+                        },
+                        _ => false,
+                    }
+                },
+            },
+    {
+        let ghost source = self.entries@;
+        let ghost before_state = self.model();
+        let matches = self.plan_delete(span, prev_kv)?;
+        let deleted = matches.len();
+        proof { response_keys(matches@).unique_seq_to_set(); }
+        let revision = if deleted == 0 { self.revision }
+            else { next_counter(self.revision).ok_or(Error::CounterExhausted)? };
+        let ghost staged = matches@;
+        let ghost keys = response_keys(staged);
+        let ghost expected = crate::v16_application_model::delete(before_state, span.model());
+        proof {
+            let target = crate::v16_application_model::matching(before_state, span.model());
+            keys.to_set_ensures();
+            if deleted == 0 {
+                assert(target =~= Set::<Seq<u8>>::empty());
+            } else {
+                assert(target.contains(keys[0]));
+                assert(!target.is_empty());
+            }
+            assert(expected.status is Ok);
+            assert(revision as int == expected.next.revision);
+            assert(keys.to_set() =~= expected.removed.dom());
+            assert forall|i: int| 0 <= i < staged.len() implies {
+                let entry = #[trigger] staged[i];
+                expected.removed.contains_key(entry.key_view())
+                    && entry.logical() == expected.removed[entry.key_view()] && entry.value.is_some()
+            } by {
+                assert(keys[i] == staged[i].key_view());
+                assert(keys.to_set().contains(keys[i]));
+                assert(expected.removed[keys[i]] == source[keys[i]].logical());
+            };
+            assert(project(source.remove_keys(keys.to_set())) =~= expected.next.entries);
+            assert(delete_plan_ok(source, staged, keys, expected, revision));
+        }
+        let mut changes: Vec<Change> = Vec::with_capacity(deleted);
+        let mut previous: Vec<Entry> = Vec::with_capacity(if prev_kv { deleted } else { 0 });
+        let mut pending = matches.into_iter();
+        let mut index = 0;
+        while index < deleted
+            invariant
+                delete_plan_ok(source, staged, keys, expected, revision),
+                self.revision as int == before_state.revision,
+                self.limits == old(self).limits,
+                deleted == staged.len(), index <= deleted,
+                vstd::std_specs::iter::IteratorSpec::remaining(&pending) == staged.skip(index as int),
+                self.entries@ == source.remove_keys(keys.take(index as int).to_set()),
+                changes@.len() == index,
+                previous@.len() == if prev_kv { index as nat } else { 0nat },
+                forall|i: int| 0 <= i < index ==> {
+                    let c = #[trigger] changes@[i];
+                    c.before == Some(staged[i]) && c.after.is_none() && c.ordinal as int == i && c.revision == revision
+                },
+                forall|i: int| 0 <= i < previous@.len() ==> {
+                    let e = #[trigger] previous@[i];
+                    e.key_view() == keys[i] && e.logical() == staged[i].logical() && e.value.is_some()
+                },
+            decreases deleted - index,
+        {
+            let before = pending.next().unwrap();
+            if prev_kv { previous.push(before.share()); }
+            self.entries.remove(key_bytes(&before.key));
+            changes.push(Change { revision, ordinal: index, before: Some(before), after: None });
+            proof {
+                assert(keys.take(index as int + 1) =~= keys.take(index as int).push(keys[index as int]));
+                keys.take(index as int).lemma_push_to_set_commute(keys[index as int]);
+                assert(self.entries@ =~= source.remove_keys(keys.take(index as int + 1).to_set()));
+            }
+            index += 1;
+        }
+        self.revision = revision;
+        proof {
+            assert(keys.take(deleted as int) =~= keys);
+            assert(project(self.entries@) =~= expected.next.entries);
+            let removed = changes@.map_values(|c: Change| match c.before {
+                Some(entry) => entry.key_view(), None => Seq::empty(),
+            });
+            assert(removed =~= keys);
+        }
+        Ok(Applied { revision, response: Response::DeleteRange { deleted, previous }, changes })
+    }
+
+    #[allow(clippy::manual_map)] // The verified clone is borrowed from the pre-mutation image.
+    fn put(&mut self, key: &[u8], value: &SharedPayload, prev_kv: bool) -> (out: Result<Applied, Error>)
+        ensures
+            final(self).limits == old(self).limits,
+            match out {
+                Err(error) => final(self).model() == old(self).model()
+                    && put_error(old(self).model(), old(self).limits, key@, value.view(), prev_kv) == Some(error),
+                Ok(applied) => {
+                    let expected = crate::v16_application_model::put(old(self).model(), key@, value.view());
+                    &&& expected.status is Ok
+                    &&& put_error(old(self).model(), old(self).limits, key@, value.view(), prev_kv).is_none()
+                    &&& final(self).model() == expected.next
+                    &&& applied.revision as int == expected.next.revision
+                    &&& match applied.response {
+                        Response::Put { previous } => put_previous(previous, expected.previous, key@, prev_kv),
+                        _ => false,
+                    }
+                    &&& applied.changes@.len() == 1
+                    &&& applied.changes@[0].ordinal == 0
+                    &&& applied.changes@[0].revision == applied.revision
+                    &&& put_previous(applied.changes@[0].before, expected.previous, key@, true)
+                    &&& match applied.changes@[0].after {
+                        Some(after) => after.key_view() == key@ && after.logical() == expected.next.entries[key@]
+                            && after.value.is_some(),
+                        None => false,
+                    }
+                },
+            },
+    {
+        let ghost before_state = self.model();
+        let ghost before_entries = self.entries@;
         if key.is_empty() {
             return Err(Error::EmptyKey);
         }
         let revision = next_counter(self.revision).ok_or(Error::CounterExhausted)?;
-        let old = self.entries.get_key_value(key);
+        let old = self.entries.get(key);
         let mut change_bytes = 0;
         let (create_revision, version) = if let Some((_, stored)) = old {
             let len = stored.value.as_slice().len();
@@ -359,9 +1174,9 @@ impl Application {
             self.limits.change_bytes,
         )
         .ok_or(Error::ChangeLimit)?;
-        let (key, before) = match old {
-            Some((key, stored)) => (Arc::clone(key), Some(stored.entry(key, false))),
-            None => (Arc::<[u8]>::from(key), None),
+        let (owned_key, before) = match old {
+            Some((key, stored)) => (share_key(key), Some(stored.entry(key, false))),
+            None => (own_key(key), None),
         };
         let stored = Stored {
             value: value.share(),
@@ -369,16 +1184,22 @@ impl Application {
             mod_revision: revision,
             version,
         };
-        let after = stored.entry(&key, false);
-        let previous = if prev_kv { before.clone() } else { None };
+        let after = stored.entry(&owned_key, false);
+        let previous = if prev_kv { match &before { Some(entry) => Some(entry.share()), None => None } } else { None };
         let changes = vec![Change {
             revision,
             ordinal: 0,
             before,
             after: Some(after),
         }];
-        self.entries.insert(key, stored);
+        let ghost inserted = stored;
+        self.entries.insert(owned_key, stored);
         self.revision = revision;
+        proof {
+            let expected = crate::v16_application_model::put(before_state, key@, value.view());
+            assert(expected.status is Ok);
+            assert(project(before_entries.insert(key@, inserted)) =~= expected.next.entries);
+        }
         Ok(Applied {
             revision,
             response: Response::Put { previous },
@@ -386,55 +1207,9 @@ impl Application {
         })
     }
 
-    fn delete_range(&mut self, span: &Span<'_>, prev_kv: bool) -> Result<Applied, Error> {
-        if span.start().is_empty() {
-            return Err(Error::InvalidSpan);
-        }
-        let mut matches = Vec::new();
-        let mut change_bytes = 0;
-        let mut response_bytes = 0;
-        for (key, stored) in self.matching(span) {
-            if matches.len() == self.limits.scan_entries {
-                return Err(Error::ScanLimit);
-            }
-            if matches.len() == self.limits.delete_entries {
-                return Err(Error::DeleteLimit);
-            }
-            let len = stored.value.as_slice().len();
-            change_bytes = charge_entry(change_bytes, key.len(), len, self.limits.change_bytes)
-                .ok_or(Error::ChangeLimit)?;
-            if prev_kv {
-                response_bytes =
-                    charge_entry(response_bytes, key.len(), len, self.limits.response_bytes)
-                        .ok_or(Error::ResponseLimit)?;
-            }
-            matches.push(stored.entry(key, false));
-        }
-        let deleted = matches.len();
-        let revision = if deleted == 0 {
-            self.revision
-        } else {
-            next_counter(self.revision).ok_or(Error::CounterExhausted)?
-        };
-        let previous = if prev_kv { matches.clone() } else { Vec::new() };
-        let mut changes = Vec::with_capacity(deleted);
-        for (ordinal, before) in matches.into_iter().enumerate() {
-            self.entries.remove(before.key.as_ref());
-            changes.push(Change {
-                revision,
-                ordinal,
-                before: Some(before),
-                after: None,
-            });
-        }
-        self.revision = revision;
-        Ok(Applied {
-            revision,
-            response: Response::DeleteRange { deleted, previous },
-            changes,
-        })
-    }
 }
+
+} // verus!
 
 #[cfg(test)]
 mod tests {
@@ -604,10 +1379,70 @@ mod tests {
 
     fn snapshot(app: &Application) -> (i64, Vec<Entry>) {
         let mut entries = Vec::new();
-        for (key, stored) in &app.entries {
+        let mut cursor = app.entries.range(b"", None);
+        while let Some((key, stored)) = cursor.next() {
             entries.push(stored.entry(key, false));
         }
         (app.revision(), entries)
+    }
+
+    #[test]
+    fn stable_index_range_and_prefix_match_independent_filtering() {
+        let alphabet = [0, 1, 127, 128, 254, 255];
+        let mut keys = Vec::new();
+        for a in alphabet {
+            keys.push(vec![a]);
+            for b in alphabet {
+                keys.push(vec![a, b]);
+            }
+        }
+        keys.push(vec![255, 255, 0]);
+        let mut app = Application::new(Limits {
+            scan_entries: keys.len(),
+            ..LIMITS
+        });
+        for key in keys.iter().rev() {
+            put(&mut app, key, b"value", false).unwrap();
+        }
+        let selected = |span| {
+            let out = range(&app, span, 0, true, false).unwrap();
+            let Response::Range {
+                entries,
+                count,
+                more,
+            } = out.response
+            else {
+                panic!()
+            };
+            assert_eq!(entries.len(), count);
+            assert!(!more);
+            entries
+                .iter()
+                .map(|entry| entry.key.to_vec())
+                .collect::<Vec<_>>()
+        };
+        for lo in &keys {
+            let expected: Vec<_> = keys
+                .iter()
+                .filter(|key| key.starts_with(lo))
+                .cloned()
+                .collect();
+            assert_eq!(selected(Span::prefix(lo).unwrap()), expected);
+            for hi in &keys {
+                let expected: Vec<_> = keys
+                    .iter()
+                    .filter(|key| *key >= lo && *key < hi)
+                    .cloned()
+                    .collect();
+                assert_eq!(
+                    selected(Span::HalfOpen {
+                        start: lo,
+                        end: Cow::Borrowed(hi)
+                    }),
+                    expected
+                );
+            }
+        }
     }
 
     #[test]
@@ -724,7 +1559,7 @@ mod tests {
             ),
             (3, 2, 3, 2)
         );
-        assert_eq!(app.entries.len(), 1);
+        assert_eq!(snapshot(&app).1.len(), 1);
         put(&mut app, b"a", b"A", false).unwrap();
         put(&mut app, b"z", b"Z", false).unwrap();
         let no_op = app.delete_range(&Span::Exact(b"missing"), true).unwrap();
@@ -760,8 +1595,8 @@ mod tests {
                 }
             );
         }
-        assert_eq!(app.entries.len(), 1);
-        assert!(app.entries.contains_key(b"z".as_slice()));
+        assert_eq!(snapshot(&app).1.len(), 1);
+        assert!(app.entries.get(b"z").is_some());
         let recreated = put(&mut app, b"b", b"new", true).unwrap();
         let entry = recreated.changes[0].after.as_ref().unwrap();
         assert_eq!(
