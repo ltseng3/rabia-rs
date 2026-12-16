@@ -50,7 +50,18 @@ emitted at an upper-bound break. An exclusive-upper-bound mutation is
 attempted only if the positive scan proves. The pinned verifier and nightly
 have different compiler/standard-library source revisions; source-level
 build success alone does not establish that the same std implementation
-was used. Byte ordering
+was used.
+
+Third run at `8c309ca1f827acb2afae17c3d7025ae2ce1db407`:
+[CI 49850557533](https://github.com/ltseng3/rabia-rs/actions/runs/49850557533).
+The range prototype hit a parser error (invariant_except_break must come
+before invariant, per the upstream loop tests); ordinary nightly range
+build also failed at the macro parser. Control, control --compile and byte
+execution still passed. This is not a proof rejection. Correct the clause
+order without changing the algorithm. Raw evidence
+[artifact 17023394463](https://github.com/ltseng3/rabia-rs/actions/runs/49850557533/artifacts/17023394463)
+(SHA-256 `40b5c8568f96ca16a168c6f311577abf4b777056a3d26d4500640483dd96dbc6`).
+Byte ordering
 laws, byte-key refinement, real negative proof controls and independent
 review remain required before a V16b representation decision.
 

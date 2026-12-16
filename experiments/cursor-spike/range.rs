@@ -51,6 +51,8 @@ pub fn scan(map: &mut BTreeMap<u64, u64>, lo: u64, hi: u64)
             };
         }
         loop
+            invariant_except_break
+                out@.len() == cursor@.position - start,
             invariant
                 cursor@.wf(),
                 cursor@.map == original,
@@ -69,8 +71,6 @@ pub fn scan(map: &mut BTreeMap<u64, u64>, lo: u64, hi: u64)
                     &&& original.contains_key(item.0)
                     &&& original[item.0] == item.1
                 },
-            invariant_except_break
-                out@.len() == cursor@.position - start,
             ensures
                 forall|k: u64| original.contains_key(k) && in_range(k, lo, hi)
                     ==> out@.contains((k, original[k])),
