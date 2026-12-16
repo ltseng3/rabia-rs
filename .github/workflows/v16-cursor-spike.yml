@@ -1,0 +1,42 @@
+name: V16 cursor feasibility
+on:
+  push:
+    branches: ['dev/v16a.2-cursor-spike']
+    paths: ['experiments/cursor-spike/**', 'checks/run_v16_cursor_spike.sh', '.github/workflows/v16-cursor-spike.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  cursor:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      VERUS_VERSION: "0.2026.10.18.7d82994"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install pinned verifier and Rust
+        run: |
+          set -euxo pipefail
+          rustup toolchain install 1.99.1 --profile minimal
+          rustup default 1.99.1
+          archive="verus-$VERUS_VERSION-x86-linux.zip"
+          curl --fail --location --retry 3 "https://github.com/verus-lang/verus/releases/download/release/$VERUS_VERSION/$archive" -o "$RUNNER_TEMP/$archive"
+          sha256sum "$RUNNER_TEMP/$archive"
+          unzip -q "$RUNNER_TEMP/$archive" -d "$RUNNER_TEMP/verus-release"
+          echo "VERUS_BIN=$RUNNER_TEMP/verus-release/verus-x86-linux/verus" >> "$GITHUB_ENV"
+      - name: Run isolated cursor investigation
+        run: bash checks/run_v16_cursor_spike.sh
+      - name: Save raw probe evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: v16-cursor-evidence
+          path: |
+            evidence/v16-cursor/*.txt
+            evidence/v16-cursor/*.log
+            evidence/v16-cursor/*.command
+            evidence/v16-cursor/*.exit
+            evidence/v16-cursor/*.sha256
+          if-no-files-found: warn

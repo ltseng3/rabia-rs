@@ -6,6 +6,26 @@ For a distributed run, follow the [CloudLab guide](docs/cloudlab.md). After coll
 
 V8 raised the consensus batch cap to 64 and used peer protocol RB06. The [batching comparison](docs/cloudlab.md#compare-consensus-batches-of-32-and-64) pairs batches of 32 and 64 at each supported test lane count on the same build.
 
+## V16a.2 — isolated cursor feasibility investigation (not a production change)
+
+Owner selected Approach B for exploration. Branch `dev/v16a.2-cursor-spike`
+starts from V16a `f6dad68dcc7a883f2fa53394cc5b8095ae8e6338`. No toolchain, Cargo lock, runtime, original
+proof or reference source changes. The experimental source lives in
+`experiments/cursor-spike/`, outside the production Cargo targets.
+`control.rs` adapts the upstream Verus primitive cursor test (Verus
+7d82994, source/rust_verify_test/tests/btree.rs). `range.rs` attempts an
+arbitrary primitive-key half-open traversal proof (soundness, completeness,
+ascending order and map frame). `bytes.rs` tests the actual nightly
+byte-key cursor against independent full-map filtering; this is not a
+verified byte index. A candidate nightly 2026-10-18 is used only inside the
+isolated script; production remains Rust 1.99.1. The same primitive sources
+are tested with the original Cargo manifest and lock in scratch crates.
+No RUSTC_BOOTSTRAP workaround or new trusted specification. The script
+preserves individual exit codes; a successful workflow orchestration is
+not proof acceptance. Results pending actual CI evidence. Byte ordering
+laws, byte-key refinement, real negative proof controls and independent
+review remain required before a V16b representation decision.
+
 ## V16a — application semantics and oracle (partial candidate)
 
 Frozen baseline: `b0b058dc8ae3227ba235836b41edb1a4f4905053` on
