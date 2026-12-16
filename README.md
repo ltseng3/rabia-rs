@@ -6,6 +6,70 @@ For a distributed run, follow the [CloudLab guide](docs/cloudlab.md). After coll
 
 V8 raised the consensus batch cap to 64 and used peer protocol RB06. The [batching comparison](docs/cloudlab.md#compare-consensus-batches-of-32-and-64) pairs batches of 32 and 64 at each supported test lane count on the same build.
 
+## V15b.2 — dynamic scalar command candidate (not a release)
+
+Candidate branch `dev/v15b-dynamic-command` starts at the green V15b.1
+`6aef9f5676254d8fd5d952fe00f2f748e14e2c0b` ([Rust CI](https://github.com/ltseng3/rabia-rs/actions/runs/49704462226),
+[formal CI](https://github.com/ltseng3/rabia-rs/actions/runs/49704462230)).
+Do not deploy this candidate unless exact-revision gates pass. The validated
+V15b.1 branch remains available.
+
+**Dynamic consensus representation.** Replace the 127-element inline optional
+tail with a private immutable `Tail` containing an optional shared
+`Arc<Vec<BatchItem>>`. The constructor bounds the actual length, singleton
+and idle commands allocate no tail, and all tail positions are actual
+entries (holes/padding are unrepresentable). Command metadata and scalar
+head stay inline. Command, Value, Vote, Message, Envelope, effects and
+decisions are non-Copy; explicit clones preserve the immutable referent.
+The existing Replica/Orderer, logs, future-consensus buffer, sparse learned
+decisions, merger and codec use the same new types; no alternative consensus
+implementation. Batch construction and decoding move actual entries into
+the shared allocation. The existing 128-operation bound, scalar request
+encoding, RB09 version, u16 framing and all consensus/merge/recovery
+policies are unchanged.
+
+**Proof migration.** Verus Vec identity is not assumed equivalent to its
+contents. ExactEq now exposes a logical model; CommandModel includes every
+identity field, operation, scalar key/value and the entire ordered tail
+sequence. ValueModel and VoteModel retain their distinctions. Agreement,
+conflict and uniformity predicates compare complete logical models, while
+chosen-candidate witnesses and log insertion/removal preserve actual
+stored values. Sharing has a referent-preservation contract. The
+representation replaces implicit absent padding with actual tail length:
+for canonical V15b.1 commands, removing trailing None entries preserves
+every operation and complete-payload equality. An absent interior entry
+cannot be constructed in the new representation. Malformed operation tags
+and scalar values still undergo the same validation. The singleton ledger
+continues to reject nonempty tails. No new assume/admit/external_body or
+new application-specific trusted clone contract. Existing formal model
+files and reference lock remain unchanged. This is a local proof migration,
+not established global refinement; an explicit old-to-new correspondence
+theorem and independent review remain required. Mutation anchors are adapted
+to the new tail iteration and singleton guard, with new length/bound
+controls. No claim of CI success until observed.
+
+**Performance tradeoffs.** Command, Value and Vote descriptors should be
+below 128 bytes (test asserts this), versus 5120 bytes for inline Command
+on the prior x86-64 build. Actual entries are allocated only when needed;
+copies across queues and retained state become small descriptors plus
+reference count increments. Full-size tails now incur a Vec allocation
+and an Arc allocation on construction or decode, pointer indirection,
+allocator pressure and atomic reference-count traffic. Multiple network
+messages can still independently allocate equal tails. Full content
+comparison remains O(actual tail length), never a hash-only comparison.
+No change to on-wire bytes or network replication factor. Reference-count
+retention is not log garbage collection. Compare matched V14/V15a/V15b.1
+runs, including small and full batches, CPU, p99, memory high-water and
+recovery counters; no measured speedup claimed.
+
+**Scope outstanding:** binary keys/values, variable-size request/response
+and peer codecs, u32 frame lengths and complete byte accounting remain
+unfinished; this candidate is the scalar ownership migration, not a full
+etcd-compatible API. Do not enable bigger payload sizes before explicit
+allocation and queue budgets are in place. Current count bounds still
+limit the maximum number of scalar entries; they are not a complete
+allocator-byte bound. Follow the V15–V20 roadmap below.
+
 ## V15b.1 — non-Copy receipt/selection and verified shared bytes (candidate)
 
 This is the first **partial** V15b migration, based on V15a formatting-fixed

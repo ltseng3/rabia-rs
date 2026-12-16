@@ -13,20 +13,20 @@ fn ordered_commit_and_empty_or_duplicate_slots() {
         operation: Operation::Put { key: 3, value: 10 },
     };
     let v = Value::Command(r.command(PeerId(0), 0));
-    assert_eq!(l.commit(1, v), Commit::WrongSlot);
+    assert_eq!(l.commit(1, v.clone()), Commit::WrongSlot);
     assert!(l.is_empty());
     assert_eq!(
-        l.commit(0, v),
+        l.commit(0, v.clone()),
         Commit::Applied(Some((r.id, Response::Value(None))))
     );
-    assert_eq!(l.commit(0, v), Commit::WrongSlot);
+    assert_eq!(l.commit(0, v.clone()), Commit::WrongSlot);
     assert_eq!(l.commit(1, Value::Empty), Commit::Applied(None));
     assert_eq!(
-        l.commit(2, v),
+        l.commit(2, v.clone()),
         Commit::Applied(Some((r.id, Response::Value(None))))
     );
     assert_eq!(l.get(3), Some(10));
-    assert_eq!(l.entries(), &[v, Value::Empty, v]);
+    assert_eq!(l.entries(), &[v.clone(), Value::Empty, v]);
 }
 
 #[test]

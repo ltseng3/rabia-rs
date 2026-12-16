@@ -11,20 +11,20 @@ pub struct Slot(pub u64);
 /// Zero-based phase, matching the V1 specification (paper starts at one).
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub struct Phase(pub u64);
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Message {
     Proposal(Command),
     State { phase: Phase, value: Value },
     Vote { phase: Phase, vote: Vote },
 }
 /// Sender is an authenticated transport identity, not a claim to trust from bytes.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Envelope {
     pub slot: Slot,
     pub sender: PeerId,
     pub message: Message,
 }
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Effect {
     /// Send to every other member, not to self (self has already been counted).
     Broadcast(Message),
@@ -174,7 +174,7 @@ impl Replica {
             id,
             slot,
             phase: Phase(0),
-            stage: Stage::Proposals(config.collector(id, proposal)?),
+            stage: Stage::Proposals(config.collector(id, proposal.clone())?),
         };
         let mut step = Step::new(Status::Accepted);
         step.effects
@@ -193,8 +193,8 @@ impl Replica {
         self.phase
     }
     pub fn decision(&self) -> Option<Value> {
-        match self.stage {
-            Stage::Decided(value) => Some(value),
+        match &self.stage {
+            Stage::Decided(value) => Some(value.clone()),
             _ => None,
         }
     }
@@ -269,12 +269,12 @@ impl Replica {
         if phase > self.phase {
             return Ok(Step::new(Status::Deferred));
         }
-        let Stage::Coin { candidate } = self.stage else {
+        let Stage::Coin { candidate } = &self.stage else {
             return Ok(Step::new(Status::Deferred));
         };
         let mut step = Step::new(Status::Accepted);
         let value = if bit {
-            Value::Command(candidate)
+            Value::Command(candidate.clone())
         } else {
             Value::Empty
         };
@@ -284,7 +284,7 @@ impl Replica {
     }
 
     fn start_state(&mut self, value: Value, step: &mut Step) -> Result<(), Error> {
-        let received = self.config.collector(self.id, value).inspect_err(|_| {
+        let received = self.config.collector(self.id, value.clone()).inspect_err(|_| {
             self.stage = Stage::Failed;
         })?;
         self.stage = Stage::States(received);
@@ -320,7 +320,7 @@ impl Replica {
                 Action::State(value) => self.start_state(value, step)?,
                 Action::Vote { vote, candidate } => {
                     self.stage = Stage::Votes {
-                        received: self.config.collector(self.id, vote).inspect_err(|_| {
+                        received: self.config.collector(self.id, vote.clone()).inspect_err(|_| {
                             self.stage = Stage::Failed;
                         })?,
                         candidate,
@@ -336,7 +336,7 @@ impl Replica {
                     step.effects.push(Effect::RequestCoin(self.phase));
                 }
                 Action::Decide(value) => {
-                    self.stage = Stage::Decided(value);
+                    self.stage = Stage::Decided(value.clone());
                     step.effects.push(Effect::Decide(value));
                     return Ok(());
                 }
@@ -368,7 +368,7 @@ impl Replica {
                     Resolution::Decide(value) => Action::Decide(value),
                     Resolution::Advance(value) => Action::Advance(value),
                     Resolution::AllUnknown => {
-                        Action::Coin(candidate.ok_or(Error::MissingCoinCandidate)?)
+                        Action::Coin(candidate.clone().ok_or(Error::MissingCoinCandidate)?)
                     }
                     Resolution::Conflict => return Err(Error::ConflictingKnownVotes),
                     Resolution::InvalidQuorum => return Err(Error::InvalidQuorum),
@@ -387,12 +387,12 @@ mod tests {
     #[test]
     fn all_members_waits_for_distinct_third_sender_in_every_stage() {
         let c = Command::sample(1);
-        let value = Value::Command(c);
+        let value = Value::Command(c.clone());
         let config = Config::new(3).unwrap().with_all_members(true);
         assert_eq!(config.quorum(), 2);
         assert_eq!(config.mvc_quorum(), 3);
-        let (mut replica, start) = Replica::new(config, PeerId(0), Slot(0), c).unwrap();
-        assert_eq!(start.effects, vec![Effect::Broadcast(Message::Proposal(c))]);
+        let (mut replica, start) = Replica::new(config, PeerId(0), Slot(0), c.clone()).unwrap();
+        assert_eq!(start.effects, vec![Effect::Broadcast(Message::Proposal(c.clone()))]);
         let mut deliver = |sender, message| {
             replica
                 .receive(Envelope {
@@ -404,32 +404,32 @@ mod tests {
         };
         for (message, expected) in [
             (
-                Message::Proposal(c),
+                Message::Proposal(c.clone()),
                 Effect::Broadcast(Message::State {
                     phase: Phase(0),
-                    value,
+                    value: value.clone(),
                 }),
             ),
             (
                 Message::State {
                     phase: Phase(0),
-                    value,
+                    value: value.clone(),
                 },
                 Effect::Broadcast(Message::Vote {
                     phase: Phase(0),
-                    vote: Vote::Known(value),
+                    vote: Vote::Known(value.clone()),
                 }),
             ),
             (
                 Message::Vote {
                     phase: Phase(0),
-                    vote: Vote::Known(value),
+                    vote: Vote::Known(value.clone()),
                 },
-                Effect::Decide(value),
+                Effect::Decide(value.clone()),
             ),
         ] {
-            assert!(deliver(1, message).effects.is_empty());
-            assert_eq!(deliver(1, message).status, Status::Duplicate);
+            assert!(deliver(1, message.clone()).effects.is_empty());
+            assert_eq!(deliver(1, message.clone()).status, Status::Duplicate);
             assert_eq!(deliver(2, message).effects, vec![expected]);
         }
         assert_eq!(replica.decision(), Some(value));

@@ -5,7 +5,7 @@ use crate::ledger::request_from_fields;
 use crate::request::{Operation, Request, RequestId};
 use crate::rules::MAX_BATCH_TAIL;
 use crate::smr::PeerMessage;
-use crate::{BatchItem, Command, MAX_BATCH, Message, Phase, Slot, Value, Vote};
+use crate::{BatchItem, Command, MAX_BATCH, Message, Phase, Slot, Tail, Value, Vote};
 
 pub const COMMAND_LEN: usize = 39;
 const BATCH_ITEM_LEN: usize = 29;
@@ -31,7 +31,7 @@ fn put_command(out: &mut Vec<u8>, c: &Command) {
 fn put_batch(out: &mut Vec<u8>, c: &Command) {
     put_command(out, c);
     out.push(crate::batch::len(c) as u8);
-    for e in c.tail.iter().flatten() {
+    for e in c.tail.as_slice() {
         out.extend(e.client.to_be_bytes());
         out.extend(e.sequence.to_be_bytes());
         out.push(e.operation);
@@ -155,7 +155,7 @@ impl Reader<'_> {
             operation: self.u8()?,
             key: u32::from_be_bytes(self.take()?),
             value: self.u64()?,
-            tail: [None; MAX_BATCH_TAIL],
+            tail: Tail::empty(),
         };
         let head = request_from_fields(c.client, c.sequence, c.operation, c.key, c.value)
             .ok_or(DecodeError::Invalid)?;
@@ -167,8 +167,9 @@ impl Reader<'_> {
         if count == 0 || count > MAX_BATCH {
             return Err(DecodeError::Invalid);
         }
-        for i in 0..count - 1 {
-            c.tail[i] = Some(BatchItem {
+        let mut tail = Vec::with_capacity(count - 1);
+        for _ in 0..count - 1 {
+            tail.push(BatchItem {
                 client: self.u64()?,
                 sequence: self.u64()?,
                 operation: self.u8()?,
@@ -176,6 +177,7 @@ impl Reader<'_> {
                 value: self.u64()?,
             });
         }
+        c.tail = Tail::from_vec(tail).ok_or(DecodeError::Invalid)?;
         crate::batch::validate_tail(&c).ok_or(DecodeError::Invalid)?;
         Ok(c)
     }
@@ -320,16 +322,16 @@ mod framing_tests {
     fn direct_framing_matches_existing_codec() {
         let c = Command::sample(17);
         for m in [
-            PeerMessage::Request(c),
+            PeerMessage::Request(c.clone()),
             PeerMessage::Consensus {
                 slot: Slot(5),
-                message: Message::Proposal(c),
+                message: Message::Proposal(c.clone()),
             },
             PeerMessage::Consensus {
                 slot: Slot(5),
                 message: Message::State {
                     phase: Phase(2),
-                    value: Value::Command(c),
+                    value: Value::Command(c.clone()),
                 },
             },
             PeerMessage::Consensus {
@@ -343,7 +345,7 @@ mod framing_tests {
                 slot: Slot(5),
                 message: Message::Vote {
                     phase: Phase(2),
-                    vote: Vote::Known(Value::Command(c)),
+                    vote: Vote::Known(Value::Command(c.clone())),
                 },
             },
             PeerMessage::Decision {
@@ -360,23 +362,23 @@ mod framing_tests {
                 u16::from_be_bytes([bytes[0], bytes[1]]) as usize,
                 bytes.len() - 2
             );
-            assert_eq!(&bytes[2..], encode(m));
+            assert_eq!(&bytes[2..], encode(m.clone()));
             assert_eq!(decode(&bytes[2..]), Ok(m));
         }
     }
     #[test]
     fn batch_wire_validation_rejects_bad_tail_without_materializing_requests() {
         let mut c = Command::sample(17);
-        c.tail[0] = Some(BatchItem {
+        let item = BatchItem {
             client: 8,
             sequence: 9,
             operation: 1,
             key: 10,
             value: 11,
-        });
-        c.tail[1] = c.tail[0];
-        let valid = encode(PeerMessage::Request(c));
-        assert_eq!(decode(&valid), Ok(PeerMessage::Request(c)));
+        };
+        c.tail = Tail::from_vec(vec![item; 2]).unwrap();
+        let valid = encode(PeerMessage::Request(c.clone()));
+        assert_eq!(decode(&valid), Ok(PeerMessage::Request(c.clone())));
         for (operation, value) in [(0u8, 1u64), (2, 1), (3, 0), (255, u64::MAX)] {
             let mut bad = valid.clone();
             let tail = 1 + COMMAND_LEN + 1 + BATCH_ITEM_LEN;
@@ -402,7 +404,7 @@ mod framing_tests {
             PeerMessage::BatchReady(id),
             PeerMessage::BatchFetch(id),
         ] {
-            let mut bytes = encode(m);
+            let mut bytes = encode(m.clone());
             assert_eq!(bytes.len(), 27);
             assert_eq!(decode(&bytes), Ok(m));
             for n in 1..bytes.len() {

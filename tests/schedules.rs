@@ -1,6 +1,6 @@
 //! Deterministic delivery-order stress tests. No claim of liveness.
 use rabia_rs::*;
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 #[allow(clippy::large_enum_variant)] // Test events mirror the bounded Copy wire payload.
 enum Event {
     Wire(Envelope),
@@ -29,9 +29,9 @@ fn emit(
                         let event = Event::Wire(Envelope {
                             slot,
                             sender: PeerId(id as u16),
-                            message,
+                            message: message.clone(),
                         });
-                        pending.push((dst, event));
+                        pending.push((dst, event.clone()));
                         // Duplicated deliveries must not affect a quorum.
                         if (seed.wrapping_add(dst as u64).wrapping_add(id as u64)).is_multiple_of(7)
                         {
@@ -64,9 +64,9 @@ fn asynchronous_schedules_preserve_decision_agreement_and_majority_provenance() 
             let mut nodes: Vec<_> = proposals
                 .iter()
                 .enumerate()
-                .map(|(id, &command)| {
+                .map(|(id, command)| {
                     let (node, step) =
-                        Replica::new(config, PeerId(id as u16), slot, command).unwrap();
+                        Replica::new(config, PeerId(id as u16), slot, command.clone()).unwrap();
                     emit(
                         id,
                         slot,
@@ -96,7 +96,7 @@ fn asynchronous_schedules_preserve_decision_agreement_and_majority_provenance() 
                 if crashed == Some(id) {
                     continue;
                 }
-                let step = match event {
+                let step = match event.clone() {
                     Event::Wire(m) => nodes[id].receive(m),
                     Event::Coin(p, b) => nodes[id].coin(p, b),
                 }
@@ -124,11 +124,11 @@ fn asynchronous_schedules_preserve_decision_agreement_and_majority_provenance() 
                     break;
                 }
             }
-            for &d in &decisions {
-                assert_eq!(d, decisions[0], "n={n} seed={seed}");
+            for d in &decisions {
+                assert_eq!(d, &decisions[0], "n={n} seed={seed}");
                 if let Value::Command(c) = d {
                     assert!(
-                        proposals.iter().filter(|&&p| p == c).count() >= config.quorum(),
+                        proposals.iter().filter(|p| *p == c).count() >= config.quorum(),
                         "n={n} seed={seed}"
                     );
                 }

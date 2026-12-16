@@ -14,7 +14,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Bound::{Excluded, Included, Unbounded};
 use std::time::{Duration, Instant};
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum PeerMessage {
     Request(Command),
     BatchAck(BatchId),
@@ -34,7 +34,7 @@ pub enum Event {
     Wake,
     Admit(Command),
 }
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Effect {
     Send(PeerId, PeerMessage),
     Broadcast(PeerMessage),
@@ -295,7 +295,7 @@ impl Orderer {
             .saturating_add(nanos(wait.deadline));
     }
     fn idle(&self, c: &Command) -> bool {
-        self.lanes > 1 && c.proxy == u16::MAX && crate::pipeline::is_idle(*c, self.lane)
+        self.lanes > 1 && c.proxy == u16::MAX && crate::pipeline::is_idle(c, self.lane)
     }
     pub fn stats(&self) -> Stats {
         Stats {
@@ -474,7 +474,7 @@ impl Orderer {
             return Ok(());
         }
         let key = self.batch_key(&c);
-        let installed = self.remember_identity(key, c)?;
+        let installed = self.remember_identity(key, c.clone())?;
         let needed = match &self.ordered {
             Some(ordered) => decoded.as_slice().iter().any(|r| !ordered.contains(&r.id)),
             None => !installed && self.spreader.is_none(),
@@ -538,7 +538,7 @@ impl Orderer {
             self.pending.insert(
                 key,
                 PendingBatch {
-                    command: self.known[&key].command,
+                    command: self.known[&key].command.clone(),
                     decoded,
                 },
             );
@@ -629,7 +629,7 @@ impl Orderer {
                 }
             } else if entry.acknowledgments.is_some() {
                 out.push(OrderEffect::Broadcast(PeerMessage::Request(
-                    self.known[&key].command,
+                    self.known[&key].command.clone(),
                 )));
             }
         }
@@ -650,7 +650,7 @@ impl Orderer {
                     return Err(Error::InvalidCommand);
                 }
                 if self.spreader.is_some() {
-                    self.stage_payload(c, false)?;
+                    self.stage_payload(c.clone(), false)?;
                     let key = BatchId::of(&c);
                     if let Some(entry) = self.spreader.as_mut().unwrap().staged.get_mut(&key)
                         && entry.acknowledgments.is_none()
@@ -669,7 +669,7 @@ impl Orderer {
                     out.push(OrderEffect::Broadcast(PeerMessage::Request(c)));
                     self.accept_ack(key, None, out);
                 } else {
-                    self.remember(c)?;
+                    self.remember(c.clone())?;
                     out.push(OrderEffect::Broadcast(PeerMessage::Request(c)));
                 }
             }
@@ -685,7 +685,7 @@ impl Orderer {
                             return Err(Error::InvalidCommand);
                         }
                         if self.spreader.is_some() {
-                            self.stage_payload(c, false)?;
+                            self.stage_payload(c.clone(), false)?;
                             let key = BatchId::of(&c);
                             if c.proxy != self.id.0
                                 && self.spreader.as_ref().unwrap().staged.contains_key(&key)
@@ -715,7 +715,7 @@ impl Orderer {
                         if let Some(known) = self.known.get(&key) {
                             out.push(OrderEffect::Send(
                                 sender,
-                                PeerMessage::Request(known.command),
+                                PeerMessage::Request(known.command.clone()),
                             ));
                         }
                     }
@@ -723,12 +723,12 @@ impl Orderer {
                         if slot.0 >= self.ceiling && slot.0 >= self.next_slot().0 {
                             return self.retain_future_consensus(sender, slot, message);
                         }
-                        match message {
+                        match &message {
                             Message::Proposal(c) if slot.0 >= self.next_slot().0 => {
                                 if self.spreader.is_some() {
-                                    self.stage_payload(c, true)?;
+                                    self.stage_payload(c.clone(), true)?;
                                 } else {
-                                    self.remember(c)?;
+                                    self.remember(c.clone())?;
                                 }
                             }
                             Message::Proposal(c)
@@ -740,7 +740,7 @@ impl Orderer {
                                 vote: crate::Vote::Known(Value::Command(c)),
                                 ..
                             } => {
-                                self.validate(&c)?;
+                                self.validate(c)?;
                             }
                             _ => {}
                         }
@@ -749,19 +749,19 @@ impl Orderer {
                                 sender,
                                 PeerMessage::Decision {
                                     slot,
-                                    value: self.log.as_slice()[slot.0 as usize],
+                                    value: self.log.as_slice()[slot.0 as usize].clone(),
                                 },
                             ));
                         } else {
                             if slot == self.next_slot()
                                 && self.active.is_none()
-                                && let Message::Proposal(c) = message
+                                && let Message::Proposal(c) = &message
                             {
                                 // Idle join: a real peer proposal can supply the
                                 // command even if already executed (dedup no-op).
-                                self.start(Some(c), out, clock)?;
+                                self.start(Some(c.clone()), out, clock)?;
                             }
-                            if !self.deferred.contains(&(sender, slot, message)) {
+                            if !self.deferred.iter().any(|(p, s, m)| *p == sender && *s == slot && m == &message) {
                                 if self.deferred.len() >= self.limits.max_deferred {
                                     return Err(Error::Capacity);
                                 }
@@ -800,7 +800,7 @@ impl Orderer {
                     PeerMessage::CatchUp { from } => {
                         // Bounded page; requester continues on ticks.
                         if let Ok(start) = usize::try_from(from.0) {
-                            for (i, &value) in
+                            for (i, value) in
                                 self.log.as_slice().iter().enumerate().skip(start).take(256)
                             {
                                 self.stats.catchup_decisions =
@@ -809,7 +809,7 @@ impl Orderer {
                                     sender,
                                     PeerMessage::Decision {
                                         slot: Slot(i as u64),
-                                        value,
+                                        value: value.clone(),
                                     },
                                 ));
                             }
@@ -835,10 +835,10 @@ impl Orderer {
                     ));
                 }
                 let slot = self.next_slot();
-                for &message in &self.sent {
+                for message in &self.sent {
                     out.push(OrderEffect::Broadcast(PeerMessage::Consensus {
                         slot,
-                        message,
+                        message: message.clone(),
                     }));
                 }
                 if self.spreader.is_some() {
@@ -846,7 +846,7 @@ impl Orderer {
                 } else {
                     for pending in self.pending.values().take(RETRY_BATCHES_PER_TICK) {
                         out.push(OrderEffect::Broadcast(PeerMessage::Request(
-                            pending.command,
+                            pending.command.clone(),
                         )));
                     }
                 }
@@ -868,7 +868,7 @@ impl Orderer {
         if self
             .future_consensus
             .get(&slot.0)
-            .is_some_and(|row| row.contains(&(sender, message)))
+            .is_some_and(|row| row.iter().any(|(p, m)| *p == sender && m == &message))
         {
             self.stats.future_consensus_duplicates =
                 self.stats.future_consensus_duplicates.saturating_add(1);
@@ -883,7 +883,7 @@ impl Orderer {
                 self.stats.future_consensus_dropped.saturating_add(1);
             return Ok(());
         }
-        match message {
+        match &message {
             Message::Proposal(c)
             | Message::State {
                 value: Value::Command(c),
@@ -893,7 +893,7 @@ impl Orderer {
                 vote: crate::Vote::Known(Value::Command(c)),
                 ..
             } => {
-                self.validate(&c)?;
+                self.validate(c)?;
             }
             _ => {}
         }
@@ -935,7 +935,7 @@ impl Orderer {
         for group in fresh.chunks(self.batch_size) {
             let c = batch::build(group, self.id, self.proxy_seq).ok_or(Error::InvalidCommand)?;
             self.proxy_seq = self.proxy_seq.checked_add(1).ok_or(Error::Exhausted)?;
-            self.remember(c)?;
+            self.remember(c.clone())?;
             out.push(OrderEffect::Broadcast(PeerMessage::Request(c)));
         }
         Ok(())
@@ -957,7 +957,7 @@ impl Orderer {
         if let Some(c) = self
             .pending
             .first_key_value()
-            .map(|(_, v)| v.command)
+            .map(|(_, v)| v.command.clone())
             .or(fallback.filter(|c| self.idle_proposals || !self.idle(c)))
             .or(idle)
         {
@@ -997,7 +997,7 @@ impl Orderer {
                 return Err(Error::Capacity);
             }
             let slot = self.next_slot();
-            let (r, step) = Replica::new(self.config, self.id, slot, c)?;
+            let (r, step) = Replica::new(self.config, self.id, slot, c.clone())?;
             let global = slot
                 .0
                 .wrapping_mul(self.lanes as u64)
@@ -1031,7 +1031,7 @@ impl Orderer {
                     if self.sent.len() >= self.limits.max_deferred {
                         return Err(Error::Capacity);
                     }
-                    self.sent.push(message);
+                    self.sent.push(message.clone());
                     out.push(OrderEffect::Broadcast(PeerMessage::Consensus {
                         slot,
                         message,
@@ -1089,8 +1089,8 @@ impl Orderer {
             None => self.decode_value(&value)?,
         };
         let requests = decoded.as_slice();
-        if let Value::Command(c) = value {
-            self.remember_validated(c, decoded.clone())?;
+        if let Value::Command(c) = &value {
+            self.remember_validated(c.clone(), decoded.clone())?;
         }
         if requests.is_empty() {
             self.stats.empty = self.stats.empty.saturating_add(1);
@@ -1104,7 +1104,7 @@ impl Orderer {
                 .batch_entries
                 .saturating_add(requests.len() as u64);
         }
-        if !self.log.append(slot.0, value) {
+        if !self.log.append(slot.0, value.clone()) {
             return Err(Error::ConflictingDecision);
         }
         if let Some(wait) = self.idle_wait.take() {
@@ -1133,10 +1133,10 @@ impl Orderer {
                         || !rs.iter().all(|r| ordered.contains(&r.id))
                 });
             }
-        } else if let Value::Command(c) = value
+        } else if let Value::Command(c) = &value
             && !requests.is_empty()
         {
-            let key = BatchId::of(&c);
+            let key = BatchId::of(c);
             let known = self.known.get_mut(&key).ok_or(Error::ConflictingOrder)?;
             if !known.installed {
                 self.stats.new_requests = self
@@ -1150,7 +1150,7 @@ impl Orderer {
                 spreader.staged.remove(&key);
             }
         }
-        out.push(OrderEffect::Apply(slot, value, decoded));
+        out.push(OrderEffect::Apply(slot, value.clone(), decoded));
         self.active = None;
         self.sent.clear();
         self.deferred.retain(|(_, s, _)| s.0 > slot.0);
@@ -1195,7 +1195,7 @@ impl Orderer {
                         && let Message::Proposal(c) = m
                         && (self.idle_proposals || !self.idle(c))
                     {
-                        Some(*c)
+                        Some(c.clone())
                     } else {
                         None
                     }
@@ -1213,7 +1213,7 @@ impl Orderer {
             let mut progress = false;
             let mut i = 0;
             while i < self.deferred.len() {
-                let (sender, s, message) = self.deferred[i];
+                let (sender, s, message) = self.deferred[i].clone();
                 if s != slot {
                     i += 1;
                     continue;
@@ -1339,8 +1339,8 @@ mod recovery_tests {
         let covered = batch::build(&[a], PeerId(1), 0).unwrap();
         let overlapping = batch::build(&[a, b], PeerId(1), 1).unwrap();
         let unrelated = batch::build(&[d], PeerId(1), 2).unwrap();
-        for command in [covered, overlapping, unrelated] {
-            o.step(Event::Peer(PeerId(1), PeerMessage::Request(command)))
+        for command in [covered, overlapping.clone(), unrelated] {
+            o.step(Event::Peer(PeerId(1), PeerMessage::Request(command.clone())))
                 .unwrap();
         }
         assert_eq!(o.stats().batch_decodes, 3);
@@ -1351,7 +1351,7 @@ mod recovery_tests {
                 PeerId(2),
                 PeerMessage::Decision {
                     slot: Slot(0),
-                    value: Value::Command(installed),
+                    value: Value::Command(installed.clone()),
                 },
             ))
             .unwrap();
@@ -1375,7 +1375,7 @@ mod recovery_tests {
                 PeerId(1),
                 PeerMessage::Decision {
                     slot: Slot(1),
-                    value: Value::Command(overlapping),
+                    value: Value::Command(overlapping.clone()),
                 },
             ))
             .unwrap();
@@ -1425,9 +1425,9 @@ mod recovery_tests {
         o.step(Event::Peer(PeerId(sender), m)).unwrap()
     }
 
-    fn launched(effects: &[OrderEffect], command: Command) -> bool {
+    fn launched(effects: &[OrderEffect], command: &Command) -> bool {
         effects.iter().any(|effect| matches!(effect,
-            OrderEffect::Broadcast(PeerMessage::Consensus { message: Message::Proposal(c), .. }) if *c == command))
+            OrderEffect::Broadcast(PeerMessage::Consensus { message: Message::Proposal(c), .. }) if c == command))
     }
 
     fn grace_orderer() -> Orderer {
@@ -1451,7 +1451,7 @@ mod recovery_tests {
                 2,
                 PeerMessage::Consensus {
                     slot: Slot(0),
-                    message: Message::Proposal(marker),
+                    message: Message::Proposal(marker.clone()),
                 },
             )
             .is_empty()
@@ -1459,11 +1459,11 @@ mod recovery_tests {
         assert_eq!(o.next_slot(), Slot(0));
 
         let (key, command) = spreader_test_batch(0);
-        remote(&mut o, 0, PeerMessage::Request(command));
+        remote(&mut o, 0, PeerMessage::Request(command.clone()));
         assert_eq!(o.idle_deadline(), None);
         assert!(launched(
             &remote(&mut o, 0, PeerMessage::BatchReady(key)),
-            command
+            &command
         ));
     }
 
@@ -1474,12 +1474,12 @@ mod recovery_tests {
         o.set_window(4, 2);
         let (key, command) = spreader_test_batch(0);
         let marker = crate::pipeline::idle_command(0);
-        remote(&mut o, 0, PeerMessage::Request(command));
+        remote(&mut o, 0, PeerMessage::Request(command.clone()));
         assert!(launched(
             &remote(&mut o, 0, PeerMessage::BatchReady(key)),
-            command
+            &command
         ));
-        for (sender, proposal) in [(2, marker), (0, command)] {
+        for (sender, proposal) in [(2, marker.clone()), (0, command.clone())] {
             assert!(
                 remote(
                     &mut o,
@@ -1497,13 +1497,13 @@ mod recovery_tests {
             0,
             PeerMessage::Decision {
                 slot: Slot(0),
-                value: Value::Command(command),
+                value: Value::Command(command.clone()),
             },
         );
         // Applying the batch retires it from the ready queue. The deferred real
         // proposal can still join the next slot when an idle proposal precedes it.
-        assert!(launched(&effects, command));
-        assert!(!launched(&effects, marker));
+        assert!(launched(&effects, &command));
+        assert!(!launched(&effects, &marker));
         let effects = remote(
             &mut o,
             2,
@@ -1514,7 +1514,7 @@ mod recovery_tests {
         );
         assert!(effects.iter().any(|effect| matches!(effect,
             OrderEffect::Apply(Slot(1), Value::Empty, batch) if batch.as_slice().is_empty())));
-        assert_eq!(o.log(), &[Value::Command(command), Value::Empty]);
+        assert_eq!(o.log(), &[Value::Command(command.clone()), Value::Empty]);
     }
 
     fn grace_event(o: &mut Orderer, now: Instant, event: Event) -> Vec<OrderEffect> {
@@ -1527,7 +1527,7 @@ mod recovery_tests {
         grace_event(
             &mut o,
             now,
-            Event::Peer(PeerId(0), PeerMessage::Request(command)),
+            Event::Peer(PeerId(0), PeerMessage::Request(command.clone())),
         );
         o.set_window(4, 1);
         let effects = grace_event(&mut o, now, Event::Wake);
@@ -1541,7 +1541,7 @@ mod recovery_tests {
         let mut o = grace_orderer();
         o.set_window(4, 1);
         let effects = grace_event(&mut o, Instant::now(), Event::Wake);
-        assert!(launched(&effects, crate::pipeline::idle_command(0)));
+        assert!(launched(&effects, &crate::pipeline::idle_command(0)));
         assert_eq!(o.stats().idle_grace_started, 0);
         assert_eq!(o.idle_deadline(), None);
     }
@@ -1556,18 +1556,18 @@ mod recovery_tests {
             PeerId(2),
             PeerMessage::Consensus {
                 slot: Slot(0),
-                message: Message::Proposal(marker),
+                message: Message::Proposal(marker.clone()),
             },
         );
         for (us, ev) in [(1, peer_idle.clone()), (30, Event::Wake), (49, peer_idle)] {
             assert!(!launched(
                 &grace_event(&mut o, now + Duration::from_micros(us), ev),
-                marker
+                &marker
             ));
             assert_eq!(o.idle_deadline(), Some(deadline));
         }
         let effects = grace_event(&mut o, deadline + Duration::from_micros(4), Event::Wake);
-        assert!(launched(&effects, marker));
+        assert!(launched(&effects, &marker));
         let stats = o.stats();
         assert_eq!((stats.idle_grace_started, stats.idle_grace_expired), (1, 1));
         assert_eq!(
@@ -1587,7 +1587,7 @@ mod recovery_tests {
             at,
             Event::Peer(PeerId(0), PeerMessage::BatchReady(key)),
         );
-        assert!(launched(&effects, command));
+        assert!(launched(&effects, &command));
         assert!(!launched(&effects, crate::pipeline::idle_command(0)));
         let stats = o.stats();
         assert_eq!(
@@ -1616,11 +1616,11 @@ mod recovery_tests {
                 PeerId(2),
                 PeerMessage::Consensus {
                     slot: Slot(0),
-                    message: Message::Proposal(command),
+                    message: Message::Proposal(command.clone()),
                 },
             ),
         );
-        assert!(launched(&effects, command));
+        assert!(launched(&effects, &command));
         let stats = o.stats();
         assert_eq!(stats.idle_grace_ready, 1);
         assert_eq!(stats.idle_grace_early_ready, 0);
@@ -1647,7 +1647,7 @@ mod recovery_tests {
                 PeerId(0),
                 PeerMessage::Decision {
                     slot: Slot(0),
-                    value: Value::Command(command),
+                    value: Value::Command(command.clone()),
                 },
             ),
         );
@@ -1667,22 +1667,22 @@ mod recovery_tests {
         let mut o = spreader_test_orderer(5, 0);
         let mut peer = spreader_test_orderer(5, 1);
         assert_eq!(
-            o.step(Event::Admit(command)).unwrap(),
-            [OrderEffect::Broadcast(PeerMessage::Request(command))]
+            o.step(Event::Admit(command.clone())).unwrap(),
+            [OrderEffect::Broadcast(PeerMessage::Request(command.clone()))]
         );
         assert_eq!(o.stats().staged_batches, 1);
         assert_eq!(o.stats().pending_batches, 0);
         assert_eq!(
-            remote(&mut peer, 0, PeerMessage::Request(command)),
+            remote(&mut peer, 0, PeerMessage::Request(command.clone())),
             [OrderEffect::Send(PeerId(0), PeerMessage::BatchAck(id))]
         );
         assert!(!launched(
             &remote(&mut o, 1, PeerMessage::BatchAck(id)),
-            command
+            &command
         ));
         assert!(!launched(
             &remote(&mut o, 1, PeerMessage::BatchAck(id)),
-            command
+            &command
         ));
         let old = BatchId {
             incarnation: RequestId {
@@ -1705,7 +1705,7 @@ mod recovery_tests {
         assert_eq!(o.stats().staged_batches, 0);
         assert!(launched(
             &remote(&mut peer, 0, PeerMessage::BatchReady(id)),
-            command
+            &command
         ));
     }
 
@@ -1714,7 +1714,7 @@ mod recovery_tests {
         let (id, command) = spreader_test_batch(0);
         let mut holder = spreader_test_orderer(3, 1);
         let mut receiver = spreader_test_orderer(3, 2);
-        remote(&mut holder, 0, PeerMessage::Request(command));
+        remote(&mut holder, 0, PeerMessage::Request(command.clone()));
         assert_eq!(
             remote(&mut receiver, 0, PeerMessage::BatchReady(id)),
             [OrderEffect::Send(PeerId(0), PeerMessage::BatchFetch(id))]
@@ -1737,11 +1737,11 @@ mod recovery_tests {
         );
         assert_eq!(
             remote(&mut holder, 2, PeerMessage::BatchFetch(id)),
-            [OrderEffect::Send(PeerId(2), PeerMessage::Request(command))]
+            [OrderEffect::Send(PeerId(2), PeerMessage::Request(command.clone()))]
         );
         assert!(launched(
-            &remote(&mut receiver, 1, PeerMessage::Request(command)),
-            command
+            &remote(&mut receiver, 1, PeerMessage::Request(command.clone())),
+            &command
         ));
         // The ready recipient can relay readiness using its full proposal.
         assert!(launched(
@@ -1750,10 +1750,10 @@ mod recovery_tests {
                 2,
                 PeerMessage::Consensus {
                     slot: Slot(0),
-                    message: Message::Proposal(command)
+                    message: Message::Proposal(command.clone())
                 }
             ),
-            command
+            &command
         ));
         assert!(
             holder
@@ -1769,16 +1769,16 @@ mod recovery_tests {
         let (key, later) = spreader_test_batch(1);
         let mut o = spreader_test_orderer(3, 1);
         assert!(!launched(
-            &remote(&mut o, 0, PeerMessage::Request(earlier)),
-            earlier
+            &remote(&mut o, 0, PeerMessage::Request(earlier.clone())),
+            &earlier
         ));
         assert!(!launched(
-            &remote(&mut o, 0, PeerMessage::Request(later)),
-            later
+            &remote(&mut o, 0, PeerMessage::Request(later.clone())),
+            &later
         ));
         assert!(launched(
             &remote(&mut o, 0, PeerMessage::BatchReady(key)),
-            later
+            &later
         ));
         assert_eq!(o.stats().staged_batches, 1);
         assert_eq!(o.stats().pending_batches, 1);
@@ -1794,13 +1794,13 @@ mod recovery_tests {
             1,
             PeerMessage::Decision {
                 slot: Slot(0),
-                value: Value::Command(command),
+                value: Value::Command(command.clone()),
             },
         );
-        assert_eq!(o.log(), &[Value::Command(command)]);
+        assert_eq!(o.log(), &[Value::Command(command.clone())]);
         assert_eq!(o.stats().staged_batches, 0);
         assert!(remote(&mut o, 0, PeerMessage::BatchReady(id)).is_empty());
-        assert!(remote(&mut o, 1, PeerMessage::Request(command)).is_empty());
+        assert!(remote(&mut o, 1, PeerMessage::Request(command.clone())).is_empty());
         assert_eq!(o.stats().pending_batches, 0);
         assert_eq!(o.stats().spreader_fetches, 1);
         assert_eq!(o.stats().pending_batches_examined, 0);
@@ -1810,8 +1810,8 @@ mod recovery_tests {
     fn retry_cursor_eventually_reaches_batches_beyond_first_page() {
         let mut o = spreader_test_orderer(3, 0);
         let batches: Vec<_> = (0..65).map(spreader_test_batch).collect();
-        for &(_, c) in &batches {
-            o.step(Event::Admit(c)).unwrap();
+        for (_, c) in &batches {
+            o.step(Event::Admit(c.clone())).unwrap();
         }
         let seen = |effects: Vec<OrderEffect>| {
             effects
@@ -1828,7 +1828,7 @@ mod recovery_tests {
         );
         for sequence in 65..97 {
             let (_, c) = spreader_test_batch(sequence);
-            o.step(Event::Admit(c)).unwrap();
+            o.step(Event::Admit(c.clone())).unwrap();
         }
         assert_eq!(
             seen(o.step(Event::Tick).unwrap()),
@@ -1845,7 +1845,7 @@ mod recovery_tests {
     fn single_member_spreader_releases_with_its_retained_copy() {
         let (key, c) = spreader_test_batch(0);
         let mut o = spreader_test_orderer(1, 0);
-        let out = o.step(Event::Admit(c)).unwrap();
+        let out = o.step(Event::Admit(c.clone())).unwrap();
         assert!(out.contains(&OrderEffect::Broadcast(PeerMessage::BatchReady(key))));
         assert_eq!(o.log(), &[Value::Command(c)]);
         assert_eq!(o.stats().spreader_acks, 0);
@@ -1877,25 +1877,25 @@ mod recovery_tests {
         let b = batch::build_submission([operation].into_iter(), newer).unwrap();
         let send = |lane: &mut Orderer, message| lane.step(Event::Peer(PeerId(1), message));
         send(&mut lane, PeerMessage::Request(a)).unwrap();
-        send(&mut lane, PeerMessage::Request(b)).unwrap();
+        send(&mut lane, PeerMessage::Request(b.clone())).unwrap();
         assert_eq!(lane.stats().pending_batches, 2);
         lane.set_window(3, 0);
         send(
             &mut lane,
             PeerMessage::Decision {
                 slot: Slot(0),
-                value: Value::Command(b),
+                value: Value::Command(b.clone()),
             },
         )
         .unwrap();
         assert_eq!(lane.pending.keys().copied().collect::<Vec<_>>(), [id]);
-        send(&mut lane, PeerMessage::Request(b)).unwrap();
+        send(&mut lane, PeerMessage::Request(b.clone())).unwrap();
         assert_eq!(lane.pending.keys().copied().collect::<Vec<_>>(), [id]);
         send(
             &mut lane,
             PeerMessage::Decision {
                 slot: Slot(1),
-                value: Value::Command(b),
+                value: Value::Command(b.clone()),
             },
         )
         .unwrap();
@@ -1922,7 +1922,7 @@ mod recovery_tests {
         let conflict = batch::build(&[put(2)], PeerId(1), 0).unwrap();
         let malformed = Command {
             operation: 255,
-            ..good
+            ..good.clone()
         };
         for (bad, expected) in [
             (malformed, Error::InvalidCommand),
@@ -1930,7 +1930,7 @@ mod recovery_tests {
         ] {
             let mut o = Orderer::new(config, PeerId(0), 1, Limits::default()).unwrap();
             o.set_window(0, 0);
-            o.step(Event::Peer(PeerId(1), PeerMessage::Request(good)))
+            o.step(Event::Peer(PeerId(1), PeerMessage::Request(good.clone())))
                 .unwrap();
             assert_eq!(
                 o.step(Event::Peer(PeerId(1), PeerMessage::Request(bad))),
@@ -1948,21 +1948,21 @@ mod recovery_tests {
             let mut o = Orderer::new(config, PeerId(0), 1, Limits::default()).unwrap();
             let decision = PeerMessage::Decision {
                 slot: Slot(0),
-                value: Value::Command(command),
+                value: Value::Command(command.clone()),
             };
-            remote(&mut o, 1, decision);
+            remote(&mut o, 1, decision.clone());
             let decodes = o.stats().batch_decodes;
-            assert!(remote(&mut o, 2, decision).is_empty());
+            assert!(remote(&mut o, 2, decision.clone()).is_empty());
             assert_eq!(o.stats().batch_decodes, decodes);
             assert_eq!(o.stats().decision_decode_skips, 1);
-            let mut bad = command;
-            let mut tail = bad.tail[0].unwrap();
+            let mut bad = command.clone();
+            let mut tail = bad.tail.as_slice().to_vec();
             if malformed {
-                tail.operation = 255;
+                tail[0].operation = 255;
             } else {
-                tail.value ^= 1;
+                tail[0].value ^= 1;
             }
-            bad.tail[0] = Some(tail);
+            bad.tail = crate::Tail::from_vec(tail).unwrap();
             assert_eq!(
                 o.step(Event::Peer(
                     PeerId(2),
@@ -1979,7 +1979,7 @@ mod recovery_tests {
             );
             assert_eq!(o.stats().decision_decode_skips, 1);
             assert_eq!(o.stats().batch_decodes, decodes + 1);
-            assert_eq!(o.log(), &[Value::Command(command)]);
+            assert_eq!(o.log(), &[Value::Command(command.clone())]);
         }
     }
 
@@ -1993,7 +1993,7 @@ mod recovery_tests {
             PeerId(1),
             PeerMessage::Decision {
                 slot: Slot(1),
-                value: Value::Command(command),
+                value: Value::Command(command.clone()),
             },
         );
         assert!(o.step(future).unwrap().is_empty());
@@ -2014,7 +2014,7 @@ mod recovery_tests {
         )));
         assert_eq!(o.stats().batch_decodes, 2);
         assert_eq!(o.stats().future_buffered, 0);
-        assert_eq!(o.log(), &[Value::Empty, Value::Command(command)]);
+        assert_eq!(o.log(), &[Value::Empty, Value::Command(command.clone())]);
     }
     #[test]
     fn future_consensus_replays_all_phases_without_tick_in_both_modes() {
@@ -2023,18 +2023,18 @@ mod recovery_tests {
             let mut o = Orderer::new(config, PeerId(0), 1, Limits::default()).unwrap();
             o.set_window(0, 0);
             let command = batch::build(&[put(1)], PeerId(1), 0).unwrap();
-            let value = Value::Command(command);
+            let value = Value::Command(command.clone());
             // Deliver phases out of order, including an exact retransmission.
             for message in [
                 Message::Vote {
                     phase: Phase(0),
-                    vote: crate::Vote::Known(value),
+                    vote: crate::Vote::Known(value.clone()),
                 },
                 Message::State {
                     phase: Phase(0),
-                    value,
+                    value: value.clone(),
                 },
-                Message::Proposal(command),
+                Message::Proposal(command.clone()),
             ] {
                 for sender in [1, 2, 1] {
                     assert!(
@@ -2043,7 +2043,7 @@ mod recovery_tests {
                             sender,
                             PeerMessage::Consensus {
                                 slot: Slot(0),
-                                message,
+                                message: message.clone(),
                             },
                         )
                         .is_empty()
@@ -2057,7 +2057,7 @@ mod recovery_tests {
             assert_eq!(o.stats().future_consensus_duplicates, 3);
             o.set_window(1, 0);
             let effects = o.step(Event::Wake).unwrap();
-            assert_eq!(o.log(), &[value]);
+            assert_eq!(o.log(), &[value.clone()]);
             assert!(effects.iter().any(|e| matches!(
                 e,
                 OrderEffect::Apply(Slot(0), v, _) if *v == value
@@ -2078,7 +2078,7 @@ mod recovery_tests {
         let mut o = Orderer::new(Config::new(3).unwrap(), PeerId(0), 1, limits).unwrap();
         o.set_window(0, 0);
         let command = batch::build(&[put(1)], PeerId(1), 0).unwrap();
-        let message = Message::Proposal(command);
+        let message = Message::Proposal(command.clone());
         for slot in [0, 0, 1] {
             assert!(
                 remote(
@@ -2086,7 +2086,7 @@ mod recovery_tests {
                     1,
                     PeerMessage::Consensus {
                         slot: Slot(slot),
-                        message,
+                        message: message.clone(),
                     },
                 )
                 .is_empty()
@@ -2122,7 +2122,7 @@ mod recovery_tests {
         let later = batch::build(&[put(2)], PeerId(1), 0).unwrap();
         let future = PeerMessage::Consensus {
             slot: Slot(2),
-            message: Message::Proposal(later),
+            message: Message::Proposal(later.clone()),
         };
         assert!(remote(&mut o, 1, future).is_empty());
         assert!(o.pending.is_empty());
@@ -2131,17 +2131,17 @@ mod recovery_tests {
             1,
             PeerMessage::Consensus {
                 slot: Slot(0),
-                message: Message::Proposal(earlier),
+                message: Message::Proposal(earlier.clone()),
             },
         );
-        assert!(launched(&effects, earlier));
-        assert!(!launched(&effects, later));
+        assert!(launched(&effects, &earlier));
+        assert!(!launched(&effects, &later));
         remote(
             &mut o,
             1,
             PeerMessage::Decision {
                 slot: Slot(0),
-                value: Value::Command(earlier),
+                value: Value::Command(earlier.clone()),
             },
         );
         assert_eq!(o.stats().future_consensus_buffered, 1);
@@ -2172,7 +2172,7 @@ mod recovery_tests {
         let command = batch::build(&[put(1)], PeerId(1), 0).unwrap();
         let event = PeerMessage::Consensus {
             slot: Slot(0),
-            message: Message::Proposal(command),
+            message: Message::Proposal(command.clone()),
         };
         assert_eq!(
             o.step(Event::Peer(PeerId(0), event)),

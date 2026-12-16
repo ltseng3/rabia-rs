@@ -650,7 +650,7 @@ fn lane_count_before(end: u64, lane: u16, lanes: u16) -> u64 {
 }
 fn local_message(m: PeerMessage, lanes: u16) -> (u16, PeerMessage) {
     match m {
-        PeerMessage::Request(c) => (pipeline::partition(c.proxy_sequence, c.proxy, lanes), m),
+        PeerMessage::Request(ref c) => (pipeline::partition(c.proxy_sequence, c.proxy, lanes), m),
         PeerMessage::BatchAck(id) | PeerMessage::BatchReady(id) | PeerMessage::BatchFetch(id) => {
             (pipeline::partition(id.sequence, id.proxy, lanes), m)
         }
@@ -1027,7 +1027,7 @@ impl Merger {
             match work {
                 MergeWork::Decision(slot, value, batch, queued) => {
                     self.metrics.observe(Handoff::Decide, queued);
-                    self.buffer.offer(slot, value, batch)?;
+                    self.buffer.offer(slot, value.clone(), batch)?;
                     buffered += 1;
                     peak = peak.max(buffered);
                     if slot != self.buffer.window.next() {
@@ -1035,7 +1035,7 @@ impl Merger {
                     }
                     let (lane, _) = pipeline::split(slot, self.lanes);
                     let mut changed = false;
-                    if matches!(value,Value::Command(c) if !pipeline::is_idle(c,lane)) {
+                    if matches!(&value,Value::Command(c) if !pipeline::is_idle(c,lane)) {
                         let end = slot.checked_add(1).ok_or(invalid("demand overflow"))?;
                         if end > self.progress.demand.load(Ordering::Relaxed) {
                             self.progress.demand.store(end, Ordering::Release);
@@ -1045,7 +1045,7 @@ impl Merger {
                     while let Some((s, v, batch)) = self.buffer.pop()? {
                         let (lane, _) = pipeline::split(s, self.lanes);
                         if self.metrics.handoffs.is_some() && sample_slot(s) {
-                            let kind = match v {
+                            let kind = match &v {
                                 Value::Empty => "empty",
                                 Value::Command(c) if pipeline::is_idle(c, lane) => "idle",
                                 Value::Command(_) => "batch",
@@ -1055,7 +1055,7 @@ impl Merger {
                                 self.own.0
                             );
                         }
-                        if matches!(v,Value::Command(c) if pipeline::is_idle(c,lane)) {
+                        if matches!(&v,Value::Command(c) if pipeline::is_idle(c,lane)) {
                             idle += 1;
                         }
                         let v = pipeline::normalize(v, lane);
@@ -1653,7 +1653,7 @@ mod tests {
             batch::build_submission([Operation::Get { key: 7 }].into_iter(), key).unwrap();
         tx.send(LaneWork::Event(
             0,
-            Box::new(Event::Peer(PeerId(0), PeerMessage::Request(command))),
+            Box::new(Event::Peer(PeerId(0), PeerMessage::Request(command.clone()))),
             None,
         ))
         .await
@@ -1733,16 +1733,16 @@ mod tests {
         let bc = crate::batch::build(&[b], PeerId(0), 1).unwrap();
         let a_batch = DecodedBatch::decode(&ac).unwrap();
         let b_batch = DecodedBatch::decode(&bc).unwrap();
-        merge.offer(1, Value::Command(ac), a_batch.clone()).unwrap();
+        merge.offer(1, Value::Command(ac.clone()), a_batch.clone()).unwrap();
         assert!(merge.pop().unwrap().is_none());
-        assert!(merge.offer(1, Value::Command(bc), b_batch.clone()).is_err());
-        assert!(merge.offer(2, Value::Command(bc), b_batch.clone()).is_err());
+        assert!(merge.offer(1, Value::Command(bc.clone()), b_batch.clone()).is_err());
+        assert!(merge.offer(2, Value::Command(bc.clone()), b_batch.clone()).is_err());
         let empty = DecodedBatch::default();
         merge.offer(0, Value::Empty, empty.clone()).unwrap();
         assert_eq!(merge.pop().unwrap(), Some((0, Value::Empty, empty)));
-        merge.offer(2, Value::Command(bc), b_batch.clone()).unwrap();
-        assert_eq!(merge.pop().unwrap(), Some((1, Value::Command(ac), a_batch)));
-        assert_eq!(merge.pop().unwrap(), Some((2, Value::Command(bc), b_batch)));
+        merge.offer(2, Value::Command(bc.clone()), b_batch.clone()).unwrap();
+        assert_eq!(merge.pop().unwrap(), Some((1, Value::Command(ac.clone()), a_batch)));
+        assert_eq!(merge.pop().unwrap(), Some((2, Value::Command(bc.clone()), b_batch)));
     }
 
     #[test]

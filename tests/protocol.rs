@@ -50,8 +50,8 @@ fn duplicate_sender_does_not_fill_quorum_and_bad_context_is_ignored() {
     let (mut r, _) =
         Replica::new(Config::new(5).unwrap(), PeerId(0), SLOT, Command::sample(1)).unwrap();
     let m = msg(1, Message::Proposal(Command::sample(1)));
-    assert!(r.receive(m).unwrap().effects.is_empty());
-    assert_eq!(r.receive(m).unwrap().status, Status::Duplicate);
+    assert!(r.receive(m.clone()).unwrap().effects.is_empty());
+    assert_eq!(r.receive(m.clone()).unwrap().status, Status::Duplicate);
     assert_eq!(
         r.receive(msg(0, Message::Proposal(Command::sample(2))))
             .unwrap()
@@ -101,7 +101,7 @@ fn conflicting_duplicate_fails_closed() {
 fn early_messages_are_deferred_and_retried() {
     let mut r = node(0, 42);
     let early = msg(1, vote(0, Vote::Known(Value::Command(Command::sample(42)))));
-    assert_eq!(r.receive(early).unwrap().status, Status::Deferred);
+    assert_eq!(r.receive(early.clone()).unwrap().status, Status::Deferred);
     assert_eq!(
         r.receive(msg(1, state(2, Value::Empty))).unwrap().status,
         Status::Deferred
@@ -112,7 +112,7 @@ fn early_messages_are_deferred_and_retried() {
             .status,
         Status::Accepted
     );
-    assert_eq!(r.receive(early).unwrap().status, Status::Deferred);
+    assert_eq!(r.receive(early.clone()).unwrap().status, Status::Deferred);
     assert_eq!(
         r.receive(msg(1, state(0, Value::Command(Command::sample(42)))))
             .unwrap()
@@ -120,10 +120,10 @@ fn early_messages_are_deferred_and_retried() {
         Status::Accepted
     );
     assert_eq!(
-        r.receive(early).unwrap().effects,
+        r.receive(early.clone()).unwrap().effects,
         vec![Effect::Decide(Value::Command(Command::sample(42)))]
     );
-    assert_eq!(r.receive(early).unwrap().status, Status::Terminal);
+    assert_eq!(r.receive(early.clone()).unwrap().status, Status::Terminal);
 }
 
 #[test]
@@ -136,7 +136,7 @@ fn errata_trace_survivors_recover_candidate_from_state_without_proposal_majority
         r0.receive(msg(1, Message::Proposal(Command::sample(42))))
             .unwrap()
             .effects,
-        vec![Effect::Broadcast(state(0, x))]
+        vec![Effect::Broadcast(state(0, x.clone()))]
     );
     assert_eq!(
         r1.receive(msg(2, Message::Proposal(Command::sample(43))))
@@ -153,7 +153,7 @@ fn errata_trace_survivors_recover_candidate_from_state_without_proposal_majority
     // R0 crashes after broadcasting state X. Neither survivor saw X majority.
     for r in [&mut r1, &mut r2] {
         assert_eq!(
-            r.receive(msg(0, state(0, x))).unwrap().effects,
+            r.receive(msg(0, state(0, x.clone()))).unwrap().effects,
             vec![Effect::Broadcast(vote(0, Vote::Unknown))]
         );
     }
@@ -168,25 +168,25 @@ fn errata_trace_survivors_recover_candidate_from_state_without_proposal_majority
     for r in [&mut r1, &mut r2] {
         assert_eq!(
             r.coin(Phase(0), true).unwrap().effects,
-            vec![Effect::Broadcast(state(1, x))]
+            vec![Effect::Broadcast(state(1, x.clone()))]
         );
         assert_eq!(r.coin(Phase(0), true).unwrap().status, Status::Stale);
     }
     assert_eq!(
-        r1.receive(msg(2, state(1, x))).unwrap().effects,
-        vec![Effect::Broadcast(vote(1, Vote::Known(x)))]
+        r1.receive(msg(2, state(1, x.clone()))).unwrap().effects,
+        vec![Effect::Broadcast(vote(1, Vote::Known(x.clone())))]
     );
     assert_eq!(
-        r2.receive(msg(1, state(1, x))).unwrap().effects,
-        vec![Effect::Broadcast(vote(1, Vote::Known(x)))]
+        r2.receive(msg(1, state(1, x.clone()))).unwrap().effects,
+        vec![Effect::Broadcast(vote(1, Vote::Known(x.clone())))]
     );
     assert_eq!(
-        r1.receive(msg(2, vote(1, Vote::Known(x)))).unwrap().effects,
-        vec![Effect::Decide(x)]
+        r1.receive(msg(2, vote(1, Vote::Known(x.clone())))).unwrap().effects,
+        vec![Effect::Decide(x.clone())]
     );
     assert_eq!(
-        r2.receive(msg(1, vote(1, Vote::Known(x)))).unwrap().effects,
-        vec![Effect::Decide(x)]
+        r2.receive(msg(1, vote(1, Vote::Known(x.clone())))).unwrap().effects,
+        vec![Effect::Decide(x.clone())]
     );
 }
 
@@ -201,12 +201,12 @@ fn mixed_votes_forward_known_candidate_even_if_local_state_was_empty() {
         vec![Effect::Broadcast(state(0, Value::Empty))]
     );
     assert_eq!(
-        r.receive(msg(1, state(0, x))).unwrap().effects,
+        r.receive(msg(1, state(0, x.clone()))).unwrap().effects,
         vec![Effect::Broadcast(vote(0, Vote::Unknown))]
     );
     assert_eq!(
-        r.receive(msg(1, vote(0, Vote::Known(x)))).unwrap().effects,
-        vec![Effect::Broadcast(state(1, x))]
+        r.receive(msg(1, vote(0, Vote::Known(x.clone())))).unwrap().effects,
+        vec![Effect::Broadcast(state(1, x.clone()))]
     );
 }
 
@@ -262,7 +262,7 @@ fn all_unknown_coin_zero_advances_with_empty() {
         vec![Effect::Broadcast(state(0, Value::Empty))]
     );
     assert_eq!(
-        r.receive(msg(0, state(0, x))).unwrap().effects,
+        r.receive(msg(0, state(0, x.clone()))).unwrap().effects,
         vec![Effect::Broadcast(vote(0, Vote::Unknown))]
     );
     assert_eq!(

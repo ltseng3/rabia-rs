@@ -1,9 +1,9 @@
-//! Bounded immutable inline batches. The proxy assigns one ordering key
+//! Bounded immutable dynamically allocated batches. The proxy assigns one ordering key
 //! to the entire batch. Every replica proposes the exact same batch bytes.
 use crate::batch_apply::OrderedMachine;
 use crate::kv::{Operation, Request, RequestId, Response};
 use crate::ledger::{batch_item_from, command_from, request_from_fields};
-use crate::{Command, MAX_BATCH, PeerId, Value};
+use crate::{Command, MAX_BATCH, PeerId, Tail, Value};
 use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -62,29 +62,19 @@ fn build_requests(
         return None;
     }
     let mut c = command_from(requests.next()?, proxy.0, sequence);
-    for (i, r) in requests.enumerate() {
-        c.tail[i] = Some(batch_item_from(r));
-    }
+    c.tail = Tail::from_vec(requests.map(batch_item_from).collect())?;
     Some(c)
 }
-// One canonical-tail walk for validation and materialization. No singleton
-// Command construction and no per-item scan of a full padding array.
+// The tail contains exactly the present entries: no padding or holes.
 fn visit_tail(c: &Command, mut visit: impl FnMut(Request)) -> Option<()> {
-    let mut ended = false;
-    for entry in &c.tail {
-        match entry {
-            None => ended = true,
-            Some(e) if !ended => {
-                visit(request_from_fields(
-                    e.client,
-                    e.sequence,
-                    e.operation,
-                    e.key,
-                    e.value,
-                )?);
-            }
-            Some(_) => return None,
-        }
+    for e in c.tail.as_slice() {
+        visit(request_from_fields(
+            e.client,
+            e.sequence,
+            e.operation,
+            e.key,
+            e.value,
+        )?);
     }
     Some(())
 }
@@ -109,7 +99,7 @@ pub fn requests(c: Command) -> Option<Vec<Request>> {
     requests_ref(&c)
 }
 pub fn len(c: &Command) -> usize {
-    1 + c.tail.iter().take_while(|e| e.is_some()).count()
+    1 + c.tail.as_slice().len()
 }
 
 /// Local projection of a validated command, shared only while work is live.
@@ -214,9 +204,9 @@ mod projection_tests {
                 .collect();
             let command = build(&expected, PeerId(2), u64::MAX).unwrap();
             assert_eq!(len(&command), count);
-            assert_eq!(requests(command).unwrap(), expected);
+            assert_eq!(requests(command.clone()).unwrap(), expected);
             assert_eq!(validate_tail(&command), Some(()));
-            for (entry, request) in command.tail.iter().flatten().zip(&expected[1..]) {
+            for (entry, request) in command.tail.as_slice().iter().zip(&expected[1..]) {
                 let singleton = command_from(*request, 2, u64::MAX);
                 assert_eq!(entry.client, singleton.client);
                 assert_eq!(entry.sequence, singleton.sequence);
@@ -230,7 +220,7 @@ mod projection_tests {
     }
 
     #[test]
-    fn scalar_projection_rejects_bad_tags_values_and_noncanonical_padding() {
+    fn scalar_projection_rejects_bad_tags_values_and_oversized_tail() {
         let request = Request {
             id: RequestId {
                 client: 4,
@@ -240,21 +230,18 @@ mod projection_tests {
         };
         let command = build(&[request, request, request], PeerId(0), 0).unwrap();
         for (operation, value) in [(0, 1), (2, 1), (3, 0), (255, u64::MAX)] {
-            let mut bad = command;
-            let mut tail = bad.tail[1].unwrap();
-            tail.operation = operation;
-            tail.value = value;
-            bad.tail[1] = Some(tail);
-            assert!(requests(bad).is_none());
+            let mut bad = command.clone();
+            let mut tail = bad.tail.as_slice().to_vec();
+            tail[1].operation = operation;
+            tail[1].value = value;
+            bad.tail = Tail::from_vec(tail).unwrap();
+            assert!(requests(bad.clone()).is_none());
             assert!(validate_tail(&bad).is_none());
-            let mut bad_head = command;
+            let mut bad_head = command.clone();
             bad_head.operation = operation;
             bad_head.value = value;
             assert!(requests(bad_head).is_none());
         }
-        let mut gap = command;
-        gap.tail[0] = None;
-        assert!(requests(gap).is_none());
-        assert!(validate_tail(&gap).is_none());
+        assert!(Tail::from_vec(vec![command.tail.as_slice()[0]; MAX_BATCH]).is_none());
     }
 }

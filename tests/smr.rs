@@ -50,14 +50,14 @@ impl Cluster {
                             if j != i {
                                 self.event(
                                     j,
-                                    Event::Peer(PeerId(i as u16), decode(&encode(m)).unwrap()),
+                                    Event::Peer(PeerId(i as u16), decode(&encode(m.clone())).unwrap()),
                                 );
                             }
                         }
                     }
                     Effect::Send(j, m) => self.event(
                         j.0 as usize,
-                        Event::Peer(PeerId(i as u16), decode(&encode(m)).unwrap()),
+                        Event::Peer(PeerId(i as u16), decode(&encode(m.clone())).unwrap()),
                     ),
                     Effect::Reply(id, r) => self.replies.push((i, id, r)),
                 }
@@ -122,18 +122,18 @@ fn codec_round_trips_and_rejects_noncanonical_frames() {
         },
     )
     .command(PeerId(2), u64::MAX);
-    let v = Value::Command(c);
+    let v = Value::Command(c.clone());
     let slot = Slot(u64::MAX);
     let phase = Phase(u64::MAX);
     let messages = [
-        PeerMessage::Request(c),
+        PeerMessage::Request(c.clone()),
         PeerMessage::Consensus {
             slot,
-            message: Message::Proposal(c),
+            message: Message::Proposal(c.clone()),
         },
         PeerMessage::Consensus {
             slot,
-            message: Message::State { phase, value: v },
+            message: Message::State { phase, value: v.clone() },
         },
         PeerMessage::Consensus {
             slot,
@@ -146,7 +146,7 @@ fn codec_round_trips_and_rejects_noncanonical_frames() {
             slot,
             message: Message::Vote {
                 phase,
-                vote: Vote::Known(v),
+                vote: Vote::Known(v.clone()),
             },
         },
         PeerMessage::Consensus {
@@ -156,7 +156,7 @@ fn codec_round_trips_and_rejects_noncanonical_frames() {
                 vote: Vote::Known(Value::Empty),
             },
         },
-        PeerMessage::Decision { slot, value: v },
+        PeerMessage::Decision { slot, value: v.clone() },
         PeerMessage::Decision {
             slot,
             value: Value::Empty,
@@ -164,7 +164,7 @@ fn codec_round_trips_and_rejects_noncanonical_frames() {
         PeerMessage::CatchUp { from: slot },
     ];
     for m in messages {
-        let mut bytes = encode(m);
+        let mut bytes = encode(m.clone());
         assert!(bytes.len() <= MAX_FRAME);
         assert_eq!(decode(&bytes), Ok(m));
         for i in 0..bytes.len() {
@@ -222,7 +222,7 @@ fn recover_multiple_pages_with_a_lost_head_and_duplicate_tail() {
         let from = c.nodes[2].next_slot();
         let request = PeerMessage::CatchUp { from };
         let tick = c.nodes[2].step(Event::Tick).unwrap();
-        assert_eq!(tick, [Effect::Send(peer, request)]);
+        assert_eq!(tick, [Effect::Send(peer, request.clone())]);
         let event = Event::Peer(PeerId(2), decode(&encode(request)).unwrap());
         let page = c.nodes[peer.0 as usize].step(event).unwrap();
         assert_eq!(page.len(), if round == 3 { 1 } else { 256 });
@@ -231,7 +231,7 @@ fn recover_multiple_pages_with_a_lost_head_and_duplicate_tail() {
                 panic!("unexpected catch-up effect");
             };
             let slot = Slot(from.0 + offset as u64);
-            let value = c.nodes[0].log()[slot.0 as usize];
+            let value = c.nodes[0].log()[slot.0 as usize].clone();
             assert_eq!(message, PeerMessage::Decision { slot, value });
             if round == 0 && offset == 0 {
                 continue;
@@ -262,8 +262,8 @@ fn conflicting_learned_value_stops_the_engine_before_any_further_output() {
         let put = request(1, Operation::Put { key: 5, value: 1 });
         let value = Value::Command(put.command(PeerId(0), 0));
         let learn = |value| Event::Peer(PeerId(0), PeerMessage::Decision { slot, value });
-        replica.step(learn(value)).unwrap();
-        assert!(replica.step(learn(value)).unwrap().is_empty());
+        replica.step(learn(value.clone())).unwrap();
+        assert!(replica.step(learn(value.clone())).unwrap().is_empty());
         let before = replica.log().to_vec();
         let conflict = replica.step(learn(Value::Empty));
         assert_eq!(conflict, Err(Error::ConflictingDecision));
@@ -354,15 +354,15 @@ fn full_batch_codec_rejects_truncation_and_preserves_tail() {
     for count in [65, MAX_BATCH - 1] {
         let requests = &reqs[..count];
         let partial = rabia_rs::batch::build(requests, PeerId(1), 0).unwrap();
-        let msg = PeerMessage::Request(partial);
-        assert_eq!(decode(&encode(msg)), Ok(msg));
+        let msg = PeerMessage::Request(partial.clone());
+        assert_eq!(decode(&encode(msg.clone())), Ok(msg));
         assert_eq!(
             rabia_rs::batch::requests(partial).as_deref(),
             Some(requests)
         );
     }
     let c = rabia_rs::batch::build(&reqs, PeerId(1), 0).unwrap();
-    assert_eq!(rabia_rs::batch::requests(c), Some(reqs.clone()));
+    assert_eq!(rabia_rs::batch::requests(c.clone()), Some(reqs.clone()));
     reqs.push(reqs[0]);
     assert!(rabia_rs::batch::build(&reqs, PeerId(1), 0).is_none());
 
@@ -373,7 +373,7 @@ fn full_batch_codec_rejects_truncation_and_preserves_tail() {
             vote: Vote::Known(Value::Command(c)),
         },
     };
-    let mut bytes = encode(msg);
+    let mut bytes = encode(msg.clone());
     assert!(bytes.len() <= MAX_FRAME);
     assert_eq!(decode(&bytes), Ok(msg));
     assert!(decode(&bytes[..bytes.len() - 1]).is_err());
