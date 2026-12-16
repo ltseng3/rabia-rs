@@ -126,6 +126,17 @@ pub(crate) fn visit_points<'a>(
     bytes: &'a [u8],
     mut visit: impl FnMut(u8, &'a [u8], Option<&'a [u8]>) -> bool,
 ) -> Result<(), DecodeError> {
+    visit_point_ranges(bytes, |tag, key, value| {
+        visit(tag, &bytes[key], value.map(|r| &bytes[r]))
+    })
+}
+
+/// The same reader, with offsets into the immutable command rather than
+/// references. Enables an owner-local reusable normalization buffer.
+pub(crate) fn visit_point_ranges(
+    bytes: &[u8],
+    mut visit: impl FnMut(u8, Range<usize>, Option<Range<usize>>) -> bool,
+) -> Result<(), DecodeError> {
     let count = *bytes.first().ok_or(DecodeError::Truncated)? as usize;
     if count == 0 || count > crate::MAX_BATCH || bytes.len() > MAX_BATCH_BYTES {
         return Err(DecodeError::Invalid);
@@ -133,7 +144,7 @@ pub(crate) fn visit_points<'a>(
     let mut reader = Reader { bytes, pos: 1 };
     for _ in 0..count {
         let entry = reader.next()?;
-        if !visit(entry.tag, &bytes[entry.key], entry.value.map(|r| &bytes[r])) {
+        if !visit(entry.tag, entry.key, entry.value) {
             return Err(DecodeError::Invalid);
         }
     }

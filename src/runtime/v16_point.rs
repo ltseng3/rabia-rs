@@ -10,8 +10,8 @@ use crate::v16_application::{Installed, Limits, Operation, OrderedApplication, R
 use crate::v16_policy::Policy;
 use crate::v16_wire::CommandLimits;
 use std::{
-    borrow::Cow,
     io,
+    ops::Range,
     sync::{Arc, atomic::Ordering},
 };
 use tokio::sync::mpsc;
@@ -47,28 +47,37 @@ pub(super) fn validate(bytes: &[u8], policy: Policy) -> io::Result<usize> {
         .map_err(|_| invalid("invalid point benchmark command"))
 }
 
-struct Point<'a> {
+enum Key {
+    Binary(Range<usize>),
+    Scalar([u8; 4]),
+}
+
+struct Point {
     tag: u8,
-    key: Cow<'a, [u8]>,
+    key: Key,
     value: Option<SharedPayload>,
 }
 
-impl Point<'_> {
-    fn operation(&self) -> Operation<'_> {
+impl Point {
+    fn operation<'a>(&'a self, body: &'a [u8]) -> Operation<'a> {
+        let key = match &self.key {
+            Key::Binary(range) => &body[range.clone()],
+            Key::Scalar(bytes) => bytes.as_slice(),
+        };
         match self.tag {
             0 => Operation::Range {
-                span: Span::Exact(&self.key),
+                span: Span::Exact(key),
                 limit: 1,
                 keys_only: false,
                 count_only: false,
             },
             1 => Operation::Put {
-                key: &self.key,
+                key,
                 value: self.value.as_ref().expect("validated put"),
                 prev_kv: true,
             },
             2 => Operation::DeleteRange {
-                span: Span::Exact(&self.key),
+                span: Span::Exact(key),
                 prev_kv: true,
             },
             _ => unreachable!("validated point tag"),
@@ -76,50 +85,80 @@ impl Point<'_> {
     }
 }
 
-fn normalize(requests: &DecodedBatch, policy: Policy) -> io::Result<Vec<Point<'_>>> {
-    let mut points = Vec::with_capacity(requests.len());
-    match requests {
-        DecodedBatch::Binary(body) => {
-            let limits = policy.commands();
-            if body.as_slice().len() > limits.batch_bytes || requests.len() > limits.operations {
-                return Err(invalid("invalid decided point benchmark command"));
-            }
-            binary::visit_points(body.as_slice(), |tag, key, value| {
-                if !policy.accepts_point_fields(key, value) {
-                    return false;
-                }
-                points.push(Point {
-                    tag,
-                    key: Cow::Borrowed(key),
-                    value: value
-                        .map(|v| SharedPayload::from_vec(v.to_vec(), limits.value_bytes).unwrap()),
-                });
-                true
-            })
-            .map_err(|_| invalid("invalid decided point benchmark command"))?;
-        }
-        DecodedBatch::V16(_) => return Err(invalid("canonical V16 backend inactive")),
-        _ => {
-            if !requests.is_empty() && !policy.accepts_scalar(requests.len()) {
-                return Err(invalid("invalid decided scalar benchmark command"));
-            }
-            for request in requests.as_slice() {
-                let (tag, key, value) = match request.operation {
-                    LegacyOperation::Get { key } => (0, key, None),
-                    LegacyOperation::Put { key, value } => (1, key, Some(value)),
-                    LegacyOperation::Delete { key } => (2, key, None),
-                };
-                points.push(Point {
-                    tag,
-                    key: Cow::Owned(key.to_be_bytes().to_vec()),
-                    value: value.map(|v| {
-                        SharedPayload::from_vec(v.to_be_bytes().to_vec(), MAX_VALUE).unwrap()
-                    }),
-                });
-            }
+/// One bounded, owner-local allocation for point descriptors. Offsets never
+/// escape the decided command; values retain independent immutable owners.
+struct Normalizer {
+    points: Vec<Point>,
+}
+
+impl Normalizer {
+    fn new() -> Self {
+        Self {
+            points: Vec::with_capacity(crate::MAX_BATCH),
         }
     }
-    Ok(points)
+
+    fn prepare(&mut self, requests: &DecodedBatch, policy: Policy) -> io::Result<()> {
+        self.points.clear();
+        match requests {
+            DecodedBatch::Binary(body) => {
+                let limits = policy.commands();
+                let bytes = body.as_slice();
+                if bytes.len() > limits.batch_bytes {
+                    return Err(invalid("invalid decided point benchmark command"));
+                }
+                binary::visit_point_ranges(bytes, |tag, key, value| {
+                    if self.points.len() == limits.operations
+                        || !policy.accepts_point_fields(
+                            &bytes[key.clone()],
+                            value.clone().map(|r| &bytes[r]),
+                        )
+                    {
+                        return false;
+                    }
+                    self.points.push(Point {
+                        tag,
+                        key: Key::Binary(key),
+                        value: value.map(|r| {
+                            SharedPayload::from_vec(bytes[r].to_vec(), limits.value_bytes)
+                                .expect("validated point value")
+                        }),
+                    });
+                    true
+                })
+                .map_err(|_| invalid("invalid decided point benchmark command"))?;
+            }
+            DecodedBatch::V16(_) => return Err(invalid("canonical V16 backend inactive")),
+            _ => {
+                if !requests.is_empty() && !policy.accepts_scalar(requests.len()) {
+                    return Err(invalid("invalid decided scalar benchmark command"));
+                }
+                for request in requests.as_slice() {
+                    let (tag, key, value) = match request.operation {
+                        LegacyOperation::Get { key } => (0, key, None),
+                        LegacyOperation::Put { key, value } => (1, key, Some(value)),
+                        LegacyOperation::Delete { key } => (2, key, None),
+                    };
+                    self.points.push(Point {
+                        tag,
+                        key: Key::Scalar(key.to_be_bytes()),
+                        value: value.map(|v| {
+                            SharedPayload::from_vec(v.to_be_bytes().to_vec(), MAX_VALUE).unwrap()
+                        }),
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn operations<'a>(&'a self, requests: &'a DecodedBatch) -> Vec<Operation<'a>> {
+        let body = match requests {
+            DecodedBatch::Binary(body) => body.as_slice(),
+            _ => &[],
+        };
+        self.points.iter().map(|p| p.operation(body)).collect()
+    }
 }
 
 fn project(response: Response) -> AppliedValue {
@@ -143,6 +182,7 @@ pub(super) fn run(
     }
     let mut application = OrderedApplication::new(policy.application());
     let mut executed = 0;
+    let mut normalizer = Normalizer::new();
     let mut stages = Stages::new(metrics.v16_sample_every);
     let mut shape = [0u64; 9];
     while let Some(AppWork {
@@ -156,13 +196,13 @@ pub(super) fn run(
         // All fields, including learned/catch-up bodies, are checked before
         // advancing the installer. Correct origins reject invalid groups.
         let sample = stages.begin();
-        let points = normalize(&requests, policy)?;
-        let operations: Vec<_> = points.iter().map(Point::operation).collect();
+        normalizer.prepare(&requests, policy)?;
+        let operations = normalizer.operations(&requests);
         stages.end(0, sample);
         if sample.is_some() {
-            for point in &points {
+            for point in &normalizer.points {
                 shape[point.tag as usize] += 1;
-                if let Cow::Owned(key) = &point.key {
+                if let Key::Scalar(key) = &point.key {
                     shape[3] += key.len() as u64;
                 }
                 if let Some(value) = &point.value {
@@ -218,6 +258,9 @@ pub(super) fn run(
                 })
             }
         };
+        // Release temporary value owners before potentially blocking on the reply queue.
+        drop(operations);
+        normalizer.points.clear();
         stages.end(4, output_start);
         metrics
             .applied
@@ -265,8 +308,9 @@ mod tests {
         .unwrap();
         let decoded =
             DecodedBatch::Binary(SharedPayload::from_vec(body, binary::MAX_BATCH_BYTES).unwrap());
-        let points = normalize(&decoded, policy()).unwrap();
-        let ops: Vec<_> = points.iter().map(Point::operation).collect();
+        let mut normalizer = Normalizer::new();
+        normalizer.prepare(&decoded, policy()).unwrap();
+        let ops = normalizer.operations(&decoded);
         let mut store = OrderedApplication::new(policy().application());
         let id = BatchId::new(
             PeerId(0),
@@ -296,6 +340,33 @@ mod tests {
         assert_eq!(store.revision(), 4);
         assert_eq!(store.install(Slot(2), None, &[]).unwrap(), Installed::Empty);
         assert_eq!(store.next_slot(), Slot(3));
+    }
+
+    #[test]
+    fn normalization_reuses_bounded_storage_and_validates_before_install() {
+        let mut normalizer = Normalizer::new();
+        let capacity = normalizer.points.capacity();
+        let body = binary::encode(
+            &vec![BinaryOperation::Get { key: vec![7] }; crate::MAX_BATCH],
+            crate::MAX_BATCH,
+        )
+        .unwrap();
+        let decoded = DecodedBatch::Binary(
+            SharedPayload::from_vec(body.clone(), binary::MAX_BATCH_BYTES).unwrap(),
+        );
+        normalizer.prepare(&decoded, policy()).unwrap();
+        assert_eq!(normalizer.operations(&decoded).len(), crate::MAX_BATCH);
+        let mut invalid_body = body;
+        invalid_body.push(0);
+        let invalid = DecodedBatch::Binary(
+            SharedPayload::from_vec(invalid_body, binary::MAX_BATCH_BYTES).unwrap(),
+        );
+        assert!(normalizer.prepare(&invalid, policy()).is_err());
+        normalizer.prepare(&DecodedBatch::Empty, policy()).unwrap();
+        assert!(normalizer.points.is_empty());
+        assert_eq!(normalizer.points.capacity(), capacity);
+        normalizer.prepare(&decoded, policy()).unwrap();
+        assert_eq!(normalizer.operations(&decoded).len(), crate::MAX_BATCH);
     }
 
     #[test]
