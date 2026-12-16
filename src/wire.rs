@@ -104,19 +104,53 @@ fn encode_into(out: &mut Vec<u8>, m: &PeerMessage) {
         }
     }
 }
+/// Exact encoded body length for the current scalar command representation.
+pub(crate) fn encoded_len(m: &PeerMessage) -> usize {
+    fn batch(c: &Command) -> usize {
+        COMMAND_LEN + 1 + BATCH_ITEM_LEN * c.tail.as_slice().len()
+    }
+    fn value(v: &Value) -> usize {
+        1 + match v {
+            Value::Empty => 0,
+            Value::Command(c) => batch(c),
+        }
+    }
+    match m {
+        PeerMessage::Request(c) => 1 + batch(c),
+        PeerMessage::Consensus { message, .. } => match message {
+            Message::Proposal(c) => 9 + batch(c),
+            Message::State { value: v, .. } => 17 + value(v),
+            Message::Vote { vote, .. } => 18 + match vote {
+                Vote::Unknown => 0,
+                Vote::Known(v) => value(v),
+            },
+        },
+        PeerMessage::Decision { value: v, .. } => 9 + value(v),
+        PeerMessage::CatchUp { .. } => 9,
+        PeerMessage::BatchAck(_) | PeerMessage::BatchReady(_) | PeerMessage::BatchFetch(_) => 27,
+    }
+}
+
+pub(crate) const PEER_PREFIX: usize = 4;
+
 pub fn encode(m: PeerMessage) -> Vec<u8> {
-    let mut out = Vec::with_capacity(MAX_FRAME);
+    let mut out = Vec::with_capacity(encoded_len(&m));
     encode_into(&mut out, &m);
     out
 }
 /// Encode directly into the framed buffer; no intermediate payload copy.
-pub(crate) fn encode_framed(m: &PeerMessage) -> Vec<u8> {
-    let mut out = Vec::with_capacity(MAX_FRAME + 2);
-    out.extend_from_slice(&[0, 0]);
+pub(crate) fn encode_framed(m: &PeerMessage) -> Result<Vec<u8>, DecodeError> {
+    let expected = encoded_len(m);
+    if !crate::payload::valid_frame_length(expected, MAX_FRAME) {
+        return Err(DecodeError::Invalid);
+    }
+    let mut out = Vec::with_capacity(expected + PEER_PREFIX);
+    out.extend_from_slice(&(expected as u32).to_be_bytes());
     encode_into(&mut out, m);
-    let len = (out.len() - 2) as u16;
-    out[..2].copy_from_slice(&len.to_be_bytes());
-    out
+    if out.len() != expected + PEER_PREFIX {
+        return Err(DecodeError::Invalid);
+    }
+    Ok(out)
 }
 struct Reader<'a> {
     bytes: &'a [u8],
@@ -357,13 +391,14 @@ mod framing_tests {
             PeerMessage::BatchReady(BatchId::of(&c)),
             PeerMessage::BatchFetch(BatchId::of(&c)),
         ] {
-            let bytes = encode_framed(&m);
+            let bytes = encode_framed(&m).unwrap();
             assert_eq!(
-                u16::from_be_bytes([bytes[0], bytes[1]]) as usize,
-                bytes.len() - 2
+                u32::from_be_bytes(bytes[..PEER_PREFIX].try_into().unwrap()) as usize,
+                bytes.len() - PEER_PREFIX
             );
-            assert_eq!(&bytes[2..], encode(m.clone()));
-            assert_eq!(decode(&bytes[2..]), Ok(m));
+            assert_eq!(encoded_len(&m), bytes.len() - PEER_PREFIX);
+            assert_eq!(&bytes[PEER_PREFIX..], encode(m.clone()));
+            assert_eq!(decode(&bytes[PEER_PREFIX..]), Ok(m));
         }
     }
     #[test]

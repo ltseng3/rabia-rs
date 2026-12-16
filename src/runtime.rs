@@ -38,8 +38,8 @@ const OVERLOADED: &[u8] = &[3];
 const MAX_CLIENT_BATCH: usize = 64;
 const CLIENT_BATCH_TAG: u8 = 6;
 const IO_TIMEOUT: Duration = Duration::from_secs(10);
-// RB09 peers can decode a consensus batch containing up to 128 operations.
-const MAGIC: [u8; 4] = *b"RB09";
+// RB10 uses a 32-bit peer frame prefix; RB09 is deliberately incompatible.
+const MAGIC: [u8; 4] = *b"RB10";
 #[derive(Clone, Debug)]
 pub struct Node {
     pub peer: SocketAddr,
@@ -121,6 +121,18 @@ async fn read_frame_into(s: &mut (impl AsyncRead + Unpin), b: &mut Vec<u8>) -> i
     s.read_exact(b).await?;
     Ok(())
 }
+async fn read_peer_frame_into(
+    s: &mut (impl AsyncRead + Unpin),
+    b: &mut Vec<u8>,
+) -> io::Result<()> {
+    let n = s.read_u32().await? as usize;
+    if !valid_frame_length(n, MAX_FRAME) {
+        return Err(invalid("peer frame length"));
+    }
+    b.resize(n, 0);
+    s.read_exact(b).await?;
+    Ok(())
+}
 async fn read_frame(s: &mut TcpStream) -> io::Result<Vec<u8>> {
     let mut b = Vec::new();
     read_frame_into(s, &mut b).await?;
@@ -178,15 +190,26 @@ async fn inbound_hello(c: &Cluster, own: PeerId, s: &mut TcpStream) -> io::Resul
     }
     Ok(sender)
 }
+// Charge each destination for the complete framed bytes. A permit is held
+// through queueing, coalescing, partial writes and reconnect/retry.
+struct QueuedFrame {
+    frame: SharedPayload,
+    _credit: OwnedSemaphorePermit,
+}
+struct PeerWriter {
+    tx: mpsc::Sender<QueuedFrame>,
+    bytes: Arc<Semaphore>,
+}
 async fn peer_writer(
     c: Arc<Cluster>,
     own: PeerId,
     peer: PeerId,
-    mut rx: mpsc::Receiver<SharedPayload>,
+    mut rx: mpsc::Receiver<QueuedFrame>,
     batch: usize,
 ) {
     let mut stream = None;
     let mut coalesced = Vec::new();
+    let mut credits = Vec::with_capacity(batch.saturating_sub(1));
     while let Some(first) = rx.recv().await {
         // The dispatcher frames each broadcast once, then shares the immutable bytes.
         coalesced.clear();
@@ -194,15 +217,16 @@ async fn peer_writer(
             match rx.try_recv() {
                 Ok(frame) => {
                     if coalesced.is_empty() {
-                        coalesced.extend_from_slice(first.as_slice());
+                        coalesced.extend_from_slice(first.frame.as_slice());
                     }
-                    coalesced.extend_from_slice(frame.as_slice());
+                    coalesced.extend_from_slice(frame.frame.as_slice());
+                    credits.push(frame._credit);
                 }
                 Err(_) => break,
             }
         }
         let bytes = if coalesced.is_empty() {
-            first.as_slice()
+            first.frame.as_slice()
         } else {
             coalesced.as_slice()
         };
@@ -225,6 +249,7 @@ async fn peer_writer(
             // May have delivered a partial/complete frame. Retry is duplicate-safe.
             stream = None;
         }
+        credits.clear();
     }
 }
 async fn peer_reader(
@@ -243,7 +268,7 @@ async fn peer_reader(
     loop {
         timeout(
             Duration::from_secs(30),
-            read_frame_into(&mut reader, &mut bytes),
+            read_peer_frame_into(&mut reader, &mut bytes),
         )
         .await
         .map_err(io::Error::other)??;
@@ -1175,7 +1200,7 @@ impl Merger {
     }
 }
 fn enqueue(
-    writers: &[Option<mpsc::Sender<SharedPayload>>],
+    writers: &[Option<PeerWriter>],
     peer: PeerId,
     frame: SharedPayload,
     metrics: &Metrics,
@@ -1183,8 +1208,13 @@ fn enqueue(
     let tx = writers
         .get(peer.0 as usize)
         .ok_or(invalid("effect destination"))?;
-    if let Some(tx) = tx {
-        match tx.try_send(frame) {
+    if let Some(writer) = tx {
+        let charge = u32::try_from(frame.as_slice().len()).map_err(io::Error::other)?;
+        let Ok(credit) = writer.bytes.clone().try_acquire_many_owned(charge) else {
+            metrics.dropped.fetch_add(1, Ordering::Relaxed);
+            return Ok(());
+        };
+        match writer.tx.try_send(QueuedFrame { frame, _credit: credit }) {
             Ok(()) => {}
             Err(mpsc::error::TrySendError::Full(_)) => {
                 metrics.dropped.fetch_add(1, Ordering::Relaxed);
@@ -1196,7 +1226,7 @@ fn enqueue(
     }
     Ok(())
 }
-type PeerWriters = Vec<Option<mpsc::Sender<SharedPayload>>>;
+type PeerWriters = Vec<Option<PeerWriter>>;
 async fn dispatch(
     mut outgoing: mpsc::Receiver<NetWork>,
     writers: Arc<PeerWriters>,
@@ -1207,9 +1237,9 @@ async fn dispatch(
             NetWork::Send(peer, m) => (Some(peer), m),
             NetWork::Broadcast(m) => (None, m),
         };
-        let bytes = wire::encode_framed(&message);
+        let bytes = wire::encode_framed(&message).map_err(|_| invalid("encoded peer frame"))?;
         let frame =
-            SharedPayload::from_vec(bytes, MAX_FRAME + 2).ok_or(invalid("encoded frame length"))?;
+            SharedPayload::from_vec(bytes, MAX_FRAME + wire::PEER_PREFIX).ok_or(invalid("encoded frame length"))?;
         if let Some(peer) = destination {
             enqueue(&writers, peer, frame, &metrics)?;
         } else {
@@ -1231,6 +1261,10 @@ async fn peer_service(
 ) -> io::Result<()> {
     let listener = TcpListener::bind(c.nodes[own.0 as usize].peer).await?;
     let queue = setting("RABIA_QUEUE_CAPACITY", DEFAULT_QUEUE, MAX_QUEUE)?;
+    let largest = MAX_FRAME + wire::PEER_PREFIX;
+    // Default preserves the previous count-based worst case (queued + writer batch).
+    let default_bytes = (queue + batch).checked_mul(largest).ok_or(invalid("peer queue byte limit"))?;
+    let byte_limit = setting_range("RABIA_PEER_QUEUE_BYTES", default_bytes, largest, default_bytes)?;
     let mut writers = Vec::new();
     for i in 0..c.nodes.len() {
         if i == own.0 as usize {
@@ -1238,7 +1272,7 @@ async fn peer_service(
             continue;
         }
         let (send, recv) = mpsc::channel(queue);
-        writers.push(Some(send));
+        writers.push(Some(PeerWriter { tx: send, bytes: Arc::new(Semaphore::new(byte_limit)) }));
         tokio::spawn(peer_writer(c.clone(), own, PeerId(i as u16), recv, batch));
     }
     let writers = Arc::new(writers);
@@ -1550,6 +1584,45 @@ mod tests {
     use super::*;
     use crate::request::Operation;
 
+    #[tokio::test]
+    async fn peer_prefix_rejects_oversize_without_resize() {
+        let mut scratch = vec![42];
+        let header = ((MAX_FRAME as u32) + 1).to_be_bytes();
+        let mut bytes = header.as_slice();
+        assert!(read_peer_frame_into(&mut bytes, &mut scratch).await.is_err());
+        assert_eq!(scratch, vec![42]);
+        let header = 0u32.to_be_bytes();
+        let mut bytes = header.as_slice();
+        assert!(read_peer_frame_into(&mut bytes, &mut scratch).await.is_err());
+        assert_eq!(scratch, vec![42]);
+        let mut bytes: &[u8] = &[0, 0, 0, 3, 1, 2, 3];
+        read_peer_frame_into(&mut bytes, &mut scratch).await.unwrap();
+        assert_eq!(scratch, vec![1, 2, 3]);
+    }
+
+    #[test]
+    fn peer_byte_permits_survive_dequeue_and_release_on_drop() {
+        let (tx, mut rx) = mpsc::channel(2);
+        let budget = Arc::new(Semaphore::new(10));
+        let writers = vec![Some(PeerWriter {
+            tx,
+            bytes: budget.clone(),
+        })];
+        let metrics = Metrics::default();
+        let frame = SharedPayload::from_vec(vec![1; 6], 10).unwrap();
+        enqueue(&writers, PeerId(0), frame.share(), &metrics).unwrap();
+        assert_eq!(budget.available_permits(), 4);
+        let inflight = rx.try_recv().unwrap();
+        enqueue(&writers, PeerId(0), frame.share(), &metrics).unwrap();
+        assert_eq!(metrics.dropped.load(Ordering::Relaxed), 1);
+        assert_eq!(budget.available_permits(), 4);
+        drop(inflight);
+        assert_eq!(budget.available_permits(), 10);
+        enqueue(&writers, PeerId(0), frame, &metrics).unwrap();
+        drop(rx);
+        assert_eq!(budget.available_permits(), 10);
+    }
+
     fn test_request(sequence: u64) -> Request {
         Request {
             id: RequestId {
@@ -1570,7 +1643,7 @@ mod tests {
         let mut older = TcpStream::connect(listener.local_addr().unwrap())
             .await
             .unwrap();
-        older.write_all(b"RB08").await.unwrap();
+        older.write_all(b"RB09").await.unwrap();
         let (mut accepted, _) = listener.accept().await.unwrap();
         let error = timeout(
             Duration::from_secs(2),
