@@ -28,7 +28,7 @@ impl SparseDecisions {
         ensures final(self).wf(),final(self).limit()==old(self).limit(),
             r==if slot>=old(self).limit() {Learn::Outside}
                 else if old(self).contents().contains_key(slot) {
-                    if old(self).contents()[slot]==value {Learn::Duplicate} else {Learn::Conflict}
+                    if old(self).contents()[slot].model()==value.model() {Learn::Duplicate} else {Learn::Conflict}
                 } else {Learn::Inserted},
             final(self).contents()==if r==Learn::Inserted {
                 old(self).contents().insert(slot,value)
@@ -76,10 +76,10 @@ mod tests {
     fn sparse_far_future_and_conflict() {
         let mut s = SparseDecisions::new(1_000_000);
         let a = Value::Command(crate::Command::sample(1));
-        assert_eq!(s.offer(999_999, a), Learn::Inserted);
-        assert_eq!(s.offer(999_999, a), Learn::Duplicate);
+        assert_eq!(s.offer(999_999, a.clone()), Learn::Inserted);
+        assert_eq!(s.offer(999_999, a.clone()), Learn::Duplicate);
         assert_eq!(s.offer(999_999, Value::Empty), Learn::Conflict);
-        assert_eq!(s.offer(1_000_000, a), Learn::Outside);
+        assert_eq!(s.offer(1_000_000, a.clone()), Learn::Outside);
         assert_eq!(s.take(0), None);
         assert_eq!(s.len(), 1);
         assert_eq!(s.take(999_999), Some(a));

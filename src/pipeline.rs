@@ -1,7 +1,7 @@
 //! Verified routing arithmetic and bounded decision reorder buffer.
 //! The buffer accepts already-authentic decisions; it does not establish
 //! consensus provenance or the distributed worker/channel refinement.
-use crate::rules::{Command, ExactEq, MAX_BATCH_TAIL, Value};
+use crate::rules::{Command, ExactEq, Tail, Value};
 use vstd::prelude::*;
 
 verus! {
@@ -49,24 +49,23 @@ pub fn join(lane:u16,round:u64,lanes:u16)->(r:Option<u64>)
 pub open spec fn idle_spec(c:Command,lane:u16)->bool {
     c.proxy==u16::MAX && c.proxy_sequence==lane && c.client==0 && c.sequence==0
     && c.operation==0 && c.key==0 && c.value==0
-    && forall|i:int|0<=i<MAX_BATCH_TAIL as int ==> (#[trigger] c.tail@[i]).is_none()
+    && c.tail.view().len()==0
 }
 pub fn idle_command(lane:u16)->(r:Command)
     ensures idle_spec(r,lane)
 {
     Command{client:0,sequence:0,proxy_sequence:lane as u64,proxy:u16::MAX,
-        operation:0,key:0,value:0,tail:[None;MAX_BATCH_TAIL]}
+        operation:0,key:0,value:0,tail:Tail::empty()}
 }
 
-pub fn is_idle(c:Command,lane:u16)->(r:bool)
-    ensures r==idle_spec(c,lane)
+pub fn is_idle(c:&Command,lane:u16)->(r:bool)
+    ensures r==idle_spec(*c,lane)
 {
     let marker=idle_command(lane);
     proof {
-        if idle_spec(c,lane) {
-            assert(c.tail@ =~= marker.tail@);
-            assert(c.tail==marker.tail);
-            assert(c==marker);
+        if idle_spec(*c,lane) {
+            assert(c.tail.view() =~= marker.tail.view());
+            assert(c.model()==marker.model());
         }
     }
     c.exact_eq(&marker)
@@ -74,7 +73,7 @@ pub fn is_idle(c:Command,lane:u16)->(r:bool)
 pub fn normalize(v:Value,lane:u16)->(r:Value)
     ensures r==match v {Value::Command(c) if idle_spec(c,lane)=>Value::Empty,_=>v}
 {
-    match v {
+    match &v {
         Value::Command(c) if is_idle(c,lane)=>Value::Empty,
         _=>v,
     }
@@ -130,8 +129,8 @@ impl Window {
         if slot<self.next {return Offer::Old;}
         if slot==u64::MAX || slot-self.next>=self.cells.len() as u64 {return Offer::Outside;}
         let i=(slot%self.cells.len() as u64) as usize;
-        if let Some((s,v))=self.cells[i] {
-            if s==slot && v.exact_eq(&value) {return Offer::Duplicate;}
+        if let Some((s,v))=&self.cells[i] {
+            if *s==slot && v.exact_eq(&value) {return Offer::Duplicate;}
             return Offer::Conflict;
         }
         let ghost before=self.contents();
@@ -161,8 +160,10 @@ impl Window {
     {
         if self.next==u64::MAX {return None;}
         let i=(self.next%self.cells.len() as u64) as usize;
-        match self.cells[i] {
-            Some((s,v)) if s==self.next=>{
+        match &self.cells[i] {
+            Some((s,v)) if *s==self.next=>{
+                let s=*s;
+                let v=v.share();
                 let ghost before=self.contents();
                 let ghost cursor=self.cursor();
                 self.cells[i]=None;
@@ -200,22 +201,22 @@ mod tests {
         let mut w = Window::new(4);
         let a = Value::Command(Command::sample(1));
         let b = Value::Command(Command::sample(2));
-        assert_eq!(w.offer(3, a), Offer::Inserted);
-        assert_eq!(w.offer(1, b), Offer::Inserted);
+        assert_eq!(w.offer(3, a.clone()), Offer::Inserted);
+        assert_eq!(w.offer(1, b.clone()), Offer::Inserted);
         assert_eq!(w.pop(), None);
-        assert_eq!(w.offer(4, b), Offer::Outside);
-        assert_eq!(w.offer(1, b), Offer::Duplicate);
-        assert_eq!(w.offer(1, a), Offer::Conflict);
+        assert_eq!(w.offer(4, b.clone()), Offer::Outside);
+        assert_eq!(w.offer(1, b.clone()), Offer::Duplicate);
+        assert_eq!(w.offer(1, a.clone()), Offer::Conflict);
         assert_eq!(w.offer(0, Value::Empty), Offer::Inserted);
         assert_eq!(w.pop(), Some((0, Value::Empty)));
         assert_eq!(w.pop(), Some((1, b)));
         assert_eq!(w.pop(), None);
-        assert_eq!(w.offer(4, b), Offer::Inserted);
-        assert_eq!(w.offer(2, a), Offer::Inserted);
+        assert_eq!(w.offer(4, b.clone()), Offer::Inserted);
+        assert_eq!(w.offer(2, a.clone()), Offer::Inserted);
         assert_eq!(w.pop(), Some((2, a)));
         assert_eq!(w.pop(), Some((3, a)));
         assert_eq!(w.pop(), Some((4, b)));
-        assert_eq!(w.offer(1, a), Offer::Old);
+        assert_eq!(w.offer(1, a.clone()), Offer::Old);
     }
     #[test]
     fn routing_round_trips_and_balances_each_proxy() {

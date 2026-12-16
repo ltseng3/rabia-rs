@@ -1,5 +1,6 @@
 //! Shared executable round-2 rule. Verus checks this exact source; Cargo
 //! compiles its erased Rust body. No separate algorithm is used in tests.
+use std::sync::Arc;
 use vstd::prelude::*;
 
 verus! {
@@ -16,9 +17,45 @@ pub struct BatchItem {
     pub value:u64,
 }
 
-/// Complete inline ordered batch, never a payload hash. First request and
-/// proxy order are inline; unused tail entries are None.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+/// Immutable variable-length tail. Empty/singleton commands allocate no tail.
+/// Construction takes ownership and rejects more than MAX_BATCH_TAIL entries.
+#[derive(Debug)]
+pub struct Tail {
+    inner: Option<Arc<Vec<BatchItem>>>,
+}
+impl Tail {
+    pub closed spec fn view(&self) -> Seq<BatchItem> {
+        match self.inner { Some(v)=>(*v)@, None=>Seq::empty() }
+    }
+    pub fn empty() -> (r:Self)
+        ensures r.view().len()==0
+    { Self {inner:None} }
+    pub fn from_vec(items:Vec<BatchItem>) -> (r:Option<Self>)
+        ensures match r {
+            Some(t)=>t.view()==items@ && items@.len()<=MAX_BATCH_TAIL,
+            None=>items@.len()>MAX_BATCH_TAIL,
+        }
+    {
+        if items.len()>MAX_BATCH_TAIL {return None;}
+        if items.is_empty() { return Some(Self::empty()); }
+        Some(Self{inner:Some(Arc::new(items))})
+    }
+    pub fn as_slice(&self) -> (r:&[BatchItem])
+        ensures r@==self.view()
+    {
+        match &self.inner {Some(v)=>v.as_slice(),None=>&[]}
+    }
+    pub fn share(&self) -> (r:Self)
+        ensures r==*self
+    {
+        let inner=match &self.inner { Some(v)=>Some(v.clone()),None=>None };
+        Self {inner}
+    }
+}
+
+/// Complete ordered batch, not an identifier or digest. The logical tail
+/// is the ordered sequence of actual entries, with no unused padding.
+#[derive(Debug)]
 pub struct Command {
     pub client:u64,
     pub sequence:u64,
@@ -27,27 +64,38 @@ pub struct Command {
     pub operation:u8,
     pub key:u32,
     pub value:u64,
-    pub tail:[Option<BatchItem>;MAX_BATCH_TAIL],
+    pub tail:Tail,
 }
+#[verifier::ext_equal]
+pub struct CommandModel {
+    pub client:u64,
+    pub sequence:u64,
+    pub proxy_sequence:u64,
+    pub proxy:u16,
+    pub operation:u8,
+    pub key:u32,
+    pub value:u64,
+    pub tail:Seq<BatchItem>,
+}
+pub enum ValueModel { Empty, Command(CommandModel) }
+pub enum VoteModel { Known(ValueModel), Unknown }
 impl Command {
     /// Test fixture, never used by the production request admission path.
     pub fn sample(v:u64) -> Self {
-        Self {client:0,sequence:v,proxy_sequence:v,proxy:0,operation:1,key:0,value:v,tail:[None;MAX_BATCH_TAIL]}
+        Self {client:0,sequence:v,proxy_sequence:v,proxy:0,operation:1,key:0,value:v,tail:Tail::empty()}
     }
 }
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[allow(clippy::large_enum_variant)] // Deliberate bounded inline payload; preserve Copy.
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Value {
     Empty,
     Command(Command),
 }
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[allow(clippy::large_enum_variant)] // Deliberate bounded inline payload; preserve Copy.
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Vote {
     Known(Value),
     Unknown,
 }
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Resolution {
     Decide(Value),
     Advance(Value),
@@ -80,12 +128,12 @@ pub open spec fn known_present(s:Seq<Option<Vote>>,v:Value) -> bool {
     exists|i:int|0<=i<s.len() && #[trigger] known_of(s[i])==Some(v)
 }
 pub open spec fn known_agree(s:Seq<Option<Vote>>,v:Option<Value>) -> bool {
-    forall|i:int|0<=i<s.len() && (#[trigger] known_of(s[i])).is_some() ==> known_of(s[i])==v
+    forall|i:int|0<=i<s.len() && (#[trigger] known_of(s[i])).is_some() ==> model_opt(known_of(s[i]))==model_opt(v)
 }
 pub open spec fn conflicting(s:Seq<Option<Vote>>) -> bool {
     exists|i:int,j:int|0<=i<s.len() && 0<=j<s.len()
         && (#[trigger] known_of(s[i])).is_some() && (#[trigger] known_of(s[j])).is_some()
-        && known_of(s[i])!=known_of(s[j])
+        && model_opt(known_of(s[i]))!=model_opt(known_of(s[j]))
 }
 pub open spec fn resolution_ok(s:Seq<Option<Vote>>,q:nat,r:Resolution) -> bool {
     match r {
@@ -100,13 +148,8 @@ pub open spec fn resolution_ok(s:Seq<Option<Vote>>,q:nat,r:Resolution) -> bool {
     }
 }
 
-fn same_value(a:Value,b:Value) -> (r:bool)
-    ensures r==(a==b)
-{
-    value_eq(&a,&b)
-}
-fn value_eq(a:&Value,b:&Value) -> (r:bool)
-    ensures r==(*a==*b)
+fn same_value(a:&Value,b:&Value) -> (r:bool)
+    ensures r==(a.model()==b.model())
 {
     match (a,b) {
         (Value::Empty,Value::Empty) => true,
@@ -137,7 +180,7 @@ pub fn resolve_votes(votes:&[Option<Vote>],q:usize) -> (r:Resolution)
     let mut i=0usize;
     let mut received=0usize;
     let mut count=0usize;
-    let mut first:Option<Value>=None;
+    let mut first:Option<&Value>=None;
     proof {
         assert(votes@.take(0).len()==0);
         reveal(received_count);
@@ -150,12 +193,12 @@ pub fn resolve_votes(votes:&[Option<Vote>],q:usize) -> (r:Resolution)
             known_count(votes@.take(i as int))==count,
             first.is_some()==(count>0),
             forall|j:int|0<=j<i && (#[trigger] known_of(votes@[j])).is_some()
-                ==> known_of(votes@[j])==first,
-            first.is_some() ==> exists|j:int|0<=j<i && #[trigger] known_of(votes@[j])==first,
+                ==> model_opt(known_of(votes@[j]))==model_opt(owned_ref(first)),
+            first.is_some() ==> exists|j:int|0<=j<i && #[trigger] known_of(votes@[j])==owned_ref(first),
         decreases votes.len()-i
     {
-        let ghost old_first=first;
-        let entry=votes[i];
+        let ghost old_first=owned_ref(first);
+        let entry=&votes[i];
         if entry.is_some() {
             received+=1;
         }
@@ -164,8 +207,8 @@ pub fn resolve_votes(votes:&[Option<Vote>],q:usize) -> (r:Resolution)
                 if !same_value(previous,value) {
                     proof {
                         let j=choose|j:int|0<=j<i && #[trigger] known_of(votes@[j])==old_first;
-                        assert(known_of(votes@[i as int])==Some(value));
-                        assert(known_of(votes@[j])==Some(previous));
+                        assert(known_of(votes@[i as int])==Some(*value));
+                        assert(known_of(votes@[j])==Some(*previous));
                         assert(conflicting(votes@));
                     }
                     return Resolution::Conflict;
@@ -178,25 +221,25 @@ pub fn resolve_votes(votes:&[Option<Vote>],q:usize) -> (r:Resolution)
         proof {
             prefix_counts(votes@,i as int);
             assert forall|j:int|0<=j<i+1 && (#[trigger] known_of(votes@[j])).is_some()
-                implies known_of(votes@[j])==first by {
+                implies model_opt(known_of(votes@[j]))==model_opt(owned_ref(first)) by {
                 if j==i {
-                    assert(known_of(votes@[j])==known_of(entry));
+                    assert(known_of(votes@[j])==known_of(*entry));
                 } else {
                     assert(j<i);
-                    assert(known_of(votes@[j])==old_first);
+                    assert(model_opt(known_of(votes@[j]))==model_opt(old_first));
                     assert(old_first.is_some());
-                    assert(first==old_first);
+                    assert(owned_ref(first)==old_first);
                 }
             }
             if first.is_some() {
                 if old_first.is_some() {
                     let j=choose|j:int|0<=j<i && #[trigger] known_of(votes@[j])==old_first;
-                    assert(first==old_first);
-                    assert(0<=j<i+1 && known_of(votes@[j])==first);
+                    assert(owned_ref(first)==old_first);
+                    assert(0<=j<i+1 && known_of(votes@[j])==owned_ref(first));
                 } else {
-                    assert(known_of(votes@[i as int])==first);
+                    assert(known_of(votes@[i as int])==owned_ref(first));
                 }
-                assert(exists|j:int|0<=j<i+1 && #[trigger] known_of(votes@[j])==first);
+                assert(exists|j:int|0<=j<i+1 && #[trigger] known_of(votes@[j])==owned_ref(first));
             }
         }
         i+=1;
@@ -213,66 +256,98 @@ pub fn resolve_votes(votes:&[Option<Vote>],q:usize) -> (r:Resolution)
             Resolution::AllUnknown
         }
         Some(v) => {
-            assert(known_present(votes@,v));
-            assert(known_agree(votes@,Some(v)));
+            assert(known_present(votes@,*v));
+            assert(known_agree(votes@,Some(*v)));
+            let v=v.share();
             if count==q { Resolution::Decide(v) } else { Resolution::Advance(v) }
         }
     }
 }
 
 
-// Equality on the actual small, inline payloads is verified, rather than
-// delegated to an arbitrary PartialEq implementation.
+// Logical equality is over complete contents, independent of allocation.
+// Sharing preserves the actual immutable referent as well as its model.
 pub trait ExactEq: Sized {
-    fn exact_eq(&self, other:&Self) -> (r:bool)
-        ensures r==(*self==*other);
+    type Model;
+    spec fn model(&self) -> Self::Model;
+    fn exact_eq(&self,other:&Self) -> (r:bool)
+        ensures r==(self.model()==other.model());
+    fn share(&self) -> (r:Self)
+        ensures r==*self;
 }
-fn item_eq(a:Option<BatchItem>,b:Option<BatchItem>)->(r:bool)
-    ensures r==(a==b)
-{
-    match (a,b) {
-        (None,None)=>true,
-        (Some(x),Some(y))=>x.client==y.client && x.sequence==y.sequence
-            && x.operation==y.operation && x.key==y.key && x.value==y.value,
-        _=>false,
-    }
+pub open spec fn model_opt<T:ExactEq>(v:Option<T>) -> Option<T::Model> {
+    match v {Some(x)=>Some(x.model()),None=>None}
 }
-fn tail_eq(a:&[Option<BatchItem>;MAX_BATCH_TAIL],b:&[Option<BatchItem>;MAX_BATCH_TAIL])->(r:bool)
-    ensures r==(*a==*b)
+fn item_eq(x:BatchItem,y:BatchItem)->(r:bool)
+    ensures r==(x==y)
 {
+    x.client==y.client && x.sequence==y.sequence
+        && x.operation==y.operation && x.key==y.key && x.value==y.value
+}
+fn tail_eq(a:&Tail,b:&Tail)->(r:bool)
+    ensures r==(a.view()==b.view())
+{
+    let left=a.as_slice();
+    let right=b.as_slice();
+    if left.len()!=right.len() {return false;}
     let mut i=0usize;
-    while i<MAX_BATCH_TAIL
-        invariant i<=MAX_BATCH_TAIL,forall|j:int|0<=j<i ==> #[trigger] a@[j]==b@[j]
-        decreases MAX_BATCH_TAIL-i
+    while i<left.len()
+        invariant i<=left.len(),left.len()==right.len(),
+            left@==a.view(),right@==b.view(),
+            forall|j:int|0<=j<i ==> #[trigger] left@[j]==right@[j]
+        decreases left.len()-i
     {
-        if !item_eq(a[i],b[i]) {
-            assert(a@[i as int]!=b@[i as int]);
+        if !item_eq(left[i],right[i]) {
+            assert(left@[i as int]!=right@[i as int]);
             return false;
         }
         i+=1;
     }
-    assert(a@ =~= b@);
-    assert(*a==*b);
+    assert(left@ =~= right@);
     true
 }
 impl ExactEq for Command {
+    type Model=CommandModel;
+    open spec fn model(&self) -> CommandModel {
+        CommandModel{client:self.client,sequence:self.sequence,
+            proxy_sequence:self.proxy_sequence,proxy:self.proxy,
+            operation:self.operation,key:self.key,value:self.value,tail:self.tail.view()}
+    }
     fn exact_eq(&self,other:&Self) -> (r:bool) {
         self.client==other.client && self.sequence==other.sequence
         && self.proxy_sequence==other.proxy_sequence && self.proxy==other.proxy
         && self.operation==other.operation && self.key==other.key && self.value==other.value
         && tail_eq(&self.tail,&other.tail)
     }
+    fn share(&self) -> (r:Self) {
+        Self{client:self.client,sequence:self.sequence,proxy_sequence:self.proxy_sequence,
+            proxy:self.proxy,operation:self.operation,key:self.key,value:self.value,tail:self.tail.share()}
+    }
 }
 impl ExactEq for Value {
-    fn exact_eq(&self,other:&Self) -> (r:bool) { value_eq(self,other) }
+    type Model=ValueModel;
+    open spec fn model(&self) -> ValueModel {
+        match self {Value::Empty=>ValueModel::Empty,Value::Command(c)=>ValueModel::Command(c.model())}
+    }
+    fn exact_eq(&self,other:&Self) -> (r:bool) { same_value(self,other) }
+    fn share(&self) -> (r:Self) {
+        match self {Value::Empty=>Value::Empty,Value::Command(c)=>Value::Command(c.share())}
+    }
 }
 impl ExactEq for Vote {
+    type Model=VoteModel;
+    open spec fn model(&self) -> VoteModel {
+        match self {Vote::Unknown=>VoteModel::Unknown,Vote::Known(v)=>VoteModel::Known(v.model())}
+    }
     fn exact_eq(&self,other:&Self) -> (r:bool) {
         match (self,other) {
             (Vote::Unknown,Vote::Unknown) => true,
-            (Vote::Known(a),Vote::Known(b)) => value_eq(a,b),
+            (Vote::Known(a),Vote::Known(b)) => same_value(a,b),
             _ => false,
         }
+    }
+    fn share(&self) -> (r:Self) {
+        match self {Vote::Unknown=>Vote::Unknown,Vote::Known(v)=>Vote::Known(v.share())}
     }
 }
 
@@ -285,14 +360,14 @@ pub enum Uniform<T> {
 pub open spec fn present_value<T>(s:Seq<Option<T>>,v:T) -> bool {
     exists|i:int|0<=i<s.len() && #[trigger] s[i]==Some(v)
 }
-pub open spec fn all_equal<T>(s:Seq<Option<T>>,v:Option<T>) -> bool {
-    forall|i:int|0<=i<s.len() && (#[trigger] s[i]).is_some() ==> s[i]==v
+pub open spec fn all_equal<T:ExactEq>(s:Seq<Option<T>>,v:Option<T>) -> bool {
+    forall|i:int|0<=i<s.len() && (#[trigger] s[i]).is_some() ==> model_opt(s[i])==model_opt(v)
 }
-pub open spec fn mixed_values<T>(s:Seq<Option<T>>) -> bool {
+pub open spec fn mixed_values<T:ExactEq>(s:Seq<Option<T>>) -> bool {
     exists|i:int,j:int|0<=i<s.len() && 0<=j<s.len()
-        && (#[trigger] s[i]).is_some() && (#[trigger] s[j]).is_some() && s[i]!=s[j]
+        && (#[trigger] s[i]).is_some() && (#[trigger] s[j]).is_some() && model_opt(s[i])!=model_opt(s[j])
 }
-pub open spec fn uniform_ok<T>(s:Seq<Option<T>>,q:nat,r:Uniform<T>) -> bool {
+pub open spec fn uniform_ok<T:ExactEq>(s:Seq<Option<T>>,q:nat,r:Uniform<T>) -> bool {
     match r {
         Uniform::InvalidQuorum => q==0 || received_count(s)!=q,
         Uniform::Mixed => q>0 && received_count(s)==q && mixed_values(s),
@@ -338,10 +413,10 @@ pub fn uniform_ref<T: ExactEq>(entries:&[Option<T>],q:usize) -> (r:Uniform<&T>)
             first.is_some()==(count>0),
             first.is_some() ==> exists|j:int|0<=j<i && #[trigger] entries@[j]==owned_ref(first),
             !mixed ==> forall|j:int|0<=j<i && (#[trigger] entries@[j]).is_some()
-                ==> entries@[j]==owned_ref(first),
+                ==> model_opt(entries@[j])==model_opt(owned_ref(first)),
             mixed ==> exists|j:int,k:int|0<=j<i && 0<=k<i
                 && (#[trigger] entries@[j]).is_some() && (#[trigger] entries@[k]).is_some()
-                && entries@[j]!=entries@[k],
+                && model_opt(entries@[j])!=model_opt(entries@[k]),
         decreases entries.len()-i
     {
         let ghost old_first=owned_ref(first);
@@ -358,7 +433,7 @@ pub fn uniform_ref<T: ExactEq>(entries:&[Option<T>],q:usize) -> (r:Uniform<&T>)
                         assert(entries@[j]==Some(*previous));
                         assert(exists|j:int,k:int|0<=j<i+1 && 0<=k<i+1
                             && (#[trigger] entries@[j]).is_some() && (#[trigger] entries@[k]).is_some()
-                            && entries@[j]!=entries@[k]);
+                            && model_opt(entries@[j])!=model_opt(entries@[k]));
                     }
                 }
             } else {
@@ -379,11 +454,11 @@ pub fn uniform_ref<T: ExactEq>(entries:&[Option<T>],q:usize) -> (r:Uniform<&T>)
             }
             if !mixed {
                 assert forall|j:int|0<=j<i+1 && (#[trigger] entries@[j]).is_some()
-                    implies entries@[j]==owned_ref(first) by {
+                    implies model_opt(entries@[j])==model_opt(owned_ref(first)) by {
                     if j==i { assert(entries@[j]==*e); }
                     else {
                         assert(!old_mixed);
-                        assert(entries@[j]==old_first);
+                        assert(model_opt(entries@[j])==model_opt(old_first));
                         assert(old_first.is_some());
                         assert(owned_ref(first)==old_first);
                     }
@@ -391,11 +466,11 @@ pub fn uniform_ref<T: ExactEq>(entries:&[Option<T>],q:usize) -> (r:Uniform<&T>)
             } else if old_mixed {
                 let (j,k)=choose|j:int,k:int|0<=j<i && 0<=k<i
                     && (#[trigger] entries@[j]).is_some() && (#[trigger] entries@[k]).is_some()
-                    && entries@[j]!=entries@[k];
+                    && model_opt(entries@[j])!=model_opt(entries@[k]);
                 assert(0<=j<i+1 && 0<=k<i+1);
                 assert(exists|j:int,k:int|0<=j<i+1 && 0<=k<i+1
                     && (#[trigger] entries@[j]).is_some() && (#[trigger] entries@[k]).is_some()
-                    && entries@[j]!=entries@[k]);
+                    && model_opt(entries@[j])!=model_opt(entries@[k]));
             }
         }
         i+=1;
@@ -420,19 +495,18 @@ pub fn uniform_ref<T: ExactEq>(entries:&[Option<T>],q:usize) -> (r:Uniform<&T>)
     }
 }
 
-/// Compatibility wrapper: only the unanimous winner is copied.
-pub fn uniform<T: ExactEq + Copy>(entries:&[Option<T>],q:usize) -> (r:Uniform<T>)
+/// Only the unanimous winner is shared.
+pub fn uniform<T: ExactEq>(entries:&[Option<T>],q:usize) -> (r:Uniform<T>)
     ensures uniform_ok(entries@,q as nat,r)
 {
     match uniform_ref(entries,q) {
         Uniform::InvalidQuorum=>Uniform::InvalidQuorum,
         Uniform::Mixed=>Uniform::Mixed,
-        Uniform::Unanimous(v)=>Uniform::Unanimous(*v),
+        Uniform::Unanimous(v)=>Uniform::Unanimous(v.share()),
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[allow(clippy::large_enum_variant)] // Deliberate bounded inline payload; preserve Copy.
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Candidate {
     Unique(Option<Command>),
     Conflict,
@@ -444,10 +518,10 @@ pub open spec fn candidate_ok(s:Seq<Option<Value>>,r:Candidate) -> bool {
     match r {
         Candidate::Conflict => exists|i:int,j:int|0<=i<s.len() && 0<=j<s.len()
             && (#[trigger] command_of(s[i])).is_some() && (#[trigger] command_of(s[j])).is_some()
-            && command_of(s[i])!=command_of(s[j]),
+            && model_opt(command_of(s[i]))!=model_opt(command_of(s[j])),
         Candidate::Unique(c) =>
             (forall|i:int|0<=i<s.len() && (#[trigger] command_of(s[i])).is_some()
-                ==> command_of(s[i])==c)
+                ==> model_opt(command_of(s[i]))==model_opt(c))
             && (c.is_some() ==> exists|i:int|0<=i<s.len() && #[trigger] command_of(s[i])==c),
     }
 }
@@ -458,23 +532,23 @@ pub fn find_candidate(states:&[Option<Value>]) -> (r:Candidate)
     ensures candidate_ok(states@,r)
 {
     let mut i=0usize;
-    let mut candidate:Option<Command>=None;
+    let mut candidate:Option<&Command>=None;
     while i<states.len()
         invariant i<=states.len(),
             forall|j:int|0<=j<i && (#[trigger] command_of(states@[j])).is_some()
-                ==> command_of(states@[j])==candidate,
-            candidate.is_some() ==> exists|j:int|0<=j<i && #[trigger] command_of(states@[j])==candidate,
+                ==> model_opt(command_of(states@[j]))==model_opt(owned_ref(candidate)),
+            candidate.is_some() ==> exists|j:int|0<=j<i && #[trigger] command_of(states@[j])==owned_ref(candidate),
         decreases states.len()-i
     {
-        let ghost old_candidate=candidate;
-        let e=states[i];
+        let ghost old_candidate=owned_ref(candidate);
+        let e=&states[i];
         if let Some(Value::Command(value))=e {
             if let Some(previous)=candidate {
-                if !previous.exact_eq(&value) {
+                if !previous.exact_eq(value) {
                     proof {
                         let j=choose|j:int|0<=j<i && #[trigger] command_of(states@[j])==old_candidate;
-                        assert(command_of(states@[i as int])==Some(value));
-                        assert(command_of(states@[j])==Some(previous));
+                        assert(command_of(states@[i as int])==Some(*value));
+                        assert(command_of(states@[j])==Some(*previous));
                         assert(candidate_ok(states@,Candidate::Conflict));
                     }
                     return Candidate::Conflict;
@@ -485,32 +559,31 @@ pub fn find_candidate(states:&[Option<Value>]) -> (r:Candidate)
         }
         proof {
             assert forall|j:int|0<=j<i+1 && (#[trigger] command_of(states@[j])).is_some()
-                implies command_of(states@[j])==candidate by {
-                if j==i { assert(command_of(states@[j])==command_of(e)); }
+                implies model_opt(command_of(states@[j]))==model_opt(owned_ref(candidate)) by {
+                if j==i { assert(command_of(states@[j])==command_of(*e)); }
                 else {
-                    assert(command_of(states@[j])==old_candidate);
+                    assert(model_opt(command_of(states@[j]))==model_opt(old_candidate));
                     assert(old_candidate.is_some());
-                    assert(candidate==old_candidate);
+                    assert(owned_ref(candidate)==old_candidate);
                 }
             }
             if candidate.is_some() {
                 if old_candidate.is_some() {
                     let j=choose|j:int|0<=j<i && #[trigger] command_of(states@[j])==old_candidate;
-                    assert(candidate==old_candidate);
-                    assert(0<=j<i+1 && command_of(states@[j])==candidate);
+                    assert(owned_ref(candidate)==old_candidate);
+                    assert(0<=j<i+1 && command_of(states@[j])==owned_ref(candidate));
                 } else {
-                    assert(command_of(states@[i as int])==candidate);
+                    assert(command_of(states@[i as int])==owned_ref(candidate));
                 }
-                assert(exists|j:int|0<=j<i+1 && #[trigger] command_of(states@[j])==candidate);
+                assert(exists|j:int|0<=j<i+1 && #[trigger] command_of(states@[j])==owned_ref(candidate));
             }
         }
         i+=1;
     }
-    Candidate::Unique(candidate)
+    Candidate::Unique(match candidate {Some(c)=>Some(c.share()),None=>None})
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[allow(clippy::large_enum_variant)] // Deliberate bounded inline payload; preserve Copy.
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum StateResolution {
     Vote { vote:Vote, candidate:Option<Command> },
     Conflict,
@@ -547,7 +620,7 @@ pub fn resolve_states(states:&[Option<Value>],q:usize) -> (r:StateResolution)
                         if candidate.is_none() {
                             let (i,j)=choose|i:int,j:int|0<=i<states@.len() && 0<=j<states@.len()
                                 && (#[trigger] states@[i]).is_some() && (#[trigger] states@[j]).is_some()
-                                && states@[i]!=states@[j];
+                                && model_opt(states@[i])!=model_opt(states@[j]);
                             assert(command_of(states@[i]).is_none());
                             assert(command_of(states@[j]).is_none());
                             assert(states@[i]==Some(Value::Empty));
@@ -564,6 +637,18 @@ pub fn resolve_states(states:&[Option<Value>],q:usize) -> (r:StateResolution)
 
 } // verus!
 
+impl Clone for Command {
+    fn clone(&self) -> Self {
+        self.share()
+    }
+}
+impl PartialEq for Command {
+    fn eq(&self, other: &Self) -> bool {
+        self.exact_eq(other)
+    }
+}
+impl Eq for Command {}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -573,8 +658,12 @@ mod tests {
         #[derive(Debug, Eq, PartialEq)]
         struct Owned(Vec<u8>);
         impl ExactEq for Owned {
+            type Model = ();
             fn exact_eq(&self, other: &Self) -> bool {
                 self.0 == other.0
+            }
+            fn share(&self) -> Self {
+                Self(self.0.clone())
             }
         }
 
@@ -586,6 +675,33 @@ mod tests {
         assert_eq!(uniform_ref(&row, 3), Uniform::InvalidQuorum);
         let mixed = [Some(Owned(vec![0, 255])), Some(Owned(vec![0, 254]))];
         assert_eq!(uniform_ref(&mixed, 2), Uniform::Mixed);
+    }
+
+    #[test]
+    fn dynamic_tail_is_bounded_and_exact() {
+        let item = BatchItem {
+            client: 7,
+            sequence: 8,
+            operation: 1,
+            key: 9,
+            value: 10,
+        };
+        let mut a = Command::sample(1);
+        let mut b = Command::sample(1);
+        a.tail = Tail::from_vec(vec![item; MAX_BATCH_TAIL]).unwrap();
+        b.tail = Tail::from_vec(vec![item; MAX_BATCH_TAIL]).unwrap();
+        assert_eq!(a, b);
+        assert!(Tail::from_vec(vec![item; MAX_BATCH]).is_none());
+        let mut changed = vec![item; MAX_BATCH_TAIL];
+        changed[MAX_BATCH_TAIL - 1].value = 11;
+        b.tail = Tail::from_vec(changed).unwrap();
+        assert_ne!(a, b);
+        let c = a.clone();
+        drop(a);
+        assert_eq!(c.tail.as_slice().len(), MAX_BATCH_TAIL);
+        assert!(std::mem::size_of::<Command>() < 128);
+        assert!(std::mem::size_of::<Value>() < 128);
+        assert!(std::mem::size_of::<Vote>() < 128);
     }
 
     // Independent small-domain oracle: a row is an array indexed by sender.
@@ -604,14 +720,14 @@ mod tests {
             for mut code in 0..alphabet.len().pow(n as u32) {
                 let mut row = Vec::with_capacity(n);
                 for _ in 0..n {
-                    row.push(alphabet[code % alphabet.len()]);
+                    row.push(alphabet[code % alphabet.len()].clone());
                     code /= alphabet.len();
                 }
                 let present = row.iter().flatten().count();
                 let known: Vec<_> = row
                     .iter()
                     .filter_map(|v| match v {
-                        Some(Vote::Known(value)) => Some(*value),
+                        Some(Vote::Known(value)) => Some(value.clone()),
                         _ => None,
                     })
                     .collect();
@@ -623,9 +739,9 @@ mod tests {
                     } else if known.is_empty() {
                         Resolution::AllUnknown
                     } else if known.len() == q {
-                        Resolution::Decide(known[0])
+                        Resolution::Decide(known[0].clone())
                     } else {
-                        Resolution::Advance(known[0])
+                        Resolution::Advance(known[0].clone())
                     };
                     assert_eq!(resolve_votes(&row, q), expected, "{row:?}, q={q}");
                     cases += 1;
@@ -648,14 +764,14 @@ mod tests {
             for mut code in 0..alphabet.len().pow(n as u32) {
                 let mut row = Vec::with_capacity(n);
                 for _ in 0..n {
-                    row.push(alphabet[code % alphabet.len()]);
+                    row.push(alphabet[code % alphabet.len()].clone());
                     code /= alphabet.len();
                 }
-                let present: Vec<_> = row.iter().flatten().copied().collect();
+                let present: Vec<_> = row.iter().flatten().cloned().collect();
                 let commands: Vec<_> = present
                     .iter()
                     .filter_map(|value| match value {
-                        Value::Command(c) => Some(*c),
+                        Value::Command(c) => Some(c.clone()),
                         Value::Empty => None,
                     })
                     .collect();
@@ -666,13 +782,13 @@ mod tests {
                         StateResolution::Conflict
                     } else {
                         let vote = if present.windows(2).all(|pair| pair[0] == pair[1]) {
-                            Vote::Known(present[0])
+                            Vote::Known(present[0].clone())
                         } else {
                             Vote::Unknown
                         };
                         StateResolution::Vote {
                             vote,
-                            candidate: commands.first().copied(),
+                            candidate: commands.first().cloned(),
                         }
                     };
                     assert_eq!(resolve_states(&row, q), expected, "{row:?}, q={q}");
@@ -691,15 +807,15 @@ mod tests {
             for mut code in 0..alphabet.len().pow(n as u32) {
                 let mut row = Vec::with_capacity(n);
                 for _ in 0..n {
-                    row.push(alphabet[code % alphabet.len()]);
+                    row.push(alphabet[code % alphabet.len()].clone());
                     code /= alphabet.len();
                 }
-                let present: Vec<_> = row.iter().flatten().copied().collect();
+                let present: Vec<_> = row.iter().flatten().cloned().collect();
                 for q in 0..=n + 1 {
                     let expected = if q == 0 || present.len() != q {
                         Uniform::InvalidQuorum
                     } else if present.windows(2).all(|pair| pair[0] == pair[1]) {
-                        Uniform::Unanimous(present[0])
+                        Uniform::Unanimous(present[0].clone())
                     } else {
                         Uniform::Mixed
                     };

@@ -13,7 +13,7 @@ mod sender_row;
 pub use replica::{
     Config, Effect, Envelope, Error, Message, PeerId, Phase, Replica, Slot, Status, Step,
 };
-pub use rules::{BatchItem, Command, MAX_BATCH, Value, Vote};
+pub use rules::{BatchItem, Command, MAX_BATCH, Tail, Value, Vote};
 
 pub mod batch;
 mod batch_apply;
