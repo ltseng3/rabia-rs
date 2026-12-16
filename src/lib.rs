@@ -16,9 +16,11 @@ pub use replica::{
 pub use rules::{BatchItem, Command, MAX_BATCH, Tail, Value, Vote};
 
 mod application_order;
+mod application_reply;
 mod application_slot;
 pub mod batch;
 mod batch_apply;
+mod batch_id;
 mod decided_log;
 pub mod kv;
 pub mod ledger;
@@ -34,6 +36,8 @@ mod sparse_decisions;
 pub mod v16_application;
 mod v16_index;
 mod v16_limits;
+pub mod v16_policy;
 mod v16_prefix;
 pub mod v16_reply_budget;
+pub mod v16_wire;
 pub mod wire;

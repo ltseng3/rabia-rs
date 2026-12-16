@@ -391,6 +391,151 @@ homogeneous distributed test run with the candidate enabled. Transactions,
 history, watches, durability, and the native etcd v3 adapter are separate
 milestones.
 
+### Serving integration preparation after `c36f8ac`
+
+`application_step` and the per-operation handlers share the success predicates
+for Range, Put, and DeleteRange. The ordered batch trace now exposes response
+revision, values, metadata, previous values, ordered change sets, and the
+applicable response, scan, deletion, and change limits. Dispatcher mutations
+corrupt responses after the individual operation succeeds. They check that the
+common relation detects corruption even when the keyspace transition is correct.
+
+Put verifies the exact error order. The Range and DeleteRange proof relations
+give witnesses for allowable errors. The executable uses a fixed order when
+limits overlap. Range validates its start, then its limit, then checks the scan
+cap before considering the next returned entry's byte charge. DeleteRange
+validates its start, then checks the scan cap, delete cap, change bytes and
+optional previous-value response bytes at each matching key, in that order.
+Revision exhaustion is checked after successful DeleteRange preflight for a
+nonempty deletion. Every returned error preserves the map and revision.
+
+The same ordered installer that Cargo invokes now verifies advancement,
+empty slots, replay suppression, and position-aligned results for new batches.
+It rejects exactly oversize inputs, noncontiguous or out-of-bounds slots, and
+slot kinds inconsistent with the batch identity and operation count.
+Replay indexing still uses one ordered set. It uses a scalar tuple whose
+components preserve sequence, proxy and both incarnation fields. The key is
+proved injective and uses the pinned standard library's scalar tuple ordering
+contracts. `OrderedApplication::install` forwards the slot and existing batch
+limit to the proved method. It still receives the ordering layer's validated
+association between batch identity and immutable operations. The proof does
+not establish this association from raw network messages. The live reply
+owner uses a verified equal-length positional zip after looking up the batch.
+Channel routing, client receipt, and distributed trace refinement remain
+separate obligations. A consensus batch is a sequence of operations.
+
+The trust audit pins the exact adapter source and pinned toolchain, checks
+the actual proof module graph and Cargo routes, and inventories the code
+outside Verus. It rejects new proof bypasses, conditional code inside checked
+items, and changed executable exclusions. The diagnostic challenge from
+`--no-cheating` still expects the exact seven reviewed diagnostics. The
+existing proof targets retain `--no-cheating`. The byte-index adapter uses
+a content view without inferring structural equality for heap-backed keys
+whose comparison returns `Equal`. This avoids the generic equality issue
+documented in [Verus #3029](https://github.com/verus-lang/verus/issues/3029)
+and fixed upstream in [#3365](https://github.com/verus-lang/verus/pull/3365).
+
+`src/v16_wire.rs` adds experimental version 1 canonical immutable command
+bodies and bounded per-operation reply frames. Command bodies begin with
+`V16`, a version byte, and an operation count. The codec validates tags,
+flags, lengths, counts, signed limits, and trailing bytes. Prefixes normalize
+to explicit exact, half-open or unbounded spans before encoding. Framed replies
+include revisions and key metadata, distinguish missing values from present
+empty bytes, and use closed operation error codes. The wire-derived reply
+maximum includes framing and per-entry overhead. A decoded Put currently
+owns a separate copy of its value. Exact consensus identity association and
+live payload-pool accounting for those allocations are still required.
+
+`src/v16_policy.rs` validates an explicit deterministic application and
+command policy and produces canonical peer descriptor bytes covering every
+limit and both versions. The descriptor has no local memory-budget fields.
+No production limits were selected in this increment. `src/v16_reply_budget.rs`
+can reserve a client group's replies once using the wire-derived frame bound.
+Each position carries a share of that credit and can bind to its eventual
+`(BatchId, offset)`, including across a split or coalesced group. A mismatch
+returns both owners. A successful encode carries the credit through writer
+ownership. These APIs need to be attached to the real router registrations
+and queues before claiming a distributed memory bound.
+
+The existing TCP backend remains active. This checkpoint supplies the
+ordered proof, codec, policy descriptor, and positional ownership pieces.
+Live peer negotiation, canonical payload admission and catch-up, full backing
+allocation accounting across the real queues, and an activated distributed
+test run are still acceptance requirements. The existing CloudLab results
+remain the V15b.6 and old-serving-path baseline. No new CloudLab figures are
+claimed here.
+
+An exact Range count can require visiting an interval even when only one
+entry is returned. A scan cap can turn an otherwise valid large etcd Range
+into an explicit resource error, including during Kubernetes-style prefix
+pagination. The reserved group stays charged until its last position drops,
+so a slow writer can limit admission even after the other replies have been
+released. The encoder allocates and initializes the full per-operation frame
+bound. Retained Put copies, transient change records on non-origin replicas,
+and sequential apply time for wide scans are also measurement targets once
+the backend is serving.
+
+Local verification used Rust `1.99.1`, Verus `0.2026.10.18.7d82994`, and pinned
+etcd `3.6.15`. The application target reported 107 verified and zero errors,
+and the standalone no-cheating reply-pair target reported one verified and
+zero errors. The 12 existing no-cheating Verus targets also passed locally.
+All 89 negative proof controls were rejected with actual proof errors.
+The nine new controls cover response revision, previous values, change
+records, Range value projection, empty-slot classification, rejecting
+valid slots, incarnation identity, replay execution, and reply pairing.
+The locked debug and release suites passed 113 tests each,
+plus the separate request-index growth test. Formatting, strict Clippy,
+76 Python tests, the TCP, binary, persistent, pipeline, recovery and
+admission smoke checks, and 15 parametric and 11 history SMT outcomes
+before and after the change passed. These TCP checks exercised the existing
+backend. The two independent reviews covered the proof audit and the
+dispatcher, replay, codec and oracle behavior. The application install
+contract incorporates the review finding on spurious rejection and the
+global slot bound.
+
+```bash
+export VERUS_BIN=/path/to/pinned/verus
+python3 checks/check_v16_application_proof.py
+"$VERUS_BIN" --no-cheating --crate-type=lib src/application_reply.rs
+python3 checks/check_verus_mutations.py
+bash checks/run_smt.sh
+cargo fmt --all -- --check
+cargo test --locked
+cargo test --locked --release
+cargo test --locked --release --test kv request_index_across_observed_growth_points -- --ignored --nocapture
+cargo clippy --locked --all-targets -- -D warnings
+python3 -m unittest discover -s tests/python
+cargo build --locked --bins --example v16b_oracle
+for check in tcp binary persistent pipeline recovery admission; do
+    python3 "checks/${check}_smoke.py"
+done
+ETCD=/path/to/verified/etcd
+python3 checks/v16_etcd_oracle.py --etcd "$ETCD" \
+    --sha256 "$(awk '$2 == "etcd" {print $1}' reference/v16-etcd.sha256)" \
+    --candidate target/debug/examples/v16b_oracle --candidate-wire \
+    --random-steps 512 --seed 20261216 --policy-cases --out evidence/v16-oracle/run
+```
+
+The expanded oracle matched 541/541 etcd cases, 540/540 applicable Rust
+cases through the ordered installer and codec, and 24 additional Rust
+policy cases. The local `oracle.json` for seed `20261216` has SHA-256
+`5bb2ff73f5826b0a200e7c7a91e8dda0c85b97f5e86b36e8f69eaef321223de3`.
+The [Rust workflow](https://github.com/ltseng3/rabia-rs/actions/workflows/rust.yml?query=branch%3Adev%2Fv16b-ordered-application)
+stores its oracle input, outputs and source digests in `v16-etcd-oracle`.
+The [formal workflow](https://github.com/ltseng3/rabia-rs/actions/workflows/proofs.yml?query=branch%3Adev%2Fv16b-ordered-application)
+records the full SMT, Verus, mutation and Coq evidence by revision.
+
+| Source | SHA-256 |
+|---|---|
+| `src/v16_application.rs` | `8c3e34396bf538301b12ea1533774e19d414d6f857dc73f5d237fdab2003b43d` |
+| `src/v16_index.rs` | `6bdb90261403fa90d2037db0feadc9d577fae9a66851bf2eeaebd1fb67b7acd4` |
+| `src/application_order.rs` | `ad588c80354403f6181af80edaba2a78575b63984a448c64ec4640b1e5f7bf47` |
+| `src/batch_id.rs` | `dac0570beeb95ce8e98586d8d05124bed74127d19fa5f7a30e6282f56d7b9c4b` |
+| `src/application_reply.rs` | `bfedfbe74708bd839ab95a4ee5af1b07c6856b171610ec1a7025240156bf5cb9` |
+| `src/v16_wire.rs` | `191b8e2f7b619601987ce151d1d9f704a8ebe9e95a63d41a286a2102aaabad21` |
+| `src/v16_policy.rs` | `23e9e6c6df6e4e8fdebb76611d31f608687e6cf8afae02129082898bb7fffe30` |
+| `src/v16_reply_budget.rs` | `8fbbc0c6f5f637368a0973e99aabc875196c3e06b3b10188d779f060e4070c5a` |
+
 ## V16a.2 — isolated cursor feasibility investigation (not a production change)
 
 Owner selected Approach B for exploration. Branch `dev/v16a.2-cursor-spike`

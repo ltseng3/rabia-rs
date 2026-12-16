@@ -5,8 +5,9 @@
 //! and the caller's upper bound on a coexisting fixed encoded buffer. It is
 //! not a heap bound. Vector spare capacity, allocator and channel overhead,
 //! clones of logical entries or backing allocations, and application or
-//! encoding scratch are outside this accounting. The module does not define
-//! a wire format or integrate with a transport or queue.
+//! encoding scratch are outside this accounting. Position reservations use
+//! the V16 wire codec's frame bound. Live transport and queue integration
+//! remain separate from this module.
 
 use crate::batch::BatchId;
 use crate::v16_application::{Applied, Change, Entry, Error, InstallError, Installed, Limits};
@@ -59,6 +60,34 @@ pub struct EncodedReply {
     buffer: Box<[u8]>,
     len: usize,
     _credit: ReplyCredit,
+}
+
+/// One admitted operation from a client group, before the router assigns a batch.
+pub struct UnboundReplyPosition {
+    credit: ReplyCredit,
+    transport_bytes: usize,
+}
+
+/// The reservation for one immutable batch position after routing.
+pub struct ReservedReplyPosition {
+    batch: BatchId,
+    offset: usize,
+    pending: UnboundReplyPosition,
+}
+
+pub struct PositionMismatch {
+    pub position: ReservedReplyPosition,
+    pub result: Result<Applied, Error>,
+}
+
+pub struct PositionedReply {
+    position: ReservedReplyPosition,
+    result: Result<Applied, Error>,
+}
+
+pub struct PositionedEncodeFailure {
+    pub error: EncodeError<crate::v16_wire::WireError>,
+    pub reply: PositionedReply,
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -119,6 +148,86 @@ impl ReplyBudget {
             },
         })
     }
+
+    /// Reserve once for a client group. The router may split these positions
+    /// across batches or coalesce them with positions from other groups.
+    pub fn try_reserve_positions(
+        &self,
+        limits: Limits,
+        operation_count: usize,
+    ) -> Result<Vec<UnboundReplyPosition>, ReserveError> {
+        if !(1..=MAX_BATCH).contains(&operation_count) {
+            return Err(ReserveError::InvalidOperationCount);
+        }
+        let transport_bytes =
+            crate::v16_wire::reply_max_bytes(limits).ok_or(ReserveError::TooLarge)?;
+        let total =
+            position_bytes(transport_bytes, operation_count).ok_or(ReserveError::TooLarge)?;
+        let reservation = self.try_reserve_group(limits, operation_count, total)?;
+        Ok((0..operation_count)
+            .map(|_| UnboundReplyPosition {
+                credit: reservation.credit(),
+                transport_bytes,
+            })
+            .collect())
+    }
+}
+
+impl UnboundReplyPosition {
+    /// Assign the consensus position when the router publishes the batch.
+    pub fn bind(self, batch: BatchId, offset: usize) -> Result<ReservedReplyPosition, Self> {
+        if offset >= MAX_BATCH {
+            return Err(self);
+        }
+        Ok(ReservedReplyPosition {
+            batch,
+            offset,
+            pending: self,
+        })
+    }
+}
+
+impl ReservedReplyPosition {
+    pub fn complete(
+        self,
+        batch: BatchId,
+        offset: usize,
+        result: Result<Applied, Error>,
+    ) -> Result<PositionedReply, Box<PositionMismatch>> {
+        if (self.batch, self.offset) != (batch, offset) {
+            return Err(Box::new(PositionMismatch {
+                position: self,
+                result,
+            }));
+        }
+        Ok(PositionedReply {
+            position: self,
+            result,
+        })
+    }
+}
+
+impl PositionedReply {
+    /// Encoding failure returns the same applied result and reserved position.
+    pub fn encode(self) -> Result<EncodedReply, Box<PositionedEncodeFailure>> {
+        match encode_fixed(self.position.pending.transport_bytes, |out| {
+            crate::v16_wire::encode_reply(&self.result, out)
+        }) {
+            Ok((buffer, len)) => Ok(EncodedReply {
+                buffer,
+                len,
+                _credit: self.position.pending.credit,
+            }),
+            Err(error) => Err(Box::new(PositionedEncodeFailure { error, reply: self })),
+        }
+    }
+}
+
+fn position_bytes(transport_bytes: usize, count: usize) -> Option<usize> {
+    transport_bytes
+        .checked_add(size_of::<ReservedReplyPosition>())?
+        .checked_add(size_of::<PositionedReply>())?
+        .checked_mul(count)
 }
 
 impl ReplyReservation {
@@ -169,31 +278,30 @@ impl BudgetedReply {
         self,
         encoder: impl FnOnce(&Installed, &mut [u8]) -> Result<usize, E>,
     ) -> Result<EncodedReply, EncodeFailure<E>> {
-        let mut buffer = vec![0; self.transport_bytes].into_boxed_slice();
-        let len = match encoder(&self.result, &mut buffer) {
-            Ok(len) if len <= buffer.len() => len,
-            Ok(reported) => {
-                return Err(EncodeFailure {
-                    error: EncodeError::LengthExceedsBound {
-                        reported,
-                        bound: buffer.len(),
-                    },
-                    reply: self,
-                });
-            }
-            Err(error) => {
-                return Err(EncodeFailure {
-                    error: EncodeError::Encoder(error),
-                    reply: self,
-                });
-            }
-        };
-        Ok(EncodedReply {
-            buffer,
-            len,
-            _credit: self.credit,
-        })
+        match encode_fixed(self.transport_bytes, |out| encoder(&self.result, out)) {
+            Ok((buffer, len)) => Ok(EncodedReply {
+                buffer,
+                len,
+                _credit: self.credit,
+            }),
+            Err(error) => Err(EncodeFailure { error, reply: self }),
+        }
     }
+}
+
+fn encode_fixed<E>(
+    bound: usize,
+    encoder: impl FnOnce(&mut [u8]) -> Result<usize, E>,
+) -> Result<(Box<[u8]>, usize), EncodeError<E>> {
+    let mut buffer = vec![0; bound].into_boxed_slice();
+    let len = encoder(&mut buffer).map_err(EncodeError::Encoder)?;
+    if len > bound {
+        return Err(EncodeError::LengthExceedsBound {
+            reported: len,
+            bound,
+        });
+    }
+    Ok((buffer, len))
 }
 
 impl EncodedReply {
@@ -254,6 +362,57 @@ mod tests {
             value,
             prev_kv: true,
         }
+    }
+
+    #[test]
+    fn split_and_coalesced_positions_keep_the_correct_group_credit() {
+        let bound = crate::v16_wire::reply_max_bytes(LIMITS).unwrap();
+        let first_charge = group_charge(LIMITS, 2, position_bytes(bound, 2).unwrap()).unwrap();
+        let second_charge = group_charge(LIMITS, 1, position_bytes(bound, 1).unwrap()).unwrap();
+        let budget = ReplyBudget::new(first_charge + second_charge).unwrap();
+        let mut first = budget.try_reserve_positions(LIMITS, 2).unwrap().into_iter();
+        let mut second = budget.try_reserve_positions(LIMITS, 1).unwrap().into_iter();
+        let first0 = first.next().unwrap().bind(batch(1), 0).ok().unwrap();
+        let first1 = first.next().unwrap().bind(batch(2), 0).ok().unwrap();
+        let second0 = second.next().unwrap().bind(batch(2), 1).ok().unwrap();
+        let mismatch = first1
+            .complete(batch(2), 1, Err(Error::EmptyKey))
+            .err()
+            .unwrap();
+        let encoded0 = first0
+            .complete(batch(1), 0, Err(Error::EmptyKey))
+            .ok()
+            .unwrap()
+            .encode()
+            .ok()
+            .unwrap();
+        assert!(matches!(
+            budget.try_reserve_positions(LIMITS, 1),
+            Err(ReserveError::Busy)
+        ));
+        drop(encoded0);
+        assert!(matches!(
+            budget.try_reserve_positions(LIMITS, 1),
+            Err(ReserveError::Busy)
+        ));
+        let encoded1 = mismatch
+            .position
+            .complete(batch(2), 0, mismatch.result)
+            .ok()
+            .unwrap()
+            .encode()
+            .ok()
+            .unwrap();
+        assert!(!encoded1.as_bytes().is_empty());
+        drop(encoded1);
+        let again = budget.try_reserve_positions(LIMITS, 2).unwrap();
+        assert!(matches!(
+            budget.try_reserve_positions(LIMITS, 1),
+            Err(ReserveError::Busy)
+        ));
+        drop(second0);
+        assert!(budget.try_reserve_positions(LIMITS, 1).is_ok());
+        drop(again);
     }
 
     #[test]

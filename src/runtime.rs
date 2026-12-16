@@ -6,6 +6,7 @@ mod idle_alarm;
 mod peer_queue;
 
 use crate::application_order::{ApplicationOrder, Install};
+use crate::application_reply::pair_replies;
 use crate::application_slot::{GLOBAL_LOG_LIMIT, SlotError};
 use crate::batch::{self, BatchId, DecodedBatch};
 use crate::binary::{self, ApplicationStore, AppliedValue};
@@ -770,7 +771,7 @@ fn application_loop(
         metrics.observe(Handoff::Apply, queued);
         // A repeated decision still consumes its global slot. Only the first
         // occurrence can execute or deliver results to the origin.
-        let result = match order.install(slot, batch, requests.is_empty()) {
+        let result = match order.install(slot.0, batch, requests.is_empty()) {
             Err(SlotError::OutOfOrder) => return Err(invalid("application slot out of order")),
             Err(SlotError::BatchKind) => {
                 return Err(invalid(
@@ -838,10 +839,9 @@ fn reply_loop(mut rx: mpsc::Receiver<ReplyWork>, metrics: &Metrics) -> io::Resul
                 let entries = waiting
                     .remove(&batch)
                     .ok_or(invalid("unregistered local batch"))?;
-                if entries.len() != replies.len() {
-                    return Err(invalid("wrong apply reply count"));
-                }
-                for (entry, response) in entries.into_iter().zip(replies) {
+                let pairs =
+                    pair_replies(entries, replies).ok_or(invalid("wrong apply reply count"))?;
+                for (entry, response) in pairs {
                     let _ = entry.reply.send(response);
                     if let Some(applied) = entry.applied {
                         let _ = applied.send(());

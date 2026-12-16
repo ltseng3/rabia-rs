@@ -76,9 +76,10 @@ jobs:
         run: |
           set -o pipefail
           mkdir -p evidence/v16-accounting
-          sha256sum src/v16_limits.rs src/application_slot.rs | tee evidence/v16-accounting/source.sha256
+          sha256sum src/v16_limits.rs src/application_slot.rs src/application_reply.rs | tee evidence/v16-accounting/source.sha256
           "$VERUS_BIN" --no-cheating --crate-type=lib src/v16_limits.rs 2>&1 | tee evidence/v16-accounting/verification.log
           "$VERUS_BIN" --no-cheating --crate-type=lib src/application_slot.rs 2>&1 | tee evidence/v16-accounting/slot-verification.log
+          "$VERUS_BIN" --no-cheating --crate-type=lib src/application_reply.rs 2>&1 | tee evidence/v16-accounting/reply-verification.log
       - name: Verify candidate without cheating
         shell: bash
         run: |

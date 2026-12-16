@@ -184,6 +184,29 @@ CASES=[
      "let matches = match self.plan_delete(span, prev_kv) { Ok(matches) => matches, Err(err) => { self.revision = 1; return Err(err); } };"),
     ("v16_executable_batch_repeats_first_operation", "v16_application.rs",
      "let result = self.execute(&operations[i]);", "let result = self.execute(&operations[0]);"),
+    ("v16_dispatch_wrong_response_revision", "v16_application.rs",
+     "} => self.put(key, value, *prev_kv),",
+     "} => { let applied = self.put(key, value, *prev_kv)?; Ok(Applied { revision: 1, ..applied }) },"),
+    ("v16_dispatch_omits_previous", "v16_application.rs",
+     "} => self.put(key, value, *prev_kv),",
+     "} => { let applied = self.put(key, value, *prev_kv)?; Ok(Applied { response: Response::Put { previous: None }, ..applied }) },"),
+    ("v16_dispatch_omits_changes", "v16_application.rs",
+     "} => self.put(key, value, *prev_kv),",
+     "} => { let applied = self.put(key, value, *prev_kv)?; Ok(Applied { changes: Vec::new(), ..applied }) },"),
+    ("v16_dispatch_inverts_value_projection", "v16_application.rs",
+     "} => self.range(span, *limit, *keys_only, *count_only),",
+     "} => self.range(span, *limit, !*keys_only, *count_only),"),
+    ("v16_install_executes_empty_slot", "v16_application.rs",
+     "Ok(Install::Empty) => Ok(Installed::Empty),", "Ok(Install::Empty) => Ok(Installed::Replay),"),
+    ("v16_install_rejects_valid_slots", "v16_application.rs",
+     "if operations.len() > max_batch {", "if true {"),
+    ("v16_replay_aliases_distinct_incarnations", "batch_id.rs",
+     "        ((self.sequence, self.proxy), (self.incarnation.client, self.incarnation.sequence))\n    }\n}",
+     "        ((self.sequence, self.proxy), (0, self.incarnation.sequence))\n    }\n}"),
+    ("v16_installed_batch_reexecutes_on_replay", "application_order.rs",
+     "            Some(_) => Install::Replay,", "            Some(id) => Install::Execute(id),"),
+    ("reply_pairing_discards_extra_result", "application_reply.rs",
+     "if waiters.len() != replies.len()", "if waiters.len() > replies.len()"),
 
 ]
 
@@ -195,16 +218,17 @@ def main():
             p=pathlib.Path(td)
             for src in ("weak_mvc.rs","operational.rs","value_carrying.rs","v16_application_model.rs"):
                 shutil.copyfile(ROOT/"spec"/src,p/src)
-            for src in ("rules.rs","sender_row.rs","kv.rs","ledger.rs","batch_apply.rs","decided_log.rs","pipeline.rs","sparse_decisions.rs","payload.rs","binary_store.rs","v16_limits.rs","application_slot.rs"):
+            for src in ("rules.rs","sender_row.rs","kv.rs","ledger.rs","batch_apply.rs","decided_log.rs","pipeline.rs","sparse_decisions.rs","payload.rs","binary_store.rs","v16_limits.rs","application_slot.rs","application_reply.rs"):
                 shutil.copyfile(ROOT/"src"/src,p/src)
             target=p/file
-            v16_refinement = file in ("v16_index.rs", "v16_prefix.rs", "v16_application.rs")
+            v16_refinement = file in ("v16_index.rs", "v16_prefix.rs", "v16_application.rs", "application_order.rs", "batch_id.rs")
             if v16_refinement:
                 (p/"spec").mkdir()
                 (p/"src").mkdir()
                 for src in ("v16_application_entry.rs", "v16_application_model.rs"):
                     shutil.copyfile(ROOT/"spec"/src,p/"spec"/src)
-                for src in ("v16_application.rs", "v16_index.rs", "v16_prefix.rs", "v16_limits.rs", "payload.rs"):
+                for src in ("v16_application.rs", "v16_index.rs", "v16_prefix.rs", "v16_limits.rs", "payload.rs",
+                            "application_order.rs", "application_slot.rs", "batch_id.rs", "kv.rs"):
                     shutil.copyfile(ROOT/"src"/src,p/"src"/src)
                 target=p/"src"/file
             s=target.read_text()
@@ -218,7 +242,7 @@ def main():
                 # exact allowlist. These mutants affect executable proof code.
                 command=[VERUS,"--crate-type=lib"]
                 entry="spec/v16_application_entry.rs"
-            if file in ("rules.rs","sender_row.rs","kv.rs","payload.rs","v16_limits.rs","application_slot.rs"):
+            if file in ("rules.rs","sender_row.rs","kv.rs","payload.rs","v16_limits.rs","application_slot.rs","application_reply.rs"):
                 command.append("--crate-type=lib")
             if file=="binary_store.rs":
                 entry="binary_store_entry.rs"

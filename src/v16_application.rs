@@ -2,12 +2,9 @@
 //! The server does not dispatch commands to this module.
 #![allow(unexpected_cfgs)] // verus_keep_ghost selects the standalone kernel proof.
 
-#[cfg(not(verus_keep_ghost))]
 use crate::application_order::{ApplicationOrder, Install};
-#[cfg(not(verus_keep_ghost))]
 pub use crate::application_slot::SlotError;
-#[cfg(not(verus_keep_ghost))]
-use crate::batch::BatchId;
+use crate::batch_id::BatchId;
 use crate::payload::SharedPayload;
 use crate::v16_index::{ByteIndex, ByteRange, bytes_lt, key_bytes, own_key, share_key};
 use crate::v16_limits::{charge_entry, next_counter};
@@ -282,13 +279,31 @@ impl<'a> Scan<'a> {
 } // verus!
 
 #[cfg(not(verus_keep_ghost))]
+impl OrderedApplication {
+    pub fn next_slot(&self) -> Slot {
+        Slot(self.order.next())
+    }
+
+    /// Install a decision carrying the immutably bound, validated operations.
+    /// Each operation in a new batch occupies its original reply position.
+    pub fn install(
+        &mut self,
+        slot: Slot,
+        batch: Option<BatchId>,
+        operations: &[Operation<'_>],
+    ) -> Result<Installed, InstallError> {
+        self.install_slot(slot.0, batch, operations, MAX_BATCH)
+    }
+}
+
+verus! {
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum InstallError {
     Slot(SlotError),
     BatchTooLarge,
 }
 
-#[cfg(not(verus_keep_ghost))]
 #[derive(Debug, Eq, PartialEq)]
 pub enum Installed {
     Empty,
@@ -300,23 +315,23 @@ pub enum Installed {
 }
 
 /// Applies normalized operations at the global ordered application boundary.
-#[cfg(not(verus_keep_ghost))]
 pub struct OrderedApplication {
     application: Application,
     order: ApplicationOrder,
 }
 
-#[cfg(not(verus_keep_ghost))]
 impl OrderedApplication {
-    pub fn new(limits: Limits) -> Self {
-        Self {
-            application: Application::new(limits),
-            order: ApplicationOrder::default(),
-        }
+    pub closed spec fn model(&self) -> crate::v16_application_model::Keyspace {
+        self.application.model()
     }
 
-    pub fn next_slot(&self) -> Slot {
-        Slot(self.order.next())
+    pub fn new(limits: Limits) -> (out: Self)
+        ensures out.model() == crate::v16_application_model::initial(),
+    {
+        Self {
+            application: Application::new(limits),
+            order: ApplicationOrder::new(),
+        }
     }
 
     pub fn revision(&self) -> i64 {
@@ -332,31 +347,66 @@ impl OrderedApplication {
     /// the cursor without executing operations or generating reply entries.
     /// Each operation in a new batch occupies its original reply position,
     /// including operations rejected by the application.
-    pub fn install(
+    fn install_slot(
         &mut self,
-        slot: Slot,
+        slot: u64,
         batch: Option<BatchId>,
         operations: &[Operation<'_>],
-    ) -> Result<Installed, InstallError> {
-        if operations.len() > MAX_BATCH {
+        max_batch: usize,
+    ) -> (out: Result<Installed, InstallError>)
+        ensures
+            final(self).application.policy() == old(self).application.policy(),
+            match out {
+                Err(error) => final(self).model() == old(self).model()
+                    && final(self).order.cursor() == old(self).order.cursor()
+                    && final(self).order.seen() == old(self).order.seen()
+                    && match error {
+                        InstallError::BatchTooLarge => operations@.len() > max_batch,
+                        InstallError::Slot(SlotError::OutOfOrder) => operations@.len() <= max_batch
+                            && (slot != old(self).order.cursor() || slot >= crate::application_slot::GLOBAL_LOG_LIMIT),
+                        InstallError::Slot(SlotError::BatchKind) => operations@.len() <= max_batch
+                            && slot == old(self).order.cursor() && slot < crate::application_slot::GLOBAL_LOG_LIMIT
+                            && batch.is_some() == (operations@.len() == 0),
+                    },
+                Ok(installed) => {
+                    &&& slot == old(self).order.cursor()
+                    &&& slot < crate::application_slot::GLOBAL_LOG_LIMIT
+                    &&& final(self).order.cursor() as int == slot as int + 1
+                    &&& operations@.len() <= max_batch
+                    &&& batch.is_none() == (operations@.len() == 0)
+                    &&& match (installed, batch) {
+                        (Installed::Empty, None) => final(self).model() == old(self).model()
+                            && final(self).order.seen() == old(self).order.seen(),
+                        (Installed::Replay, Some(id)) => final(self).model() == old(self).model()
+                            && old(self).order.seen().contains(id.replay_key())
+                            && final(self).order.seen() == old(self).order.seen(),
+                        (Installed::Applied { batch: applied, results }, Some(id)) => {
+                            &&& applied == id
+                            &&& !old(self).order.seen().contains(id.replay_key())
+                            &&& final(self).order.seen() == old(self).order.seen().insert(id.replay_key())
+                            &&& results@.len() == operations@.len()
+                            &&& exists|trace: Seq<Application>| #[trigger] batch_steps(operations@, results@, trace)
+                                && trace[0] == old(self).application && trace.last() == final(self).application
+                        },
+                        _ => false,
+                    }
+                },
+            },
+    {
+        if operations.len() > max_batch {
             return Err(InstallError::BatchTooLarge);
         }
-        match self
-            .order
-            .install(slot, batch, operations.is_empty())
-            .map_err(InstallError::Slot)?
-        {
-            Install::Empty => Ok(Installed::Empty),
-            Install::Replay => Ok(Installed::Replay),
-            Install::Execute(batch) => Ok(Installed::Applied {
+        match self.order.install(slot, batch, operations.is_empty()) {
+            Err(error) => Err(InstallError::Slot(error)),
+            Ok(Install::Empty) => Ok(Installed::Empty),
+            Ok(Install::Replay) => Ok(Installed::Replay),
+            Ok(Install::Execute(batch)) => Ok(Installed::Applied {
                 batch,
                 results: self.application.execute_batch(operations),
             }),
         }
     }
 }
-
-verus! {
 
 impl Application {
     pub fn new(limits: Limits) -> (out: Self)
@@ -406,6 +456,7 @@ impl Application {
     fn execute_batch(&mut self, operations: &[Operation<'_>]) -> (out: Vec<Result<Applied, Error>>)
         ensures
             out@.len() == operations@.len(),
+            final(self).policy() == old(self).policy(),
             exists|trace: Seq<Application>| #[trigger] batch_steps(operations@, out@, trace)
                 && trace[0] == *old(self) && trace.last() == *final(self),
     {
@@ -416,6 +467,7 @@ impl Application {
         while i < operations.len()
             invariant
                 i <= operations.len(), results@.len() == i,
+                self.policy() == initial.policy(),
                 trace[0] == initial, trace.last() == *self,
                 batch_steps(operations@.take(i as int), results@, trace),
             decreases operations.len() - i,
@@ -478,29 +530,98 @@ pub closed spec fn application_step(
             Operation::DeleteRange { span, prev_kv } => before.delete_error(span, *prev_kv, error),
         },
         Ok(applied) => match operation {
-            Operation::Range { span, limit, count_only, .. } => {
-                &&& before.model() == after.model()
-                &&& applied.revision as int == before.model().revision
-                &&& match applied.response {
-                    Response::Range { entries, count, more } => {
-                        &&& count as nat == crate::v16_application_model::range_count(before.model(), span.model())
-                        &&& if *count_only { entries@.len() == 0 && !more } else {
-                            &&& crate::v16_application_model::range_keys(before.model(), span.model(), *limit as int, response_keys(entries@))
-                            &&& more == (entries@.len() < count)
-                        }
-                    },
-                    _ => false,
-                }
-            },
-            Operation::Put { key, value, .. } => {
-                let expected = crate::v16_application_model::put(before.model(), key@, value.view());
-                expected.status is Ok && after.model() == expected.next && applied.response is Put
-            },
-            Operation::DeleteRange { span, .. } => {
-                let expected = crate::v16_application_model::delete(before.model(), span.model());
-                expected.status is Ok && after.model() == expected.next && applied.response is DeleteRange
-            },
+            Operation::Range { span, limit, keys_only, count_only } =>
+                before.model() == after.model()
+                    && range_success(before, span, *limit, *keys_only, *count_only, applied),
+            Operation::Put { key, value, prev_kv } =>
+                put_success(before, after, key@, value.view(), *prev_kv, applied),
+            Operation::DeleteRange { span, prev_kv } =>
+                delete_range_success(before, after, span, *prev_kv, applied),
         },
+    }
+}
+
+spec fn range_success(before: &Application, span: &Span<'_>, limit: i64, keys_only: bool, count_only: bool, applied: Applied) -> bool {
+    &&& crate::v16_application_model::span_valid(span.model())
+    &&& limit >= 0
+    &&& applied.revision == before.revision
+    &&& applied.changes@.len() == 0
+    &&& match applied.response {
+        Response::Range { entries, count, more } => {
+            &&& count as nat == crate::v16_application_model::range_count(before.model(), span.model())
+            &&& count <= before.limits.scan_entries
+            &&& entry_bytes(entries@) <= before.limits.response_bytes
+            &&& if count_only { entries@.len() == 0 && !more } else {
+                &&& crate::v16_application_model::range_keys(before.model(), span.model(), limit as int, response_keys(entries@))
+                &&& more == (entries@.len() < count)
+            }
+            &&& forall|i: int| 0 <= i < entries@.len() ==> {
+                let entry = #[trigger] entries@[i];
+                before.entries@.contains_key(entry.key_view()) &&
+                    projected_entry(entry, (entry.key_view(), before.entries@[entry.key_view()]), keys_only)
+            }
+        },
+        _ => false,
+    }
+}
+
+spec fn delete_range_success(before: &Application, after: &Application, span: &Span<'_>, prev_kv: bool, applied: Applied) -> bool {
+    let expected = crate::v16_application_model::delete(before.model(), span.model());
+    let keys = applied.changes@.map_values(|c: Change| match c.before {
+        Some(entry) => entry.key_view(), None => Seq::empty(),
+    });
+    &&& expected.status is Ok
+    &&& after.model() == expected.next
+    &&& applied.revision as int == expected.next.revision
+    &&& applied.changes@.len() <= before.limits.scan_entries
+    &&& applied.changes@.len() <= before.limits.delete_entries
+    &&& entry_bytes(deletion_images(applied.changes@)) <= before.limits.change_bytes
+    &&& keys.to_set() == expected.removed.dom()
+    &&& keys.no_duplicates()
+    &&& forall|i: int, j: int| #![trigger keys[i], keys[j]]
+        0 <= i < j < keys.len() ==> crate::v16_application_model::lex_lt(keys[i], keys[j])
+    &&& forall|i: int| 0 <= i < applied.changes@.len() ==> {
+        let c = #[trigger] applied.changes@[i];
+        &&& c.revision == applied.revision && c.ordinal as int == i && c.after.is_none()
+        &&& match c.before {
+            Some(entry) => expected.removed.contains_key(entry.key_view())
+                && entry.logical() == expected.removed[entry.key_view()] && entry.value.is_some(),
+            None => false,
+        }
+    }
+    &&& match applied.response {
+        Response::DeleteRange { deleted, previous } => {
+            &&& deleted == applied.changes@.len()
+            &&& previous@.len() == if prev_kv { deleted as nat } else { 0nat }
+            &&& entry_bytes(previous@) <= before.limits.response_bytes
+            &&& forall|i: int| 0 <= i < previous@.len() ==> {
+                let entry = #[trigger] previous@[i];
+                entry.key_view() == keys[i] && entry.logical() == expected.removed[keys[i]]
+                    && entry.value.is_some()
+            }
+        },
+        _ => false,
+    }
+}
+
+spec fn put_success(before: &Application, after: &Application, key: Seq<u8>, value: Seq<u8>, prev_kv: bool, applied: Applied) -> bool {
+    let expected = crate::v16_application_model::put(before.model(), key, value);
+    &&& expected.status is Ok
+    &&& put_error(before.model(), before.limits, key, value, prev_kv).is_none()
+    &&& after.model() == expected.next
+    &&& applied.revision as int == expected.next.revision
+    &&& match applied.response {
+        Response::Put { previous } => put_previous(previous, expected.previous, key, prev_kv),
+        _ => false,
+    }
+    &&& applied.changes@.len() == 1
+    &&& applied.changes@[0].ordinal == 0
+    &&& applied.changes@[0].revision == applied.revision
+    &&& put_previous(applied.changes@[0].before, expected.previous, key, true)
+    &&& match applied.changes@[0].after {
+        Some(after) => after.key_view() == key && after.logical() == expected.next.entries[key]
+            && after.value.is_some(),
+        None => false,
     }
 }
 
@@ -538,6 +659,26 @@ spec fn entry_bytes(entries: Seq<Entry>) -> nat
     decreases entries.len(),
 {
     if entries.len() == 0 { 0 } else { entry_bytes(entries.drop_last()) + image_bytes(entries.last()) }
+}
+
+spec fn deletion_images(changes: Seq<Change>) -> Seq<Entry> {
+    changes.map_values(|c: Change| c.before->0)
+}
+
+proof fn equal_entry_charges(left: Seq<Entry>, right: Seq<Entry>)
+    requires left.len() == right.len(),
+        forall|i: int| 0 <= i < left.len() ==> image_bytes(#[trigger] left[i]) == image_bytes(#[trigger] right[i]),
+    ensures entry_bytes(left) == entry_bytes(right),
+    decreases left.len(),
+{
+    if left.len() > 0 {
+        let l = left.drop_last();
+        let r = right.drop_last();
+        assert forall|i: int| 0 <= i < l.len() implies image_bytes(#[trigger] l[i]) == image_bytes(#[trigger] r[i]) by {
+            assert(l[i] == left[i] && r[i] == right[i]);
+        };
+        equal_entry_charges(l, r);
+    }
 }
 
 spec fn scanned_bytes(pairs: Seq<(Seq<u8>, Stored)>, keys_only: bool) -> nat
@@ -772,27 +913,7 @@ impl Application {
         count_only: bool,
     ) -> (out: Result<Applied, Error>)
         ensures match out {
-            Ok(applied) => {
-                &&& applied.revision == self.revision
-                &&& applied.changes@.len() == 0
-                &&& match applied.response {
-                    Response::Range { entries, count, more } => {
-                        &&& count as nat == crate::v16_application_model::range_count(self.model(), span.model())
-                        &&& count <= self.limits.scan_entries
-                        &&& entry_bytes(entries@) <= self.limits.response_bytes
-                        &&& if count_only { entries@.len() == 0 && !more } else {
-                            &&& crate::v16_application_model::range_keys(self.model(), span.model(), limit as int, response_keys(entries@))
-                            &&& more == (entries@.len() < count)
-                        }
-                        &&& forall|i: int| 0 <= i < entries@.len() ==> {
-                            let entry = #[trigger] entries@[i];
-                            self.entries@.contains_key(entry.key_view()) &&
-                                projected_entry(entry, (entry.key_view(), self.entries@[entry.key_view()]), keys_only)
-                        }
-                    },
-                    _ => false,
-                }
-            },
+            Ok(applied) => range_success(self, span, limit, keys_only, count_only, applied),
             Err(error) => self.range_error(span, limit, keys_only, count_only, error),
         },
     {
@@ -998,40 +1119,7 @@ impl Application {
             match out {
                 Err(error) => final(self).model() == old(self).model()
                     && old(self).delete_error(span, prev_kv, error),
-                Ok(applied) => {
-                    let expected = crate::v16_application_model::delete(old(self).model(), span.model());
-                    let keys = applied.changes@.map_values(|c: Change| match c.before {
-                        Some(entry) => entry.key_view(), None => Seq::empty(),
-                    });
-                    &&& expected.status is Ok
-                    &&& final(self).model() == expected.next
-                    &&& applied.revision as int == expected.next.revision
-                    &&& keys.to_set() == expected.removed.dom()
-                    &&& keys.no_duplicates()
-                    &&& forall|i: int, j: int| #![trigger keys[i], keys[j]]
-                        0 <= i < j < keys.len() ==> crate::v16_application_model::lex_lt(keys[i], keys[j])
-                    &&& forall|i: int| 0 <= i < applied.changes@.len() ==> {
-                        let c = #[trigger] applied.changes@[i];
-                        &&& c.revision == applied.revision && c.ordinal as int == i && c.after.is_none()
-                        &&& match c.before {
-                            Some(entry) => expected.removed.contains_key(entry.key_view())
-                                && entry.logical() == expected.removed[entry.key_view()] && entry.value.is_some(),
-                            None => false,
-                        }
-                    }
-                    &&& match applied.response {
-                        Response::DeleteRange { deleted, previous } => {
-                            &&& deleted == applied.changes@.len()
-                            &&& previous@.len() == if prev_kv { deleted as nat } else { 0nat }
-                            &&& forall|i: int| 0 <= i < previous@.len() ==> {
-                                let entry = #[trigger] previous@[i];
-                                entry.key_view() == keys[i] && entry.logical() == expected.removed[keys[i]]
-                                    && entry.value.is_some()
-                            }
-                        },
-                        _ => false,
-                    }
-                },
+                Ok(applied) => delete_range_success(old(self), final(self), span, prev_kv, applied),
             },
     {
         let ghost source = self.entries@;
@@ -1075,6 +1163,10 @@ impl Application {
         while index < deleted
             invariant
                 delete_plan_ok(source, staged, keys, expected, revision),
+                staged.len() <= self.limits.scan_entries,
+                staged.len() <= self.limits.delete_entries,
+                entry_bytes(staged) <= self.limits.change_bytes,
+                prev_kv ==> entry_bytes(staged) <= self.limits.response_bytes,
                 self.revision as int == before_state.revision,
                 self.limits == old(self).limits,
                 deleted == staged.len(), index <= deleted,
@@ -1111,6 +1203,14 @@ impl Application {
                 Some(entry) => entry.key_view(), None => Seq::empty(),
             });
             assert(removed =~= keys);
+            assert(deletion_images(changes@) =~= staged);
+            if prev_kv {
+                assert forall|i: int| 0 <= i < previous@.len() implies
+                    image_bytes(#[trigger] previous@[i]) == image_bytes(#[trigger] staged[i]) by {
+                    assert(keys[i] == staged[i].key_view());
+                };
+                equal_entry_charges(previous@, staged);
+            }
         }
         Ok(Applied { revision, response: Response::DeleteRange { deleted, previous }, changes })
     }
@@ -1122,26 +1222,7 @@ impl Application {
             match out {
                 Err(error) => final(self).model() == old(self).model()
                     && put_error(old(self).model(), old(self).limits, key@, value.view(), prev_kv) == Some(error),
-                Ok(applied) => {
-                    let expected = crate::v16_application_model::put(old(self).model(), key@, value.view());
-                    &&& expected.status is Ok
-                    &&& put_error(old(self).model(), old(self).limits, key@, value.view(), prev_kv).is_none()
-                    &&& final(self).model() == expected.next
-                    &&& applied.revision as int == expected.next.revision
-                    &&& match applied.response {
-                        Response::Put { previous } => put_previous(previous, expected.previous, key@, prev_kv),
-                        _ => false,
-                    }
-                    &&& applied.changes@.len() == 1
-                    &&& applied.changes@[0].ordinal == 0
-                    &&& applied.changes@[0].revision == applied.revision
-                    &&& put_previous(applied.changes@[0].before, expected.previous, key@, true)
-                    &&& match applied.changes@[0].after {
-                        Some(after) => after.key_view() == key@ && after.logical() == expected.next.entries[key@]
-                            && after.value.is_some(),
-                        None => false,
-                    }
-                },
+                Ok(applied) => put_success(old(self), final(self), key@, value.view(), prev_kv, applied),
             },
     {
         let ghost before_state = self.model();

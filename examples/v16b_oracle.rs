@@ -6,6 +6,7 @@ use rabia_rs::payload::SharedPayload;
 use rabia_rs::v16_application::{
     Applied, Entry, Error, Installed, Limits, Operation, OrderedApplication, Response, Span,
 };
+use rabia_rs::v16_wire::{CommandBatch, CommandLimits};
 use std::borrow::Cow;
 use std::io::{self, BufRead};
 
@@ -50,7 +51,36 @@ fn flag(text: &str) -> bool {
     text.parse().unwrap()
 }
 
-fn apply(app: &mut OrderedApplication, operation: Operation<'_>) -> Result<Applied, Error> {
+fn apply(
+    app: &mut OrderedApplication,
+    operation: Operation<'_>,
+    wire: bool,
+) -> Result<Applied, Error> {
+    // The baseline exercises a direct invalid empty-key Put. The closed
+    // command codec rejects that unnormalized operation before application.
+    let canonical = if wire && !matches!(&operation, Operation::Put { key, .. } if key.is_empty()) {
+        Some(
+            CommandBatch::encode(
+                std::slice::from_ref(&operation),
+                CommandLimits {
+                    batch_bytes: 4 << 20,
+                    operations: 1,
+                    key_bytes: 4 << 20,
+                    value_bytes: 4 << 20,
+                },
+            )
+            .expect("normalized oracle operation must encode"),
+        )
+    } else {
+        None
+    };
+    let operation = match &canonical {
+        Some(command) => command
+            .operations()
+            .next()
+            .expect("encoded oracle singleton"),
+        None => operation,
+    };
     let slot = app.next_slot();
     let batch = BatchId::new(
         PeerId(0),
@@ -68,14 +98,50 @@ fn apply(app: &mut OrderedApplication, operation: Operation<'_>) -> Result<Appli
     results.pop().unwrap()
 }
 
-fn main() -> io::Result<()> {
-    // The oracle exercises small etcd traces. These limits are fixture settings.
-    let mut app = OrderedApplication::new(Limits {
+fn fixture_options() -> io::Result<(Limits, bool)> {
+    let mut limits = Limits {
         scan_entries: 4096,
         delete_entries: 1024,
         response_bytes: 4 << 20,
         change_bytes: 4 << 20,
-    });
+    };
+    let mut wire = false;
+    let mut args = std::env::args().skip(1);
+    while let Some(option) = args.next() {
+        match option.as_str() {
+            "--wire" => wire = true,
+            "--limits" => {
+                let mut limit = || {
+                    args.next()
+                        .and_then(|value| value.parse().ok())
+                        .ok_or_else(|| {
+                            io::Error::new(
+                                io::ErrorKind::InvalidInput,
+                                "expected four fixture limits",
+                            )
+                        })
+                };
+                limits = Limits {
+                    scan_entries: limit()?,
+                    delete_entries: limit()?,
+                    response_bytes: limit()?,
+                    change_bytes: limit()?,
+                };
+            }
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "unknown fixture option",
+                ));
+            }
+        }
+    }
+    Ok((limits, wire))
+}
+
+fn main() -> io::Result<()> {
+    let (limits, wire) = fixture_options()?;
+    let mut app = OrderedApplication::new(limits);
     for line in io::stdin().lock().lines() {
         let line = line?;
         let fields: Vec<_> = line.split('\t').collect();
@@ -91,6 +157,7 @@ fn main() -> io::Result<()> {
                     value: &value,
                     prev_kv: flag(prev_kv),
                 },
+                wire,
             )
         } else {
             let span = match fields[2] {
@@ -110,6 +177,7 @@ fn main() -> io::Result<()> {
                         keys_only: flag(keys_only),
                         count_only: flag(count_only),
                     },
+                    wire,
                 ),
                 ["delete", _, _, prev_kv] => apply(
                     &mut app,
@@ -117,6 +185,7 @@ fn main() -> io::Result<()> {
                         span,
                         prev_kv: flag(prev_kv),
                     },
+                    wire,
                 ),
                 _ => panic!("invalid differential input"),
             }

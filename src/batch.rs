@@ -14,13 +14,7 @@ pub enum BatchError {
     WrongSlot,
 }
 
-/// Sequence comes first to preserve the lane's proposal ordering.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
-pub struct BatchId {
-    pub(crate) sequence: u64,
-    pub(crate) proxy: u16,
-    pub(crate) incarnation: RequestId,
-}
+pub use crate::batch_id::BatchId;
 
 impl BatchId {
     /// Identity assigned to an immutable batch by its origin.
