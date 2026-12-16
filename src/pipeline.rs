@@ -49,7 +49,7 @@ pub fn join(lane:u16,round:u64,lanes:u16)->(r:Option<u64>)
 pub open spec fn idle_spec(c:Command,lane:u16)->bool {
     c.proxy==u16::MAX && c.proxy_sequence==lane && c.client==0 && c.sequence==0
     && c.operation==0 && c.key==0 && c.value==0
-    && c.tail.view().len()==0
+    && c.tail.view().len()==0 && c.tail.binary_view().is_none()
 }
 pub fn idle_command(lane:u16)->(r:Command)
     ensures idle_spec(r,lane)

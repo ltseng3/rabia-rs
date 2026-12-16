@@ -1,22 +1,28 @@
 //! Canonical, bounded binary peer codec. Tested, not yet formally verified.
 //! Transport binds sender and cluster; decoded bytes alone are not authentic.
 use crate::batch::BatchId;
+use crate::binary::{self, BINARY_COMMAND, BinaryOperation, BinaryResponse};
+use crate::byte_pool::BytePool;
 use crate::ledger::request_from_fields;
+use crate::payload::SharedPayload;
 use crate::request::{Operation, Request, RequestId};
 use crate::rules::MAX_BATCH_TAIL;
 use crate::smr::PeerMessage;
 use crate::{BatchItem, Command, MAX_BATCH, Message, Phase, Slot, Tail, Value, Vote};
+use std::sync::Arc;
 
 pub const COMMAND_LEN: usize = 39;
 const BATCH_ITEM_LEN: usize = 29;
 // The largest fixed prefix is the known-vote header plus the batch head.
-pub const MAX_FRAME: usize = 64 + MAX_BATCH_TAIL * BATCH_ITEM_LEN;
-const _: () = assert!(MAX_BATCH <= u8::MAX as usize && MAX_FRAME <= u16::MAX as usize);
+pub(crate) const LEGACY_FRAME: usize = 64 + MAX_BATCH_TAIL * BATCH_ITEM_LEN;
+pub const MAX_FRAME: usize = 19 + COMMAND_LEN + binary::MAX_BATCH_BYTES;
+const _: () = assert!(MAX_BATCH <= u8::MAX as usize && MAX_FRAME <= u32::MAX as usize);
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DecodeError {
     Truncated,
     Invalid,
     Trailing,
+    Capacity,
 }
 
 fn put_command(out: &mut Vec<u8>, c: &Command) {
@@ -30,6 +36,10 @@ fn put_command(out: &mut Vec<u8>, c: &Command) {
 }
 fn put_batch(out: &mut Vec<u8>, c: &Command) {
     put_command(out, c);
+    if let Some(binary) = c.tail.binary() {
+        out.extend_from_slice(binary.as_slice());
+        return;
+    }
     out.push(crate::batch::len(c) as u8);
     for e in c.tail.as_slice() {
         out.extend(e.client.to_be_bytes());
@@ -104,33 +114,47 @@ fn encode_into(out: &mut Vec<u8>, m: &PeerMessage) {
         }
     }
 }
-/// Exact encoded body length for the current scalar command representation.
+/// Exact encoded peer body length.
 pub(crate) fn encoded_len(m: &PeerMessage) -> usize {
-    fn batch(c: &Command) -> usize {
-        COMMAND_LEN + 1 + BATCH_ITEM_LEN * c.tail.as_slice().len()
-    }
-    fn value(v: &Value) -> usize {
-        1 + match v {
-            Value::Empty => 0,
-            Value::Command(c) => batch(c),
-        }
-    }
     match m {
-        PeerMessage::Request(c) => 1 + batch(c),
-        PeerMessage::Consensus { message, .. } => match message {
-            Message::Proposal(c) => 9 + batch(c),
-            Message::State { value: v, .. } => 17 + value(v),
-            Message::Vote { vote, .. } => {
-                18 + match vote {
-                    Vote::Unknown => 0,
-                    Vote::Known(v) => value(v),
-                }
-            }
-        },
-        PeerMessage::Decision { value: v, .. } => 9 + value(v),
+        PeerMessage::Request(c) => 1 + batch_len(c),
+        PeerMessage::Consensus { message, .. } => consensus_len(message),
+        PeerMessage::Decision { value, .. } => decision_len(value),
         PeerMessage::CatchUp { .. } => 9,
         PeerMessage::BatchAck(_) | PeerMessage::BatchReady(_) | PeerMessage::BatchFetch(_) => 27,
     }
+}
+
+fn batch_len(c: &Command) -> usize {
+    COMMAND_LEN
+        + c.tail.binary().map_or_else(
+            || 1 + BATCH_ITEM_LEN * c.tail.as_slice().len(),
+            |b| b.as_slice().len(),
+        )
+}
+
+fn value_len(v: &Value) -> usize {
+    1 + match v {
+        Value::Empty => 0,
+        Value::Command(c) => batch_len(c),
+    }
+}
+
+pub(crate) fn consensus_len(message: &Message) -> usize {
+    match message {
+        Message::Proposal(c) => 9 + batch_len(c),
+        Message::State { value, .. } => 17 + value_len(value),
+        Message::Vote { vote, .. } => {
+            18 + match vote {
+                Vote::Unknown => 0,
+                Vote::Known(v) => value_len(v),
+            }
+        }
+    }
+}
+
+pub(crate) fn decision_len(value: &Value) -> usize {
+    9 + value_len(value)
 }
 
 pub(crate) const PEER_PREFIX: usize = 4;
@@ -156,6 +180,7 @@ pub(crate) fn encode_framed(m: &PeerMessage) -> Result<Vec<u8>, DecodeError> {
 }
 struct Reader<'a> {
     bytes: &'a [u8],
+    budget: Option<&'a Arc<BytePool>>,
 }
 impl Reader<'_> {
     fn take<const N: usize>(&mut self) -> Result<[u8; N], DecodeError> {
@@ -182,8 +207,8 @@ impl Reader<'_> {
             sequence: self.u64()?,
         })
     }
-    fn command(&mut self) -> Result<(Command, Request), DecodeError> {
-        let c = Command {
+    fn command_fields(&mut self) -> Result<Command, DecodeError> {
+        Ok(Command {
             client: self.u64()?,
             sequence: self.u64()?,
             proxy_sequence: self.u64()?,
@@ -192,16 +217,39 @@ impl Reader<'_> {
             key: u32::from_be_bytes(self.take()?),
             value: self.u64()?,
             tail: Tail::empty(),
-        };
+        })
+    }
+    fn command(&mut self) -> Result<(Command, Request), DecodeError> {
+        let c = self.command_fields()?;
         let head = request_from_fields(c.client, c.sequence, c.operation, c.key, c.value)
             .ok_or(DecodeError::Invalid)?;
         Ok((c, head))
     }
     fn batch(&mut self) -> Result<Command, DecodeError> {
-        let (mut c, _) = self.command()?;
+        let mut c = self.command_fields()?;
+        if c.operation == BINARY_COMMAND {
+            if c.key != 0 || c.value != 0 {
+                return Err(DecodeError::Invalid);
+            }
+            binary::validate(self.bytes, MAX_BATCH)?;
+            let body = match self.budget {
+                Some(budget) => budget.copy(self.bytes).ok_or(DecodeError::Capacity)?,
+                None => SharedPayload::from_vec(self.bytes.to_vec(), binary::MAX_BATCH_BYTES)
+                    .ok_or(DecodeError::Invalid)?,
+            };
+            self.bytes = &[];
+            c.tail = Tail::from_binary(body);
+            return Ok(c);
+        }
+        request_from_fields(c.client, c.sequence, c.operation, c.key, c.value)
+            .ok_or(DecodeError::Invalid)?;
         let count = self.u8()? as usize;
         if count == 0 || count > MAX_BATCH {
             return Err(DecodeError::Invalid);
+        }
+        let size = BATCH_ITEM_LEN * (count - 1);
+        if self.bytes.len() < size {
+            return Err(DecodeError::Truncated);
         }
         let mut tail = Vec::with_capacity(count - 1);
         for _ in 0..count - 1 {
@@ -226,10 +274,17 @@ impl Reader<'_> {
     }
 }
 pub fn decode(bytes: &[u8]) -> Result<PeerMessage, DecodeError> {
+    decode_in(bytes, None)
+}
+
+pub(crate) fn decode_in(
+    bytes: &[u8],
+    budget: Option<&Arc<BytePool>>,
+) -> Result<PeerMessage, DecodeError> {
     if bytes.len() > MAX_FRAME {
         return Err(DecodeError::Invalid);
     }
-    let mut r = Reader { bytes };
+    let mut r = Reader { bytes, budget };
     let m = match r.u8()? {
         0 => PeerMessage::Request(r.batch()?),
         1 => PeerMessage::Consensus {
@@ -282,7 +337,10 @@ pub fn encode_client(r: crate::request::Request) -> Vec<u8> {
     out
 }
 pub fn decode_client(bytes: &[u8]) -> Result<crate::request::Request, DecodeError> {
-    let mut r = Reader { bytes };
+    let mut r = Reader {
+        bytes,
+        budget: None,
+    };
     if r.u8()? != 0 {
         return Err(DecodeError::Invalid);
     }
@@ -312,7 +370,10 @@ pub(crate) fn decode_submission(bytes: &[u8]) -> Result<Operation, DecodeError> 
         // Compatibility with existing tools. A legacy ID has no server meaning.
         return Ok(decode_client(bytes)?.operation);
     }
-    let mut r = Reader { bytes };
+    let mut r = Reader {
+        bytes,
+        budget: None,
+    };
     if r.u8()? != 7 {
         return Err(DecodeError::Invalid);
     }
@@ -347,6 +408,33 @@ pub fn decode_response(bytes: &[u8]) -> Result<crate::request::Response, DecodeE
         [1, rest @ ..] if rest.len() == 8 => Ok(Response::Value(Some(u64::from_be_bytes(
             rest.try_into().map_err(|_| DecodeError::Invalid)?,
         )))),
+        _ => Err(DecodeError::Invalid),
+    }
+}
+
+/// Encode one binary client group (body only), using the same bounded
+/// operation sequence as the peer command codec.
+pub fn encode_binary_submission(operations: &[BinaryOperation]) -> Result<Vec<u8>, DecodeError> {
+    binary::encode(operations, crate::runtime::MAX_CLIENT_BATCH)
+}
+
+pub fn decode_binary_response(bytes: &[u8]) -> Result<BinaryResponse, DecodeError> {
+    match bytes {
+        [0] => Ok(BinaryResponse(None)),
+        [1, rest @ ..] if rest.len() >= 4 => {
+            let (header, value) = rest.split_at(4);
+            let size = u32::from_be_bytes(header.try_into().unwrap()) as usize;
+            if size > binary::MAX_VALUE_BYTES {
+                return Err(DecodeError::Invalid);
+            }
+            if value.len() < size {
+                return Err(DecodeError::Truncated);
+            }
+            if value.len() > size {
+                return Err(DecodeError::Trailing);
+            }
+            Ok(BinaryResponse(Some(value.to_vec())))
+        }
         _ => Err(DecodeError::Invalid),
     }
 }
@@ -403,6 +491,66 @@ mod framing_tests {
             assert_eq!(decode(&bytes[PEER_PREFIX..]), Ok(m));
         }
     }
+    #[test]
+    fn binary_messages_round_trip_with_exact_content_and_32_bit_framing() {
+        let op = |last| {
+            let mut value = vec![255; 70_000];
+            value.push(last);
+            BinaryOperation::Put {
+                key: vec![0, 255, 0],
+                value,
+            }
+        };
+        let command = |last| {
+            let bytes = encode_binary_submission(&[op(last)]).unwrap();
+            let body = SharedPayload::from_vec(bytes, binary::MAX_BATCH_BYTES).unwrap();
+            crate::batch::build_binary(body, BatchId::of(&Command::sample(17)))
+        };
+        let c = command(1);
+        assert_eq!(c, command(1));
+        assert_ne!(c, command(2));
+        assert!(crate::ledger::request_ref(&c).is_none());
+        assert!(crate::batch::requests(c.clone()).is_none());
+
+        for message in [
+            PeerMessage::Request(c.clone()),
+            PeerMessage::Consensus {
+                slot: Slot(1),
+                message: Message::Proposal(c.clone()),
+            },
+            PeerMessage::Consensus {
+                slot: Slot(1),
+                message: Message::State {
+                    phase: Phase(2),
+                    value: Value::Command(c.clone()),
+                },
+            },
+            PeerMessage::Consensus {
+                slot: Slot(1),
+                message: Message::Vote {
+                    phase: Phase(2),
+                    vote: Vote::Known(Value::Command(c.clone())),
+                },
+            },
+            PeerMessage::Decision {
+                slot: Slot(1),
+                value: Value::Command(c.clone()),
+            },
+        ] {
+            let frame = encode_framed(&message).unwrap();
+            assert!(frame.len() > u16::MAX as usize);
+            assert_eq!(frame.len(), encoded_len(&message) + PEER_PREFIX);
+            assert_eq!(decode(&frame[PEER_PREFIX..]), Ok(message));
+            let mut invalid = frame[PEER_PREFIX..].to_vec();
+            invalid.push(0);
+            assert_eq!(decode(&invalid), Err(DecodeError::Trailing));
+            assert_eq!(
+                decode(&frame[PEER_PREFIX..frame.len() - 1]),
+                Err(DecodeError::Truncated)
+            );
+        }
+    }
+
     #[test]
     fn batch_wire_validation_rejects_bad_tail_without_materializing_requests() {
         let mut c = Command::sample(17);

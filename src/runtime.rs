@@ -4,10 +4,11 @@
 mod idle_alarm;
 
 use crate::batch::{self, BatchId, DecodedBatch};
-use crate::kv::Store;
+use crate::binary::{self, ApplicationStore, AppliedValue};
+use crate::byte_pool::{BODY_OVERHEAD, BytePool};
 use crate::payload::{SharedPayload, valid_frame_length};
 use crate::pipeline::{self, Offer, Window};
-use crate::request::{Operation, Request, RequestId, Response};
+use crate::request::{BinaryOperation, BinaryResponse, Operation, Request, RequestId, Response};
 use crate::smr::{Event, Limits, OrderEffect, Orderer, PeerMessage, Stats, sample_slot};
 use crate::wire::{self, MAX_FRAME};
 use crate::{Config, PeerId, Slot, Value};
@@ -15,7 +16,7 @@ use idle_alarm::{IdleAlarm, IdleTimers};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt::Write as _,
-    io::{self, Read as _},
+    io::{self, IoSlice, Read as _},
     net::SocketAddr,
     sync::{
         Arc,
@@ -35,11 +36,22 @@ const MAX_QUEUE: usize = 262_144;
 const DEFAULT_ADMISSION_OPERATIONS: usize = 32_768;
 const DEFAULT_CLIENT_CONNECTIONS: usize = 4096;
 const OVERLOADED: &[u8] = &[3];
-const MAX_CLIENT_BATCH: usize = 64;
+pub(crate) const MAX_CLIENT_BATCH: usize = 64;
+const BINARY_CLIENT_MAGIC: &[u8; 4] = b"RC01";
+const TARGET_BINARY_BATCH_BYTES: usize = 256 * 1024;
+const DEFAULT_ADMISSION_BYTES: usize = 32 * 1024 * 1024;
+const DEFAULT_RETAINED_BYTES: usize = 512 * 1024 * 1024;
+const DEFAULT_PEER_QUEUE_BYTES: usize = 64 * 1024 * 1024;
+const MAX_BYTE_SETTING: usize = if Semaphore::MAX_PERMITS < 2 * 1024 * 1024 * 1024 {
+    Semaphore::MAX_PERMITS
+} else {
+    2 * 1024 * 1024 * 1024
+};
+const REPLY_UNREPRESENTABLE: &[u8] = &[4];
+const _: () = assert!(GLOBAL_LOG_LIMIT * crate::MAX_BATCH as u64 <= u32::MAX as u64);
 const CLIENT_BATCH_TAG: u8 = 6;
 const IO_TIMEOUT: Duration = Duration::from_secs(10);
-// RB10 uses a 32-bit peer frame prefix; RB09 is deliberately incompatible.
-const MAGIC: [u8; 4] = *b"RB10";
+const MAGIC: [u8; 4] = *b"RB11";
 #[derive(Clone, Debug)]
 pub struct Node {
     pub peer: SocketAddr,
@@ -108,13 +120,17 @@ impl Cluster {
             | (u8::from(self.weak_mvc_all) << 2)
     }
 }
-enum Input {
-    ClientBatch(ClientGroup),
-    Tick,
-}
 async fn read_frame_into(s: &mut (impl AsyncRead + Unpin), b: &mut Vec<u8>) -> io::Result<()> {
     let n = s.read_u16().await? as usize;
-    if !valid_frame_length(n, MAX_FRAME) {
+    read_legacy_body(s, b, n).await
+}
+
+async fn read_legacy_body(
+    s: &mut (impl AsyncRead + Unpin),
+    b: &mut Vec<u8>,
+    n: usize,
+) -> io::Result<()> {
+    if !valid_frame_length(n, wire::LEGACY_FRAME) {
         return Err(invalid("frame length"));
     }
     b.resize(n, 0);
@@ -126,7 +142,11 @@ async fn read_peer_frame_into(s: &mut (impl AsyncRead + Unpin), b: &mut Vec<u8>)
     if !valid_frame_length(n, MAX_FRAME) {
         return Err(invalid("peer frame length"));
     }
-    b.resize(n, 0);
+    if n > b.capacity() {
+        *b = vec![0; n];
+    } else {
+        b.resize(n, 0);
+    }
     s.read_exact(b).await?;
     Ok(())
 }
@@ -136,7 +156,7 @@ async fn read_frame(s: &mut TcpStream) -> io::Result<Vec<u8>> {
     Ok(b)
 }
 async fn write_frame(s: &mut TcpStream, b: &[u8]) -> io::Result<()> {
-    if !valid_frame_length(b.len(), MAX_FRAME) {
+    if !valid_frame_length(b.len(), wire::LEGACY_FRAME) {
         return Err(invalid("frame length"));
     }
     s.write_u16(b.len() as u16).await?;
@@ -205,28 +225,15 @@ async fn peer_writer(
     batch: usize,
 ) {
     let mut stream = None;
-    let mut coalesced = Vec::new();
-    let mut credits = Vec::with_capacity(batch.saturating_sub(1));
+    let mut frames = Vec::with_capacity(batch);
     while let Some(first) = rx.recv().await {
-        // The dispatcher frames each broadcast once, then shares the immutable bytes.
-        coalesced.clear();
+        frames.push(first);
         for _ in 1..batch {
             match rx.try_recv() {
-                Ok(frame) => {
-                    if coalesced.is_empty() {
-                        coalesced.extend_from_slice(first.frame.as_slice());
-                    }
-                    coalesced.extend_from_slice(frame.frame.as_slice());
-                    credits.push(frame._credit);
-                }
+                Ok(frame) => frames.push(frame),
                 Err(_) => break,
             }
         }
-        let bytes = if coalesced.is_empty() {
-            first.frame.as_slice()
-        } else {
-            coalesced.as_slice()
-        };
         loop {
             if stream.is_none() {
                 match timeout(IO_TIMEOUT, outbound_connect(&c, own, peer)).await {
@@ -240,28 +247,49 @@ async fn peer_writer(
             let Some(s) = stream.as_mut() else {
                 continue;
             };
-            if matches!(timeout(IO_TIMEOUT, s.write_all(bytes)).await, Ok(Ok(()))) {
+            if matches!(
+                timeout(IO_TIMEOUT, write_peer_batch(s, &frames)).await,
+                Ok(Ok(()))
+            ) {
                 break;
             }
             // May have delivered a partial/complete frame. Retry is duplicate-safe.
             stream = None;
         }
-        credits.clear();
+        frames.clear();
     }
 }
+
+async fn write_peer_batch(stream: &mut TcpStream, frames: &[QueuedFrame]) -> io::Result<()> {
+    let mut slices = [IoSlice::new(&[]); 64];
+    for (out, frame) in slices.iter_mut().zip(frames) {
+        *out = IoSlice::new(frame.frame.as_slice());
+    }
+    let mut remaining = &mut slices[..frames.len()];
+    while !remaining.is_empty() {
+        let n = stream.write_vectored(remaining).await?;
+        if n == 0 {
+            return Err(io::ErrorKind::WriteZero.into());
+        }
+        IoSlice::advance_slices(&mut remaining, n);
+    }
+    Ok(())
+}
+
 async fn peer_reader(
     c: Arc<Cluster>,
     own: PeerId,
     mut s: TcpStream,
     workers: Arc<LaneSenders>,
     metrics: Arc<Metrics>,
+    retained: Arc<BytePool>,
 ) -> io::Result<()> {
     let sender = timeout(IO_TIMEOUT, inbound_hello(&c, own, &mut s))
         .await
         .map_err(io::Error::other)??;
     // Keep prefetched bytes across frames; no allocation per frame.
     let mut reader = BufReader::with_capacity(32 * 1024, s);
-    let mut bytes = Vec::with_capacity(MAX_FRAME);
+    let mut bytes = Vec::with_capacity(wire::LEGACY_FRAME);
     loop {
         timeout(
             Duration::from_secs(30),
@@ -269,7 +297,22 @@ async fn peer_reader(
         )
         .await
         .map_err(io::Error::other)??;
-        let m = wire::decode(&bytes).map_err(|_| invalid("peer frame"))?;
+        let message = wire::decode_in(&bytes, Some(&retained));
+        if bytes.capacity() > wire::LEGACY_FRAME {
+            bytes = Vec::with_capacity(wire::LEGACY_FRAME);
+        }
+        let m = match message {
+            Ok(message) => message,
+            Err(wire::DecodeError::Capacity) => {
+                metrics
+                    .retained_peer_refusals
+                    .fetch_add(1, Ordering::Relaxed);
+                // Drain the connection in order; existing retries and catch-up
+                // recover frames discarded under byte pressure.
+                continue;
+            }
+            Err(_) => return Err(invalid("peer frame")),
+        };
         let (lane, message) = local_message(m, c.lanes);
         // Await space on ingress instead of discarding TCP-delivered frames.
         // This stalls only the corresponding reader; Tokio keeps writers and
@@ -288,64 +331,92 @@ async fn peer_reader(
         }
     }
 }
-type ClientReply = oneshot::Sender<Response>;
+type ClientReply = oneshot::Sender<AppliedValue>;
+type ClientResults = Vec<oneshot::Receiver<AppliedValue>>;
 
-struct ClientEntry {
-    operation: Operation,
-    reply: ClientReply,
+enum ClientOperations {
+    Scalar(Vec<Operation>),
+    Binary {
+        batches: Vec<SharedPayload>,
+        count: usize,
+    },
+}
+impl ClientOperations {
+    fn count(&self) -> usize {
+        match self {
+            Self::Scalar(ops) => ops.len(),
+            Self::Binary { count, .. } => *count,
+        }
+    }
+
+    fn bytes(&self) -> usize {
+        match self {
+            Self::Scalar(ops) => ops.len() * (2 + 1 + wire::COMMAND_LEN),
+            Self::Binary { batches, .. } => batches.iter().map(|b| 4 + b.as_slice().len()).sum(),
+        }
+    }
+}
+
+struct AdmissionCredit {
+    _operations: OwnedSemaphorePermit,
+    _bytes: OwnedSemaphorePermit,
 }
 
 struct ClientGroup {
-    entries: Vec<ClientEntry>,
-    credit: Arc<OwnedSemaphorePermit>,
+    operations: ClientOperations,
+    replies: Vec<ClientReply>,
+    credit: Arc<AdmissionCredit>,
     queued: Option<Instant>,
 }
 
 #[derive(Clone)]
 struct Admission {
-    input: mpsc::Sender<Input>,
+    input: mpsc::Sender<ClientGroup>,
     credits: Arc<Semaphore>,
+    bytes: Arc<Semaphore>,
+    retained: Arc<BytePool>,
+    binary_batch_size: usize,
     metrics: Arc<Metrics>,
 }
 
 impl Admission {
-    fn try_submit(
-        &self,
-        requests: Vec<Operation>,
-    ) -> io::Result<Option<Vec<oneshot::Receiver<Response>>>> {
-        let count = requests.len();
-        let Ok(credit) = self.credits.clone().try_acquire_many_owned(count as u32) else {
+    fn try_submit(&self, requests: Vec<Operation>) -> io::Result<Option<ClientResults>> {
+        self.try_group(ClientOperations::Scalar(requests))
+    }
+
+    fn try_group(&self, operations: ClientOperations) -> io::Result<Option<ClientResults>> {
+        let count = operations.count();
+        let rejected = || {
             self.metrics
                 .rejected_ops
                 .fetch_add(count as u64, Ordering::Relaxed);
-            return Ok(None);
+            Ok(None)
+        };
+        let Ok(operation_credit) = self.credits.clone().try_acquire_many_owned(count as u32) else {
+            return rejected();
+        };
+        let Ok(byte_credit) = self
+            .bytes
+            .clone()
+            .try_acquire_many_owned(operations.bytes() as u32)
+        else {
+            return rejected();
         };
         let input = match self.input.try_reserve() {
             Ok(input) => input,
-            Err(mpsc::error::TrySendError::Full(_)) => {
-                self.metrics
-                    .rejected_ops
-                    .fetch_add(count as u64, Ordering::Relaxed);
-                return Ok(None);
-            }
+            Err(mpsc::error::TrySendError::Full(_)) => return rejected(),
             Err(mpsc::error::TrySendError::Closed(_)) => return Err(invalid("ordering stopped")),
         };
-        let (entries, results) = requests
-            .into_iter()
-            .map(|operation| {
-                let (send, recv) = oneshot::channel();
-                let entry = ClientEntry {
-                    operation,
-                    reply: send,
-                };
-                (entry, recv)
-            })
-            .unzip();
-        input.send(Input::ClientBatch(ClientGroup {
-            entries,
-            credit: Arc::new(credit),
+        let (replies, results) = (0..count).map(|_| oneshot::channel()).unzip();
+        input.send(ClientGroup {
+            operations,
+            replies,
+            credit: Arc::new(AdmissionCredit {
+                _operations: operation_credit,
+                _bytes: byte_credit,
+            }),
             queued: self.metrics.stamp(),
-        }));
+        });
         self.metrics
             .admitted_ops
             .fetch_add(count as u64, Ordering::Relaxed);
@@ -356,14 +427,26 @@ impl Admission {
 async fn client_connection(s: TcpStream, admission: Admission) -> io::Result<()> {
     s.set_nodelay(true)?;
     let mut s = BufReader::with_capacity(8192, s);
-    let mut bytes = Vec::with_capacity(MAX_FRAME);
+    let mut bytes = Vec::with_capacity(wire::LEGACY_FRAME);
+    let first = timeout(Duration::from_secs(30), s.read_u16())
+        .await
+        .map_err(io::Error::other)?? as usize;
+    if first == 0 {
+        return binary_client_connection(s, &admission).await;
+    }
+    let mut first = Some(first);
     loop {
         // Legacy single request frames remain valid. A batch header is a
         // three-byte payload: tag 6, big-endian u16 count. It is followed by
         // count ordinary request frames. Bound and validate before admission.
-        timeout(Duration::from_secs(30), read_frame_into(&mut s, &mut bytes))
-            .await
-            .map_err(io::Error::other)??;
+        timeout(Duration::from_secs(30), async {
+            match first.take() {
+                Some(n) => read_legacy_body(&mut s, &mut bytes, n).await,
+                None => read_frame_into(&mut s, &mut bytes).await,
+            }
+        })
+        .await
+        .map_err(io::Error::other)??;
         let mut requests = Vec::new();
         if let [CLIENT_BATCH_TAG, hi, lo] = bytes.as_slice() {
             let count = u16::from_be_bytes([*hi, *lo]) as usize;
@@ -396,7 +479,10 @@ async fn client_connection(s: TcpStream, admission: Admission) -> io::Result<()>
             let mut output = Vec::with_capacity(responses.len() * 11);
             for recv in responses {
                 let response = recv.await.map_err(io::Error::other)?;
-                append_frame(&mut output, &wire::encode_response(response))?;
+                match response.scalar() {
+                    Some(response) => append_frame(&mut output, &wire::encode_response(response))?,
+                    None => append_frame(&mut output, REPLY_UNREPRESENTABLE)?,
+                }
             }
             Ok::<_, io::Error>(output)
         });
@@ -417,8 +503,124 @@ async fn client_connection(s: TcpStream, admission: Admission) -> io::Result<()>
             .map_err(io::Error::other)??;
     }
 }
+async fn binary_client_connection(
+    mut stream: BufReader<TcpStream>,
+    admission: &Admission,
+) -> io::Result<()> {
+    let mut magic = [0; 4];
+    timeout(IO_TIMEOUT, stream.read_exact(&mut magic))
+        .await
+        .map_err(io::Error::other)??;
+    if &magic != BINARY_CLIENT_MAGIC {
+        return Err(invalid("binary client handshake"));
+    }
+    loop {
+        let len = timeout(Duration::from_secs(30), stream.read_u32())
+            .await
+            .map_err(io::Error::other)?? as usize;
+        if !valid_frame_length(len, binary::MAX_BATCH_BYTES) {
+            return Err(invalid("binary client frame length"));
+        }
+        let Some(reservation) = admission.retained.reserve(len) else {
+            // Consume the frame without a body-sized allocation. A well-behaved
+            // client writes its whole group before reading the overload reply.
+            timeout(IO_TIMEOUT, async {
+                let mut reader = (&mut stream).take(len as u64);
+                if tokio::io::copy(&mut reader, &mut tokio::io::sink()).await? != len as u64 {
+                    return Err(io::ErrorKind::UnexpectedEof.into());
+                }
+                write_binary_frame(stream.get_mut(), OVERLOADED).await
+            })
+            .await
+            .map_err(io::Error::other)??;
+            admission
+                .metrics
+                .retained_client_refusals
+                .fetch_add(1, Ordering::Relaxed);
+            continue;
+        };
+        let mut bytes = vec![0; len].into_boxed_slice();
+        timeout(IO_TIMEOUT, stream.read_exact(&mut bytes))
+            .await
+            .map_err(io::Error::other)??;
+        let count = binary::validate(&bytes, MAX_CLIENT_BATCH)
+            .map_err(|_| invalid("binary client request"))?;
+        let plans = binary::partition(
+            &bytes,
+            admission.binary_batch_size,
+            TARGET_BINARY_BATCH_BYTES,
+        );
+        let batches = if plans.len() == 1 {
+            Some(vec![
+                reservation
+                    .publish(bytes.into_vec())
+                    .ok_or(invalid("binary body reservation"))?,
+            ])
+        } else {
+            let batches = plans
+                .into_iter()
+                .map(|(count, range)| {
+                    let data = &bytes[range];
+                    let permit = admission.retained.reserve(1 + data.len())?;
+                    let mut body = vec![0; 1 + data.len()].into_boxed_slice();
+                    body[0] = count;
+                    body[1..].copy_from_slice(data);
+                    permit.publish(body.into_vec())
+                })
+                .collect::<Option<Vec<_>>>();
+            drop(bytes);
+            drop(reservation);
+            batches
+        };
+        let Some(batches) = batches else {
+            admission
+                .metrics
+                .retained_client_refusals
+                .fetch_add(1, Ordering::Relaxed);
+            admission
+                .metrics
+                .rejected_ops
+                .fetch_add(count as u64, Ordering::Relaxed);
+            timeout(IO_TIMEOUT, write_binary_frame(stream.get_mut(), OVERLOADED))
+                .await
+                .map_err(io::Error::other)??;
+            continue;
+        };
+        let Some(results) = admission.try_group(ClientOperations::Binary { batches, count })?
+        else {
+            timeout(IO_TIMEOUT, write_binary_frame(stream.get_mut(), OVERLOADED))
+                .await
+                .map_err(io::Error::other)??;
+            continue;
+        };
+        timeout(Duration::from_secs(30), async {
+            for response in results {
+                let response = response.await.map_err(io::Error::other)?;
+                let s = stream.get_mut();
+                match response.as_bytes() {
+                    None => write_binary_frame(s, &[0]).await?,
+                    Some(bytes) => {
+                        s.write_u32((5 + bytes.len()) as u32).await?;
+                        s.write_u8(1).await?;
+                        s.write_u32(bytes.len() as u32).await?;
+                        s.write_all(bytes).await?;
+                    }
+                }
+            }
+            Ok::<(), io::Error>(())
+        })
+        .await
+        .map_err(io::Error::other)??;
+    }
+}
+
+async fn write_binary_frame(stream: &mut TcpStream, body: &[u8]) -> io::Result<()> {
+    stream.write_u32(body.len() as u32).await?;
+    stream.write_all(body).await
+}
+
 fn append_frame(out: &mut Vec<u8>, payload: &[u8]) -> io::Result<()> {
-    if !valid_frame_length(payload.len(), MAX_FRAME) {
+    if !valid_frame_length(payload.len(), wire::LEGACY_FRAME) {
         return Err(invalid("frame length"));
     }
     out.extend_from_slice(&(payload.len() as u16).to_be_bytes());
@@ -431,7 +633,8 @@ fn append_frame(out: &mut Vec<u8>, payload: &[u8]) -> io::Result<()> {
 struct PendingReply {
     reply: ClientReply,
     // Reply cancellation must not return capacity for unapplied operations.
-    _credit: Arc<OwnedSemaphorePermit>,
+    _credit: Arc<AdmissionCredit>,
+    applied: Option<oneshot::Sender<()>>,
 }
 struct AppWork {
     slot: Slot,
@@ -447,7 +650,7 @@ enum ReplyWork {
     },
     Applied {
         batch: BatchId,
-        replies: Vec<Response>,
+        replies: Vec<AppliedValue>,
         queued: Option<Instant>,
     },
 }
@@ -484,6 +687,8 @@ struct Metrics {
     ingress_waits: AtomicU64,
     admitted_ops: AtomicU64,
     rejected_ops: AtomicU64,
+    retained_client_refusals: AtomicU64,
+    retained_peer_refusals: AtomicU64,
     submitted_batches: AtomicU64,
     submitted_ops: AtomicU64,
     full_batches: AtomicU64,
@@ -556,7 +761,7 @@ fn application_loop(
     metrics: Arc<Metrics>,
     origin: Origin,
 ) -> io::Result<()> {
-    let mut store = Store::new();
+    let mut store = ApplicationStore::default();
     let mut applied_batches = BTreeSet::new();
     let mut next = 0;
     let mut executed = 0;
@@ -571,7 +776,6 @@ fn application_loop(
         if slot.0 != next || slot.0 >= GLOBAL_LOG_LIMIT {
             return Err(invalid("application slot out of order"));
         }
-        let requests = requests.as_slice();
         if batch.is_none() != requests.is_empty() {
             return Err(invalid(
                 "application batch identity disagrees with slot kind",
@@ -582,20 +786,27 @@ fn application_loop(
         let mut result = None;
         if let Some(batch) = batch {
             if applied_batches.insert(batch) {
-                if batch == origin.batch(batch.sequence) {
-                    let replies = requests
-                        .iter()
-                        .map(|request| store.execute_operation(request.operation))
-                        .collect();
+                let local = batch == origin.batch(batch.sequence);
+                let mut replies = Vec::with_capacity(if local { requests.len() } else { 0 });
+                let mut reply = |response| {
+                    if local {
+                        replies.push(response);
+                    }
+                };
+                match &requests {
+                    DecodedBatch::Binary(body) => store.binary(body, &mut reply),
+                    _ => {
+                        for request in requests.as_slice() {
+                            reply(store.scalar(request.operation));
+                        }
+                    }
+                }
+                if local {
                     result = Some(ReplyWork::Applied {
                         batch,
                         replies,
                         queued: metrics.stamp(),
                     });
-                } else {
-                    for request in requests {
-                        store.execute_operation(request.operation);
-                    }
                 }
                 executed += requests.len() as u64;
             } else {
@@ -640,6 +851,9 @@ fn reply_loop(mut rx: mpsc::Receiver<ReplyWork>, metrics: &Metrics) -> io::Resul
                 }
                 for (entry, response) in entries.into_iter().zip(replies) {
                     let _ = entry.reply.send(response);
+                    if let Some(applied) = entry.applied {
+                        let _ = applied.send(());
+                    }
                 }
             }
         }
@@ -743,16 +957,26 @@ impl Router {
         let Some(opened) = self.opened.take() else {
             return Ok(());
         };
-        let count = self.pending.len();
-        let sequence = self.sequence;
-        let batch = self.origin.batch(sequence);
+        let batch = self.origin.batch(self.sequence);
         let command = batch::build_submission(self.pending.iter().map(|entry| entry.0), batch)
             .ok_or(invalid("batch"))?;
+        let replies = self.pending.drain(..).map(|(_, reply)| reply).collect();
+        self.send_batch(batch, command, replies, opened).await
+    }
+
+    async fn send_batch(
+        &mut self,
+        batch: BatchId,
+        command: crate::Command,
+        replies: Vec<PendingReply>,
+        opened: Instant,
+    ) -> io::Result<()> {
+        let count = replies.len();
+        let sequence = self.sequence;
         let lane = pipeline::partition(sequence, self.origin.peer.0, self.lanes);
         self.sequence = sequence
             .checked_add(1)
             .ok_or(invalid("proxy sequence exhausted"))?;
-        let replies = self.pending.drain(..).map(|(_, reply)| reply).collect();
         // Queue registration before making this batch visible to any lane or peer.
         self.reply
             .send(ReplyWork::Register {
@@ -786,7 +1010,7 @@ impl Router {
         Ok(())
     }
 
-    async fn run(mut self, mut rx: mpsc::Receiver<Input>) -> io::Result<()> {
+    async fn run(mut self, mut rx: mpsc::Receiver<ClientGroup>) -> io::Result<()> {
         loop {
             let input = if let Some(opened) = self.opened {
                 let deadline = opened + self.wait;
@@ -804,44 +1028,55 @@ impl Router {
             } else {
                 rx.recv().await
             };
-            match input.ok_or(invalid("router channel closed"))? {
-                Input::ClientBatch(group) => {
-                    self.metrics.observe(Handoff::Ingress, group.queued);
-                    if self
-                        .opened
-                        .is_some_and(|opened| opened.elapsed() >= self.wait)
-                    {
-                        self.flush().await?;
-                    }
-                    for ClientEntry { operation, reply } in group.entries {
+            let group = input.ok_or(invalid("router channel closed"))?;
+            self.metrics.observe(Handoff::Ingress, group.queued);
+            if self
+                .opened
+                .is_some_and(|opened| opened.elapsed() >= self.wait)
+            {
+                self.flush().await?;
+            }
+            let mut replies = group.replies.into_iter().map(|reply| PendingReply {
+                reply,
+                _credit: group.credit.clone(),
+                applied: None,
+            });
+            match group.operations {
+                ClientOperations::Scalar(operations) => {
+                    for (operation, reply) in operations.into_iter().zip(replies) {
                         if self.pending.is_empty() {
                             self.opened = Some(Instant::now());
                         }
-                        self.pending.push((
-                            operation,
-                            PendingReply {
-                                reply,
-                                _credit: group.credit.clone(),
-                            },
-                        ));
+                        self.pending.push((operation, reply));
                         if self.pending.len() == self.batch_size {
                             self.flush().await?;
                         }
                     }
-                    if self.wait.is_zero() {
-                        self.flush().await?;
-                    }
                 }
-                Input::Tick => {
-                    for tx in &self.workers {
-                        match tx.try_send(LaneWork::Tick) {
-                            Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => {}
-                            Err(mpsc::error::TrySendError::Closed(_)) => {
-                                return Err(invalid("lane worker stopped"));
-                            }
+                ClientOperations::Binary { batches, .. } => {
+                    self.flush().await?;
+                    let mut batches = batches.into_iter().peekable();
+                    while let Some(body) = batches.next() {
+                        let id = self.origin.batch(self.sequence);
+                        let count = body.as_slice()[0] as usize;
+                        let command = batch::build_binary(body, id);
+                        let mut replies: Vec<_> = replies.by_ref().take(count).collect();
+                        let gate = batches.peek().map(|_| {
+                            let (send, receive) = oneshot::channel();
+                            replies.last_mut().expect("nonempty batch").applied = Some(send);
+                            receive
+                        });
+                        self.send_batch(id, command, replies, Instant::now())
+                            .await?;
+                        // The next chunk may route to a different lane.
+                        if let Some(applied) = gate {
+                            applied.await.map_err(io::Error::other)?;
                         }
                     }
                 }
+            }
+            if self.wait.is_zero() {
+                self.flush().await?;
             }
         }
     }
@@ -1030,6 +1265,9 @@ struct Merger {
     own: PeerId,
     report: bool,
     admission: (usize, Arc<Semaphore>),
+    admission_bytes: (usize, Arc<Semaphore>),
+    retained_client: Arc<BytePool>,
+    retained_peer: Arc<BytePool>,
 }
 impl Merger {
     fn run(mut self, mut rx: mpsc::Receiver<MergeWork>) -> io::Result<()> {
@@ -1081,7 +1319,7 @@ impl Merger {
                             idle += 1;
                         }
                         let v = pipeline::normalize(v, lane);
-                        if matches!(v, Value::Empty) != batch.as_slice().is_empty() {
+                        if matches!(v, Value::Empty) != batch.is_empty() {
                             return Err(invalid("decoded decision disagrees with slot kind"));
                         }
                         let id = match v {
@@ -1186,7 +1424,18 @@ impl Merger {
                             sum(|s| s.future_consensus_dropped),
                             sum(|s| s.future_consensus_replayed),
                             sum(|s| s.future_consensus_superseded),
-                            self.metrics.profile_fields(),
+                            format_args!(
+                                " admission_live_bytes={} retained_client_refusals={} retained_peer_refusals={} retained_client_charged_bytes={} retained_peer_charged_bytes={} future_consensus_bytes={}{}",
+                                self.admission_bytes.0 - self.admission_bytes.1.available_permits(),
+                                self.metrics
+                                    .retained_client_refusals
+                                    .load(Ordering::Relaxed),
+                                self.metrics.retained_peer_refusals.load(Ordering::Relaxed),
+                                self.retained_client.charged(),
+                                self.retained_peer.charged(),
+                                sum(|s| s.future_consensus_bytes),
+                                self.metrics.profile_fields()
+                            ),
                         );
                         last = std::time::Instant::now();
                     }
@@ -1206,7 +1455,7 @@ fn enqueue(
         .get(peer.0 as usize)
         .ok_or(invalid("effect destination"))?;
     if let Some(writer) = tx {
-        let charge = u32::try_from(frame.as_slice().len()).map_err(io::Error::other)?;
+        let charge = u32::try_from(frame.capacity()).map_err(io::Error::other)?;
         let Ok(credit) = writer.bytes.clone().try_acquire_many_owned(charge) else {
             metrics.dropped.fetch_add(1, Ordering::Relaxed);
             return Ok(());
@@ -1253,24 +1502,24 @@ async fn dispatch(
 async fn peer_service(
     c: Arc<Cluster>,
     own: PeerId,
-    tx: mpsc::Sender<Input>,
     outgoing: Vec<mpsc::Receiver<NetWork>>,
     workers: Arc<LaneSenders>,
     batch: usize,
     metrics: Arc<Metrics>,
+    retained: Arc<BytePool>,
 ) -> io::Result<()> {
     let listener = TcpListener::bind(c.nodes[own.0 as usize].peer).await?;
     let queue = setting("RABIA_QUEUE_CAPACITY", DEFAULT_QUEUE, MAX_QUEUE)?;
     let largest = MAX_FRAME + wire::PEER_PREFIX;
-    // Default preserves the previous count-based worst case (queued + writer batch).
+    // Size the default for legacy traffic with independent hard bounds.
     let default_bytes = (queue + batch)
-        .checked_mul(largest)
-        .ok_or(invalid("peer queue byte limit"))?;
+        .saturating_mul(wire::LEGACY_FRAME + wire::PEER_PREFIX)
+        .clamp(largest, DEFAULT_PEER_QUEUE_BYTES);
     let byte_limit = setting_range(
         "RABIA_PEER_QUEUE_BYTES",
         default_bytes,
         largest,
-        default_bytes,
+        MAX_BYTE_SETTING,
     )?;
     let mut writers = Vec::new();
     for i in 0..c.nodes.len() {
@@ -1302,7 +1551,8 @@ async fn peer_service(
                 let (s,_)=accepted?;
                 if let Ok(permit)=slots.clone().try_acquire_owned(){
                     let c=c.clone();let workers=workers.clone();let metrics=metrics.clone();
-                    tokio::spawn(async move{let _permit=permit;let _=peer_reader(c,own,s,workers,metrics).await;});
+                    let retained=retained.clone();
+                    tokio::spawn(async move{let _permit=permit;let _=peer_reader(c,own,s,workers,metrics,retained).await;});
                 }
             }
             result=dispatchers.join_next()=>{
@@ -1313,9 +1563,13 @@ async fn peer_service(
                 }
             }
             _=tick.tick()=>{
-                match tx.try_send(Input::Tick) {
-                    Ok(())|Err(mpsc::error::TrySendError::Full(_))=>{},
-                    Err(mpsc::error::TrySendError::Closed(_))=>return Err(invalid("ordering stopped")),
+                // Recovery must run even while the client router waits for
+                // a split binary group to apply its previous chunk.
+                for tx in workers.iter() {
+                    match tx.try_send(LaneWork::Tick) {
+                        Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => {},
+                        Err(mpsc::error::TrySendError::Closed(_)) => return Err(invalid("ordering stopped")),
+                    }
                 }
             }
         }
@@ -1416,6 +1670,24 @@ pub async fn serve(mut c: Cluster, own: PeerId) -> io::Result<()> {
         DEFAULT_ADMISSION_OPERATIONS,
         MAX_QUEUE,
     )?;
+    let admission_byte_limit = setting_range(
+        "RABIA_ADMISSION_BYTES",
+        DEFAULT_ADMISSION_BYTES,
+        1,
+        MAX_BYTE_SETTING,
+    )?;
+    let retained = BytePool::new(setting_range(
+        "RABIA_RETAINED_CLIENT_BYTES",
+        DEFAULT_RETAINED_BYTES,
+        binary::MAX_BATCH_BYTES + BODY_OVERHEAD,
+        MAX_BYTE_SETTING,
+    )?);
+    let retained_peer = BytePool::new(setting_range(
+        "RABIA_RETAINED_PEER_BYTES",
+        DEFAULT_RETAINED_BYTES,
+        binary::MAX_BATCH_BYTES + BODY_OVERHEAD,
+        MAX_BYTE_SETTING,
+    )?);
     let connections = setting(
         "RABIA_CLIENT_CONNECTIONS",
         DEFAULT_CLIENT_CONNECTIONS,
@@ -1445,8 +1717,11 @@ pub async fn serve(mut c: Cluster, own: PeerId) -> io::Result<()> {
     let progress = Arc::new(Progress::default());
     let (input_tx, input_rx) = mpsc::channel(queue);
     let admission = Admission {
-        input: input_tx.clone(),
+        input: input_tx,
         credits: Arc::new(Semaphore::new(operation_limit)),
+        bytes: Arc::new(Semaphore::new(admission_byte_limit)),
+        retained,
+        binary_batch_size: batch_size,
         metrics: metrics.clone(),
     };
     let (app_tx, app_rx) = mpsc::channel(app_window);
@@ -1516,6 +1791,9 @@ pub async fn serve(mut c: Cluster, own: PeerId) -> io::Result<()> {
         own,
         report,
         admission: (operation_limit, admission.credits.clone()),
+        admission_bytes: (admission_byte_limit, admission.bytes.clone()),
+        retained_client: admission.retained.clone(),
+        retained_peer: retained_peer.clone(),
     };
     worker("rabia-merge", fault_tx.clone(), move || {
         merger.run(merge_rx)
@@ -1547,11 +1825,11 @@ pub async fn serve(mut c: Cluster, own: PeerId) -> io::Result<()> {
         io_runtime("rabia-peer-io", peer_workers)?.block_on(peer_service(
             c,
             own,
-            input_tx,
             outgoing,
             peer_routes,
             peer_batch,
             metrics,
+            retained_peer,
         ))
     })?;
     Err(io::Error::other(
@@ -1586,7 +1864,47 @@ pub async fn submit(addr: SocketAddr, operation: Operation) -> io::Result<Respon
             "server overloaded before admission",
         ));
     }
+    if bytes == REPLY_UNREPRESENTABLE {
+        return Err(invalid("previous value is not a scalar u64"));
+    }
     wire::decode_response(&bytes).map_err(|_| invalid("response"))
+}
+
+/// Submit an ordered binary group in one client frame. Return one previous
+/// value per operation in the same order.
+pub async fn submit_binary(
+    addr: SocketAddr,
+    operations: &[BinaryOperation],
+) -> io::Result<Vec<BinaryResponse>> {
+    let body = wire::encode_binary_submission(operations).map_err(|_| invalid("binary request"))?;
+    timeout(Duration::from_secs(35), async {
+        let mut stream = TcpStream::connect(addr).await?;
+        stream.set_nodelay(true)?;
+        stream.write_u16(0).await?;
+        stream.write_all(BINARY_CLIENT_MAGIC).await?;
+        write_binary_frame(&mut stream, &body).await?;
+        let mut replies = Vec::with_capacity(operations.len());
+        for _ in operations {
+            let len = stream.read_u32().await? as usize;
+            if !valid_frame_length(len, 5 + binary::MAX_VALUE_BYTES) {
+                return Err(invalid("binary response length"));
+            }
+            let mut bytes = vec![0; len];
+            stream.read_exact(&mut bytes).await?;
+            if replies.is_empty() && bytes == OVERLOADED {
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "server overloaded before admission",
+                ));
+            }
+            replies.push(
+                wire::decode_binary_response(&bytes).map_err(|_| invalid("binary response"))?,
+            );
+        }
+        Ok(replies)
+    })
+    .await
+    .map_err(io::Error::other)?
 }
 
 #[cfg(test)]
@@ -1657,13 +1975,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn peer_handshake_rejects_the_64_operation_protocol() {
+    async fn peer_handshake_rejects_previous_scalar_protocol() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let cluster = Cluster::parse("1\n2\n127.0.0.1:10000 127.0.0.1:10001\n").unwrap();
         let mut older = TcpStream::connect(listener.local_addr().unwrap())
             .await
             .unwrap();
-        older.write_all(b"RB09").await.unwrap();
+        older.write_all(b"RB10").await.unwrap();
         let (mut accepted, _) = listener.accept().await.unwrap();
         let error = timeout(
             Duration::from_secs(2),
@@ -1901,11 +2219,12 @@ mod tests {
         ReplyWork::Register {
             batch,
             replies: group
-                .entries
+                .replies
                 .into_iter()
-                .map(|entry| PendingReply {
-                    reply: entry.reply,
+                .map(|reply| PendingReply {
+                    reply,
                     _credit: group.credit.clone(),
+                    applied: None,
                 })
                 .collect(),
             queued: None,
@@ -1919,6 +2238,9 @@ mod tests {
         let admission = Admission {
             input,
             credits: Arc::new(Semaphore::new(2)),
+            bytes: Arc::new(Semaphore::new(DEFAULT_ADMISSION_BYTES)),
+            retained: BytePool::new(DEFAULT_RETAINED_BYTES),
+            binary_batch_size: crate::MAX_BATCH,
             metrics: metrics.clone(),
         };
         let operations = vec![Operation::Get { key: 1 }, Operation::Get { key: 2 }];
@@ -1930,7 +2252,7 @@ mod tests {
         );
         assert!(accepted.try_recv().is_err());
         drop(admission.try_submit(operations.clone()).unwrap().unwrap());
-        let Some(Input::ClientBatch(group)) = accepted.blocking_recv() else {
+        let Some(group) = accepted.blocking_recv() else {
             panic!("expected admitted group")
         };
 
@@ -1955,6 +2277,41 @@ mod tests {
         assert_eq!(admission.credits.available_permits(), 1);
     }
 
+    #[test]
+    fn admission_byte_refusal_is_atomic_and_credit_lasts_until_all_replies_drop() {
+        let (input, mut rx) = mpsc::channel(2);
+        let metrics = Arc::new(Metrics::default());
+        let retained = BytePool::new(1024);
+        let admission = Admission {
+            input,
+            credits: Arc::new(Semaphore::new(10)),
+            bytes: Arc::new(Semaphore::new(20)),
+            retained: retained.clone(),
+            binary_batch_size: 2,
+            metrics,
+        };
+        let group = |len| ClientOperations::Binary {
+            batches: vec![retained.copy(&vec![1; len]).unwrap()],
+            count: 2,
+        };
+        assert!(admission.try_group(group(17)).unwrap().is_none());
+        assert_eq!(admission.credits.available_permits(), 10);
+        assert!(rx.try_recv().is_err());
+
+        drop(admission.try_group(group(16)).unwrap().unwrap());
+        let group = rx.try_recv().unwrap();
+        let ReplyWork::Register { mut replies, .. } = register(test_origin().batch(0), group)
+        else {
+            unreachable!()
+        };
+        replies.pop();
+        assert_eq!(admission.bytes.available_permits(), 0);
+        assert_eq!(admission.credits.available_permits(), 8);
+        drop(replies);
+        assert_eq!(admission.bytes.available_permits(), 20);
+        assert_eq!(admission.credits.available_permits(), 10);
+    }
+
     #[tokio::test]
     async fn router_flushes_across_groups_by_size_and_when_idle_by_deadline() {
         let (input, rx) = mpsc::channel(4);
@@ -1964,6 +2321,9 @@ mod tests {
         let admission = Admission {
             input,
             credits: Arc::new(Semaphore::new(crate::MAX_BATCH + 1)),
+            bytes: Arc::new(Semaphore::new(DEFAULT_ADMISSION_BYTES)),
+            retained: BytePool::new(DEFAULT_RETAINED_BYTES),
+            binary_batch_size: crate::MAX_BATCH,
             metrics: metrics.clone(),
         };
         let full: Vec<_> = (0..crate::MAX_BATCH)
@@ -2040,6 +2400,7 @@ mod tests {
         let put = Operation::Put { key: 9, value: 42 };
         let overwrite = vec![Operation::Put { key: 9, value: 99 }; crate::MAX_BATCH];
         let credits = Arc::new(Semaphore::new(3));
+        let bytes = Arc::new(Semaphore::new(3));
         let register_waiter = |batch| {
             let (tx, rx) = oneshot::channel();
             let credit = credits.clone().try_acquire_owned().unwrap();
@@ -2048,7 +2409,11 @@ mod tests {
                     batch,
                     replies: vec![PendingReply {
                         reply: tx,
-                        _credit: Arc::new(credit),
+                        _credit: Arc::new(AdmissionCredit {
+                            _operations: credit,
+                            _bytes: bytes.clone().try_acquire_owned().unwrap(),
+                        }),
+                        applied: None,
                     }],
                     queued: None,
                 })
@@ -2083,8 +2448,14 @@ mod tests {
             reply_loop(reply_rx, &metrics).unwrap_err().to_string(),
             "reply channel closed"
         );
-        assert_eq!(retry_rx.blocking_recv().unwrap(), Response::Value(Some(99)));
-        assert_eq!(read_rx.blocking_recv().unwrap(), Response::Value(Some(42)));
+        assert_eq!(
+            retry_rx.blocking_recv().unwrap().scalar(),
+            Some(Response::Value(Some(99)))
+        );
+        assert_eq!(
+            read_rx.blocking_recv().unwrap().scalar(),
+            Some(Response::Value(Some(42)))
+        );
         assert_eq!(credits.available_permits(), 3);
     }
 }

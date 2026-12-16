@@ -1,0 +1,169 @@
+#!/usr/bin/env python3
+"""Exercise RB11 and RC01 across three actual replicas."""
+import os
+from pathlib import Path
+import signal
+import socket
+import struct
+import subprocess
+from contextlib import ExitStack
+import tempfile
+import time
+
+from persistent_smoke import SERVER, receive, req, result
+
+MAX_BODY = 1_572_864
+OVERLOAD = object()
+
+
+def u32(n):
+    return struct.pack(">I", n)
+
+
+def field(data):
+    return u32(len(data)) + data
+
+
+def put(key, value):
+    return b"\x01" + field(key) + field(value)
+
+
+def get(key):
+    return b"\x00" + field(key)
+
+
+def delete(key):
+    return b"\x02" + field(key)
+
+
+def reply(stream):
+    size = struct.unpack(">I", receive(stream, 4))[0]
+    body = receive(stream, size)
+    if body == b"\x00":
+        return None
+    if body == b"\x03":
+        return OVERLOAD
+    assert body[0] == 1 and body[1:5] == u32(len(body) - 5)
+    return body[5:]
+
+
+def group(stream, *operations):
+    body = bytes([len(operations)]) + b"".join(operations)
+    stream.sendall(u32(len(body)) + body)
+    first = reply(stream)
+    if first == OVERLOAD:
+        return OVERLOAD
+    return [first, *(reply(stream) for _ in operations[1:])]
+
+
+def exercise(folder):
+    with ExitStack() as stack:
+        holders = [stack.enter_context(socket.socket()) for _ in range(6)]
+        for sock in holders:
+            sock.bind(("127.0.0.1", 0))
+        ports = [sock.getsockname()[1] for sock in holders]
+
+    config = folder / "cluster.conf"
+    config.write_text("114011\n42\n" + "".join(
+        f"127.0.0.1:{ports[2*i]} 127.0.0.1:{ports[2*i+1]}\n" for i in range(3)
+    ))
+    env = dict(
+        os.environ,
+        RABIA_PIPELINE_LANES="4",
+        RABIA_CONSENSUS_WORKERS="2",
+        RABIA_CONSENSUS_BATCH="2",
+        RABIA_PEER_BATCH="8",
+        RABIA_PEER_QUEUE_BYTES="1600000",
+        RABIA_ADMISSION_BYTES=str(MAX_BODY + 3),
+        RABIA_RECOVERY_INTERVAL_MS="100",
+    )
+    procs = []
+    paused = None
+
+    def connect(node, binary=True):
+        end = time.monotonic() + 10
+        while True:
+            try:
+                sock = socket.create_connection(("127.0.0.1", ports[2*node+1]), timeout=1)
+                sock.settimeout(25)
+                if binary:
+                    sock.sendall(b"\x00\x00RC01")
+                return sock
+            except ConnectionRefusedError:
+                if time.monotonic() > end or any(proc.poll() is not None for proc in procs):
+                    raise
+                time.sleep(0.05)
+
+    with ExitStack() as stack:
+        paths = [folder / f"node{i}.log" for i in range(3)]
+        logs = [stack.enter_context(p.open("w")) for p in paths]
+        try:
+            for i, log in enumerate(logs):
+                procs.append(subprocess.Popen([SERVER, config, str(i)], env=env, stdout=log, stderr=log))
+            with connect(0) as a, connect(1) as b, connect(2) as c:
+                key = b"\x00\xff\xc0\x00\x07"
+                large = bytes(range(256)) * 600
+                # Both the operation-count target and the byte target split these
+                # related operations; application order must survive lane routing.
+                assert group(a, put(key, b""), put(key, large), put(key, large + b"x"), get(key)) == [
+                    None, b"", large, large + b"x"
+                ]
+                assert group(b, get(key), delete(key), get(key)) == [large + b"x", large + b"x", None]
+
+                scalar_key = u32(17)
+                with connect(1, binary=False) as legacy:
+                    legacy.sendall(req(101, 1, 1, 17, 258))
+                    assert result(legacy) is None
+                    assert group(c, get(scalar_key)) == [struct.pack(">Q", 258)]
+                    assert group(c, put(scalar_key, b"binary")) == [struct.pack(">Q", 258)]
+                    legacy.sendall(req(101, 2, 0, 17))
+                    assert receive(legacy, 3) == b"\x00\x01\x04"
+
+                largest = b"z" * (MAX_BODY - 11)
+                assert group(a, put(b"", largest)) == [None]
+                # One more byte fits the wire body but exceeds the live
+                # admission budget after including the four-byte prefix.
+                assert group(a, put(b"", largest + b"x")) == OVERLOAD
+                assert group(c, get(b"")) == [largest]
+
+                with connect(0) as malformed:
+                    bad = b"\x02" + put(b"bad-prefix", b"would change state") + b"\x01" + u32(MAX_BODY + 1)
+                    malformed.sendall(u32(len(bad)) + bad)
+                    assert malformed.recv(1) == b""
+                assert group(b, get(b"bad-prefix")) == [None]
+                with connect(1) as malformed:
+                    malformed.sendall(u32(MAX_BODY + 1))
+                    assert malformed.recv(1) == b""
+
+                procs[2].send_signal(signal.SIGSTOP)
+                paused = procs[2]
+                value = large * 7
+                for i in range(5):
+                    assert group(a, put(b"recovered-" + bytes([i]), value + bytes([i]))) == [None]
+                paused.send_signal(signal.SIGCONT)
+                paused = None
+                for i in range(5):
+                    assert group(c, get(b"recovered-" + bytes([i]))) == [value + bytes([i])]
+                assert all(proc.poll() is None for proc in procs)
+            print("PASS: binary bounds, ordered split batches, legacy interop, overload, and replica catch-up")
+        except BaseException:
+            for path in paths:
+                print(path.name, path.read_text(errors="replace")[-4000:])
+            raise
+        finally:
+            if paused is not None:
+                paused.send_signal(signal.SIGCONT)
+            for proc in procs:
+                if proc.poll() is None:
+                    proc.terminate()
+            for proc in procs:
+                try:
+                    proc.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait()
+
+
+if __name__ == "__main__":
+    with tempfile.TemporaryDirectory() as directory:
+        exercise(Path(directory))

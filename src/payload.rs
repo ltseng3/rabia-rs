@@ -75,7 +75,7 @@ impl SharedPayload {
     }
 
     pub fn share(&self) -> (r: Self)
-        ensures r.view() == self.view()
+        ensures r == *self, r.view() == self.view()
     {
         Self { inner: self.inner.clone() }
     }
@@ -110,6 +110,35 @@ pub fn valid_frame_length(length: usize, limit: usize) -> (r: bool)
 }
 
 } // verus!
+
+impl SharedPayload {
+    #[allow(dead_code)] // Standalone proof entry points omit the runtime.
+    pub(crate) fn upgrade(owner: &std::sync::Weak<Payload>) -> Option<Self> {
+        owner.upgrade().map(|inner| Self { inner })
+    }
+
+    #[allow(dead_code)] // Standalone proof entry points omit the runtime.
+    pub(crate) fn capacity(&self) -> usize {
+        self.inner.bytes.capacity()
+    }
+
+    #[allow(dead_code)] // Standalone proof entry points omit the runtime.
+    pub(crate) fn weak(&self) -> std::sync::Weak<Payload> {
+        Arc::downgrade(&self.inner)
+    }
+}
+
+impl Clone for SharedPayload {
+    fn clone(&self) -> Self {
+        self.share()
+    }
+}
+impl PartialEq for SharedPayload {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.inner, &other.inner) || self.exact_eq(other)
+    }
+}
+impl Eq for SharedPayload {}
 
 #[cfg(test)]
 mod tests {

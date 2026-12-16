@@ -87,7 +87,7 @@ jobs:
         run: |
           set -o pipefail
           mkdir -p evidence/executable-rules
-          sha256sum src/rules.rs | tee evidence/executable-rules/source.sha256
+          sha256sum src/rules.rs src/payload.rs | tee evidence/executable-rules/source.sha256
           "$VERUS_BIN" --no-cheating --crate-type=lib src/rules.rs 2>&1 | tee evidence/executable-rules/verification.log
       - name: Verify shared executable sender row
         shell: bash

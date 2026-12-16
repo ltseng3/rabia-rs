@@ -40,7 +40,7 @@ pub fn first_request_of(c:&Command)->(r:Option<Request>)
     request_from_fields(c.client,c.sequence,c.operation,c.key,c.value)
 }
 pub open spec fn singleton(c:Command)->bool {
-    c.tail.view().len()==0
+    c.tail.view().len()==0 && c.tail.binary_view().is_none()
 }
 pub open spec fn request_spec(c:Command)->Option<Request> {
     if singleton(c) {first_request_spec(c)} else {None}
@@ -49,7 +49,7 @@ pub open spec fn request_spec(c:Command)->Option<Request> {
 pub fn request_ref(c:&Command)->(r:Option<Request>)
     ensures r==request_spec(*c)
 {
-    if !c.tail.as_slice().is_empty() {return None;}
+    if !c.tail.as_slice().is_empty() || c.tail.binary().is_some() {return None;}
     first_request_of(c)
 }
 pub fn request_of(c:Command)->(r:Option<Request>)

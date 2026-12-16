@@ -10,6 +10,7 @@ use crate::{
     Command, Config, Effect as CoreEffect, Envelope, MAX_BATCH, Message, PeerId, Phase, Replica,
     Slot, Status, Value,
 };
+use crate::{payload::fits_bytes, wire};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Bound::{Excluded, Included, Unbounded};
 use std::time::{Duration, Instant};
@@ -134,8 +135,10 @@ struct RetryCursor {
 }
 
 const RETRY_BATCHES_PER_TICK: usize = 32;
-// Separate from active deferred work: at most ~1.3 MiB of inline messages/lane.
+// Speculative traffic cannot consume the whole retained peer pool on one lane.
 const FUTURE_CONSENSUS_LIMIT: usize = 256;
+const FUTURE_CONSENSUS_BYTES: usize = 4 * 1024 * 1024;
+const CATCH_UP_PAGE_BYTES: usize = 4 * 1024 * 1024;
 
 pub(crate) fn sample_slot(global: u64) -> bool {
     // Spread the sample across lanes even when the lane count is a power of two.
@@ -186,6 +189,7 @@ pub(crate) struct Orderer {
     deferred: Vec<(PeerId, Slot, Message)>,
     future_consensus: BTreeMap<u64, Vec<(PeerId, Message)>>,
     future_consensus_len: usize,
+    future_consensus_bytes: usize,
     future: SparseDecisions,
     recovery_peer: u16,
     failed: bool,
@@ -216,6 +220,7 @@ pub struct Stats {
     pub learned: u64,
     pub future_buffered: u64,
     pub future_consensus_buffered: u64,
+    pub future_consensus_bytes: u64,
     pub future_consensus_received: u64,
     pub future_consensus_retained: u64,
     pub future_consensus_duplicates: u64,
@@ -301,6 +306,7 @@ impl Orderer {
         Stats {
             future_buffered: self.future.len() as u64,
             future_consensus_buffered: self.future_consensus_len as u64,
+            future_consensus_bytes: self.future_consensus_bytes as u64,
             pending_batches: self.pending.len() as u64,
             staged_batches: self.spreader.as_ref().map_or(0, |s| s.staged.len() as u64),
             ..self.stats
@@ -333,6 +339,7 @@ impl Orderer {
             deferred: Vec::new(),
             future_consensus: BTreeMap::new(),
             future_consensus_len: 0,
+            future_consensus_bytes: 0,
             future: SparseDecisions::new(limits.max_log as u64),
             recovery_peer: (id.0 + 1) % config.replicas(),
             failed: false,
@@ -431,7 +438,9 @@ impl Orderer {
         }
         self.stats.batch_decodes = self.stats.batch_decodes.saturating_add(1);
         let decoded = DecodedBatch::decode(c).ok_or(Error::InvalidCommand)?;
-        if self.ordered.is_none() && decoded.as_slice().iter().any(|r| r.id != key.incarnation) {
+        if self.ordered.is_some() && matches!(decoded, DecodedBatch::Binary(_))
+            || self.ordered.is_none() && decoded.as_slice().iter().any(|r| r.id != key.incarnation)
+        {
             return Err(Error::InvalidCommand);
         }
         Ok(decoded)
@@ -470,7 +479,7 @@ impl Orderer {
     }
 
     fn remember_validated(&mut self, c: Command, decoded: DecodedBatch) -> Result<(), Error> {
-        if decoded.as_slice().is_empty() {
+        if decoded.is_empty() {
             return Ok(());
         }
         let key = self.batch_key(&c);
@@ -508,7 +517,7 @@ impl Orderer {
 
     fn stage_payload(&mut self, command: Command, from_proposal: bool) -> Result<(), Error> {
         let decoded = self.validate(&command)?;
-        if decoded.as_slice().is_empty() {
+        if decoded.is_empty() {
             return if from_proposal {
                 Ok(())
             } else {
@@ -804,9 +813,15 @@ impl Orderer {
                     PeerMessage::CatchUp { from } => {
                         // Bounded page; requester continues on ticks.
                         if let Ok(start) = usize::try_from(from.0) {
+                            let mut bytes = 0;
                             for (i, value) in
                                 self.log.as_slice().iter().enumerate().skip(start).take(256)
                             {
+                                let length = wire::decision_len(value) + wire::PEER_PREFIX;
+                                if !fits_bytes(bytes, length, CATCH_UP_PAGE_BYTES) {
+                                    break;
+                                }
+                                bytes += length;
                                 self.stats.catchup_decisions =
                                     self.stats.catchup_decisions.saturating_add(1);
                                 out.push(OrderEffect::Send(
@@ -878,10 +893,12 @@ impl Orderer {
                 self.stats.future_consensus_duplicates.saturating_add(1);
             return Ok(());
         }
+        let charge = wire::consensus_len(&message) + wire::PEER_PREFIX;
         // A saturated speculative buffer must not fail the active lane.
         // The existing replay/catch-up protocol repairs explicitly counted loss.
         if slot.0 >= self.limits.max_log as u64
             || self.future_consensus_len >= FUTURE_CONSENSUS_LIMIT.min(self.limits.max_deferred)
+            || !fits_bytes(self.future_consensus_bytes, charge, FUTURE_CONSENSUS_BYTES)
         {
             self.stats.future_consensus_dropped =
                 self.stats.future_consensus_dropped.saturating_add(1);
@@ -906,6 +923,7 @@ impl Orderer {
             .or_default()
             .push((sender, message));
         self.future_consensus_len += 1;
+        self.future_consensus_bytes += charge;
         self.stats.future_consensus_retained =
             self.stats.future_consensus_retained.saturating_add(1);
         Ok(())
@@ -914,6 +932,10 @@ impl Orderer {
     fn take_future_consensus(&mut self, slot: Slot) -> Vec<(PeerId, Message)> {
         let messages = self.future_consensus.remove(&slot.0).unwrap_or_default();
         self.future_consensus_len -= messages.len();
+        self.future_consensus_bytes -= messages
+            .iter()
+            .map(|(_, message)| wire::consensus_len(message) + wire::PEER_PREFIX)
+            .sum::<usize>();
         messages
     }
 
@@ -1096,7 +1118,7 @@ impl Orderer {
         if let Value::Command(c) = &value {
             self.remember_validated(c.clone(), decoded.clone())?;
         }
-        if requests.is_empty() {
+        if decoded.is_empty() {
             self.stats.empty = self.stats.empty.saturating_add(1);
             if matches!(value, Value::Command(_)) {
                 self.stats.idle = self.stats.idle.saturating_add(1);
@@ -1106,7 +1128,7 @@ impl Orderer {
             self.stats.batch_entries = self
                 .stats
                 .batch_entries
-                .saturating_add(requests.len() as u64);
+                .saturating_add(decoded.len() as u64);
         }
         if !self.log.append(slot.0, value.clone()) {
             return Err(Error::ConflictingDecision);
@@ -1138,15 +1160,13 @@ impl Orderer {
                 });
             }
         } else if let Value::Command(c) = &value
-            && !requests.is_empty()
+            && !decoded.is_empty()
         {
             let key = BatchId::of(c);
             let known = self.known.get_mut(&key).ok_or(Error::ConflictingOrder)?;
             if !known.installed {
-                self.stats.new_requests = self
-                    .stats
-                    .new_requests
-                    .saturating_add(requests.len() as u64);
+                self.stats.new_requests =
+                    self.stats.new_requests.saturating_add(decoded.len() as u64);
                 known.installed = true;
             }
             self.pending.remove(&key);
@@ -2078,6 +2098,80 @@ mod recovery_tests {
             assert_eq!(o.stats().future_consensus_buffered, 0);
             assert_eq!(o.stats().future_consensus_replayed, 6);
             assert_eq!(o.stats().catchup_requests, 0);
+        }
+    }
+
+    #[test]
+    fn binary_future_consensus_and_catchup_are_byte_bounded() {
+        use crate::payload::SharedPayload;
+        use crate::request::BinaryOperation;
+
+        let mut orderer =
+            Orderer::new_stateless(Config::new(3).unwrap(), PeerId(0), 7, Limits::default())
+                .unwrap();
+        orderer.set_window(0, 0);
+        let operations = [BinaryOperation::Put {
+            key: vec![255, 0],
+            value: vec![128; 1_400_000],
+        }];
+        let bytes = wire::encode_binary_submission(&operations).unwrap();
+        let body = SharedPayload::from_vec(bytes, crate::binary::MAX_BATCH_BYTES).unwrap();
+        let command = |slot| {
+            batch::build_binary(
+                body.share(),
+                BatchId {
+                    proxy: 1,
+                    sequence: slot,
+                    incarnation: RequestId {
+                        client: 12,
+                        sequence: 34,
+                    },
+                },
+            )
+        };
+
+        for i in 0..3 {
+            remote(
+                &mut orderer,
+                1,
+                PeerMessage::Consensus {
+                    slot: Slot(i),
+                    message: Message::Proposal(command(i)),
+                },
+            );
+        }
+        let stats = orderer.stats();
+        let frame = wire::consensus_len(&Message::Proposal(command(0))) + wire::PEER_PREFIX;
+        assert_eq!(stats.future_consensus_dropped, 1);
+        assert_eq!(stats.future_consensus_buffered, 2);
+        assert_eq!(stats.future_consensus_bytes, (2 * frame) as u64);
+        assert_eq!(orderer.take_future_consensus(Slot(0)).len(), 1);
+        assert_eq!(orderer.stats().future_consensus_bytes, frame as u64);
+
+        orderer.set_window(4, 0);
+        for i in 0..3 {
+            remote(
+                &mut orderer,
+                1,
+                PeerMessage::Decision {
+                    slot: Slot(i),
+                    value: Value::Command(command(i)),
+                },
+            );
+        }
+        assert_eq!(orderer.stats().future_consensus_bytes, 0);
+        for (from, expected) in [(0, vec![0, 1]), (2, vec![2])] {
+            let effects = remote(&mut orderer, 1, PeerMessage::CatchUp { from: Slot(from) });
+            let slots: Vec<_> = effects
+                .iter()
+                .filter_map(|effect| match effect {
+                    OrderEffect::Send(PeerId(1), PeerMessage::Decision { slot, .. }) => {
+                        Some(slot.0)
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(slots, expected);
         }
     }
 

@@ -6,6 +6,7 @@ on:
       - 'tests/**'
       - 'Cargo.*'
       - 'checks/tcp_smoke.py'
+      - 'checks/binary_smoke.py'
       - 'checks/persistent_smoke.py'
       - 'checks/pipeline_smoke.py'
       - 'checks/recovery_smoke.py'
@@ -60,6 +61,7 @@ jobs:
         run: |
           cargo build --locked --bins
           python3 checks/tcp_smoke.py
+          python3 checks/binary_smoke.py
           python3 checks/persistent_smoke.py
           RABIA_PIPELINE_LANES=4 RABIA_CONSENSUS_WORKERS=2 python3 checks/persistent_smoke.py
           RABIA_PIPELINE_LANES=64 RABIA_CONSENSUS_WORKERS=4 RABIA_CONSENSUS_BATCH=64 python3 checks/persistent_smoke.py

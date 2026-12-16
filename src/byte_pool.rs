@@ -1,0 +1,153 @@
+//! Capacity reservations for immutable binary bodies, including retained history.
+use crate::payload::{Payload, SharedPayload, fits_bytes};
+use std::{
+    collections::{HashMap, hash_map::RandomState},
+    hash::BuildHasher,
+    sync::{Arc, Mutex, Weak},
+};
+
+/// Charge the body capacity plus a fixed allowance for ownership and tracking.
+pub(crate) const BODY_OVERHEAD: usize = 192;
+
+pub(crate) struct BytePool {
+    limit: usize,
+    state: Mutex<State>,
+    hash: RandomState,
+}
+
+#[derive(Default)]
+struct State {
+    charged: usize,
+    live: HashMap<u64, Vec<Tracked>>,
+}
+
+struct Tracked {
+    owner: Weak<Payload>,
+    charge: usize,
+}
+
+impl State {
+    fn matching(&self, hash: u64, bytes: &[u8]) -> Option<SharedPayload> {
+        self.live.get(&hash)?.iter().find_map(|entry| {
+            let owner = SharedPayload::upgrade(&entry.owner)?;
+            (owner.as_slice() == bytes).then_some(owner)
+        })
+    }
+
+    fn collect(&mut self) {
+        let mut released = 0;
+        self.live.retain(|_, bucket| {
+            bucket.retain(|entry| {
+                if entry.owner.strong_count() == 0 {
+                    released += entry.charge;
+                    false
+                } else {
+                    true
+                }
+            });
+            !bucket.is_empty()
+        });
+        self.charged -= released;
+    }
+}
+
+impl BytePool {
+    pub(crate) fn new(limit: usize) -> Arc<Self> {
+        Arc::new(Self {
+            limit,
+            state: Mutex::new(State::default()),
+            hash: RandomState::new(),
+        })
+    }
+
+    /// Includes reservations and completed bodies awaiting collection.
+    pub(crate) fn charged(&self) -> usize {
+        self.state.lock().unwrap().charged
+    }
+
+    pub(crate) fn reserve(self: &Arc<Self>, capacity: usize) -> Option<Reservation> {
+        let charge = capacity.checked_add(BODY_OVERHEAD)?;
+        let mut state = self.state.lock().unwrap();
+        if !fits_bytes(state.charged, charge, self.limit) {
+            state.collect();
+        }
+        if !fits_bytes(state.charged, charge, self.limit) {
+            return None;
+        }
+        state.charged += charge;
+        Some(Reservation {
+            pool: self.clone(),
+            charge,
+        })
+    }
+
+    pub(crate) fn copy(self: &Arc<Self>, bytes: &[u8]) -> Option<SharedPayload> {
+        let hash = self.hash.hash_one(bytes);
+        if let Some(owner) = self.state.lock().unwrap().matching(hash, bytes) {
+            return Some(owner);
+        }
+        self.reserve(bytes.len())?
+            .publish_hashed(bytes.to_vec().into_boxed_slice().into_vec(), hash)
+    }
+}
+
+pub(crate) struct Reservation {
+    pool: Arc<BytePool>,
+    charge: usize,
+}
+
+impl Reservation {
+    pub(crate) fn publish(self, bytes: Vec<u8>) -> Option<SharedPayload> {
+        let hash = self.pool.hash.hash_one(bytes.as_slice());
+        self.publish_hashed(bytes, hash)
+    }
+
+    fn publish_hashed(mut self, bytes: Vec<u8>, hash: u64) -> Option<SharedPayload> {
+        if bytes.capacity() > self.charge - BODY_OVERHEAD {
+            return None;
+        }
+        let mut state = self.pool.state.lock().unwrap();
+        if let Some(owner) = state.matching(hash, &bytes) {
+            state.charged -= self.charge;
+            self.charge = 0;
+            return Some(owner);
+        }
+        let owner = SharedPayload::from_vec(bytes, self.charge - BODY_OVERHEAD)?;
+        state.live.entry(hash).or_default().push(Tracked {
+            owner: owner.weak(),
+            charge: self.charge,
+        });
+        self.charge = 0;
+        Some(owner)
+    }
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        if self.charge != 0 {
+            self.pool.state.lock().unwrap().charged -= self.charge;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reservation_follows_last_body_owner_and_reclaims_canceled_input() {
+        let pool = BytePool::new(BODY_OVERHEAD + 32);
+        let reservation = pool.reserve(32).unwrap();
+        assert!(pool.reserve(0).is_none());
+        drop(reservation);
+        let body = pool.copy(&[7; 32]).unwrap();
+        let retained = body.share();
+        drop(body);
+        assert!(pool.reserve(1).is_none());
+        let retransmitted = pool.copy(&[7; 32]).unwrap();
+        assert!(pool.copy(&[8; 32]).is_none());
+        drop(retained);
+        drop(retransmitted);
+        assert!(pool.copy(&[8; 32]).is_some());
+    }
+}

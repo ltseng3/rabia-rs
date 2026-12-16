@@ -1,5 +1,9 @@
 //! Shared executable round-2 rule. Verus checks this exact source; Cargo
 //! compiles its erased Rust body. No separate algorithm is used in tests.
+#[path = "payload.rs"]
+pub mod payload;
+
+pub use payload::SharedPayload;
 use std::sync::Arc;
 use vstd::prelude::*;
 
@@ -21,35 +25,58 @@ pub struct BatchItem {
 /// Construction takes ownership and rejects more than MAX_BATCH_TAIL entries.
 #[derive(Debug)]
 pub struct Tail {
-    inner: Option<Arc<Vec<BatchItem>>>,
+    inner: TailKind,
 }
+
+#[derive(Debug)]
+enum TailKind {
+    Empty,
+    Scalar(Arc<Vec<BatchItem>>),
+    Binary(SharedPayload),
+}
+
 impl Tail {
     pub closed spec fn view(&self) -> Seq<BatchItem> {
-        match self.inner { Some(v)=>(*v)@, None=>Seq::empty() }
+        match self.inner { TailKind::Scalar(v)=>(*v)@, _=>Seq::empty() }
     }
+    pub closed spec fn binary_view(&self) -> Option<Seq<u8>> {
+        match self.inner { TailKind::Binary(b)=>Some(b.view()), _=>None }
+    }
+    pub(crate) fn binary(&self) -> (r:Option<&SharedPayload>)
+        ensures match r { Some(b)=>self.binary_view()==Some(b.view()), None=>self.binary_view().is_none() }
+    {
+        match &self.inner { TailKind::Binary(b)=>Some(b), _=>None }
+    }
+    pub(crate) fn from_binary(bytes: SharedPayload) -> (r: Self)
+        ensures r.view().len()==0, r.binary_view()==Some(bytes.view())
+    { Self {inner:TailKind::Binary(bytes)} }
     pub fn empty() -> (r:Self)
-        ensures r.view().len()==0
-    { Self {inner:None} }
+        ensures r.view().len()==0, r.binary_view().is_none()
+    { Self {inner:TailKind::Empty} }
     pub fn from_vec(items:Vec<BatchItem>) -> (r:Option<Self>)
         ensures match r {
-            Some(t)=>t.view()==items@ && items@.len()<=MAX_BATCH_TAIL,
+            Some(t)=>t.view()==items@ && t.binary_view().is_none() && items@.len()<=MAX_BATCH_TAIL,
             None=>items@.len()>MAX_BATCH_TAIL,
         }
     {
         if items.len()>MAX_BATCH_TAIL {return None;}
         if items.is_empty() { return Some(Self::empty()); }
-        Some(Self{inner:Some(Arc::new(items))})
+        Some(Self{inner:TailKind::Scalar(Arc::new(items))})
     }
     pub fn as_slice(&self) -> (r:&[BatchItem])
         ensures r@==self.view()
     {
-        match &self.inner {Some(v)=>v.as_slice(),None=>&[]}
+        match &self.inner {TailKind::Scalar(v)=>v.as_slice(),_=>&[]}
     }
     pub fn share(&self) -> (r:Self)
         ensures r==*self
     {
-        if let Some(v)=&self.inner {return Self {inner:Some(v.clone())};}
-        Self {inner:None}
+        let inner=match &self.inner {
+            TailKind::Empty=>TailKind::Empty,
+            TailKind::Scalar(v)=>TailKind::Scalar(v.clone()),
+            TailKind::Binary(v)=>TailKind::Binary(v.share()),
+        };
+        Self {inner}
     }
 }
 
@@ -77,6 +104,7 @@ pub struct CommandModel {
     pub key:u32,
     pub value:u64,
     pub tail:Seq<BatchItem>,
+    pub binary:Option<Seq<u8>>,
 }
 #[allow(dead_code)] // Logical model used only by erased specifications.
 pub enum ValueModel { Empty, Command(CommandModel) }
@@ -288,8 +316,14 @@ fn item_eq(x:BatchItem,y:BatchItem)->(r:bool)
         && x.operation==y.operation && x.key==y.key && x.value==y.value
 }
 fn tail_eq(a:&Tail,b:&Tail)->(r:bool)
-    ensures r==(a.view()==b.view())
+    ensures r==(a.view()==b.view() && a.binary_view()==b.binary_view())
 {
+    let same_binary=match (a.binary(),b.binary()) {
+        (Some(x),Some(y))=>x.exact_eq(y),
+        (None,None)=>true,
+        _=>false,
+    };
+    if !same_binary {return false;}
     let left=a.as_slice();
     let right=b.as_slice();
     if left.len()!=right.len() {return false;}
@@ -314,7 +348,7 @@ impl ExactEq for Command {
     open spec fn model(&self) -> CommandModel {
         CommandModel{client:self.client,sequence:self.sequence,
             proxy_sequence:self.proxy_sequence,proxy:self.proxy,
-            operation:self.operation,key:self.key,value:self.value,tail:self.tail.view()}
+            operation:self.operation,key:self.key,value:self.value,tail:self.tail.view(),binary:self.tail.binary_view()}
     }
     fn exact_eq(&self,other:&Self) -> (r:bool) {
         self.client==other.client && self.sequence==other.sequence

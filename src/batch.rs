@@ -1,8 +1,10 @@
 //! Bounded immutable dynamically allocated batches. The proxy assigns one ordering key
 //! to the entire batch. Every replica proposes the exact same batch bytes.
 use crate::batch_apply::OrderedMachine;
+use crate::binary::{self, BINARY_COMMAND};
 use crate::kv::{Operation, Request, RequestId, Response};
 use crate::ledger::{batch_item_from, command_from, request_from_fields};
+use crate::payload::SharedPayload;
 use crate::{Command, MAX_BATCH, PeerId, Tail, Value};
 use std::sync::Arc;
 
@@ -53,6 +55,19 @@ pub(crate) fn build_submission(
     )
 }
 
+pub(crate) fn build_binary(body: SharedPayload, id: BatchId) -> Command {
+    Command {
+        client: id.incarnation.client,
+        sequence: id.incarnation.sequence,
+        proxy_sequence: id.sequence,
+        proxy: id.proxy,
+        operation: BINARY_COMMAND,
+        key: 0,
+        value: 0,
+        tail: Tail::from_binary(body),
+    }
+}
+
 fn build_requests(
     mut requests: impl ExactSizeIterator<Item = Request>,
     proxy: PeerId,
@@ -86,6 +101,9 @@ pub(crate) fn validate_tail(c: &Command) -> Option<()> {
 }
 
 fn requests_ref(c: &Command) -> Option<Vec<Request>> {
+    if c.tail.binary().is_some() {
+        return None;
+    }
     let head = request_from_fields(c.client, c.sequence, c.operation, c.key, c.value)?;
     let mut out = Vec::with_capacity(len(c));
     out.push(head);
@@ -99,21 +117,50 @@ pub fn requests(c: Command) -> Option<Vec<Request>> {
     requests_ref(&c)
 }
 pub fn len(c: &Command) -> usize {
-    1 + c.tail.as_slice().len()
+    c.tail.binary().map_or_else(
+        || 1 + c.tail.as_slice().len(),
+        |body| body.as_slice().first().copied().unwrap_or_default() as usize,
+    )
 }
 
 /// Local projection of a validated command, shared only while work is live.
 /// Empty slots carry no allocation.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub(crate) struct DecodedBatch(Option<Arc<Vec<Request>>>);
+pub(crate) enum DecodedBatch {
+    #[default]
+    Empty,
+    Scalar(Arc<Vec<Request>>),
+    Binary(SharedPayload),
+}
 
 impl DecodedBatch {
     pub(crate) fn decode(command: &Command) -> Option<Self> {
-        requests_ref(command).map(|requests| Self(Some(Arc::new(requests))))
+        if let Some(body) = command.tail.binary() {
+            if command.operation != BINARY_COMMAND || command.key != 0 || command.value != 0 {
+                return None;
+            }
+            binary::validate(body.as_slice(), MAX_BATCH).ok()?;
+            return Some(Self::Binary(body.share()));
+        }
+        requests_ref(command).map(|requests| Self::Scalar(Arc::new(requests)))
     }
 
     pub(crate) fn as_slice(&self) -> &[Request] {
-        self.0.as_deref().map_or(&[], Vec::as_slice)
+        match self {
+            Self::Scalar(requests) => requests,
+            Self::Empty | Self::Binary(_) => &[],
+        }
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        match self {
+            Self::Binary(body) => body.as_slice()[0] as usize,
+            _ => self.as_slice().len(),
+        }
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.len() == 0
     }
 }
 

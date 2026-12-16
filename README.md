@@ -6,7 +6,108 @@ For a distributed run, follow the [CloudLab guide](docs/cloudlab.md). After coll
 
 V8 raised the consensus batch cap to 64 and used peer protocol RB06. The [batching comparison](docs/cloudlab.md#compare-consensus-batches-of-32-and-64) pairs batches of 32 and 64 at each supported test lane count on the same build.
 
-## V15b.2 — dynamic scalar command candidate (not a release)
+## V15b.4 — binary KV, RB11, and byte limits
+
+This candidate builds on V15b.3 (`a401803bba64bc205e41a4f62dd9c6958341f4c0`).
+The TCP service accepts arbitrary byte strings for Get, Put and Delete,
+including empty keys, empty values, NULs and non-UTF-8 bytes. Put and Delete
+return the previous value. Absence and a present empty value have distinct
+encodings. Use the Rust `runtime::submit_binary` API with
+`request::BinaryOperation`, or use hexadecimal arguments at the CLI.
+
+```sh
+cargo run --locked --bin rabia-cli -- 127.0.0.1:8001 put-hex 00ff 8000fe
+cargo run --locked --bin rabia-cli -- 127.0.0.1:8001 get-hex 00ff
+cargo run --locked --bin rabia-cli -- 127.0.0.1:8001 delete-hex 00ff
+```
+
+A present value prints as lowercase hex, including a blank line for an empty
+value. The CLI prints `none` for absence. Legacy clients can still use
+decimal arguments and their original client wire formats. A scalar key is its
+four big-endian bytes and a scalar value is its eight big-endian bytes. Both
+client formats access the same keys. If a scalar operation returns a previous
+value of any other length, its reply is `04` and the Rust scalar client
+reports an error. A Put or Delete with that reply has already applied. The
+standalone explicit-request-ID Engine and Ledger retain the scalar API.
+
+### Wire format
+
+All integers are unsigned and big-endian. Upgrade every peer to RB11 and start
+a fresh cluster. The handshake rejects RB10 before reading its remaining fields.
+
+| Format | Encoding and hard bounds |
+| --- | --- |
+| Legacy client | Original nonzero `u16` frame length and scalar request, group and response tags. A scalar reply can also be `04` as described above. |
+| Binary client | `00 00 52 43 30 31` (`u16(0)` followed by `RC01`) once per connection. Then each request and reply uses a nonzero `u32` body length. |
+| Binary request body | `u8 count` followed by 1–64 operations. Each operation starts with `u8 tag` (0 Get, 1 Put, 2 Delete), `u32 key_len` and the key. Put adds `u32 value_len` and the value. The body cap is 1,572,864 bytes. Each key and value is capped at 1,572,854 bytes, subject to the combined body cap. |
+| Binary reply body | `00` for absence or `01 + u32 len + bytes` for a present previous value. The origin sends one reply per operation in request order. The single group reply `03` means pre-admission overload. |
+| RB11 peer | A nonzero `u32` body length with a 1,572,922-byte cap. The existing message tags and 39-byte command head are retained. Command operation tag `03` with zero scalar key and value identifies a binary body in place of the scalar count and tail. Its body format matches the binary client body and accepts 1–128 operations. Requests, proposals, states, known votes and decisions all use this codec. |
+
+The readers reject excessive frame sizes before allocating a body-sized buffer.
+The binary parser requires valid tags, exact lengths, an in-range count and
+complete consumption before the request reaches the router or peer consensus
+code. The peer decoder checks lengths before copying binary data into retained
+storage. A rejected client group admits zero operations.
+
+### Resource accounting and execution
+
+| Area | Enforcement |
+| --- | --- |
+| Admission | The router acquires both `RABIA_ADMISSION_OPERATIONS` (default 32,768) and `RABIA_ADMISSION_BYTES` (default 32 MiB) for a whole group. Scalar operations each cost 42 bytes, the size of the larger legacy request including its prefix. Binary groups cost the sum of the final batch body lengths plus four bytes per batch. Both credits survive queue removal and client disconnect until application delivers or disposes of all the group's replies. Queue, operation or byte refusal sends overload. |
+| Batch formation | The configured `RABIA_CONSENSUS_BATCH` count applies to both formats. Binary groups split at operation boundaries against a 256 KiB target, with a singleton allowed up to the hard body cap. The origin waits for the preceding chunk to apply before admitting the next chunk, so a lane change cannot reorder operations within the group. The group has one admission outcome and can span multiple consensus slots. Other clients can interleave between chunks. The router can hold other local submissions behind a split group. Recovery ticks go directly from peer I/O to lane workers during this wait. |
+| Retained binary allocations | Independent per-replica `RABIA_RETAINED_CLIENT_BYTES` and `RABIA_RETAINED_PEER_BYTES` pools default to 512 MiB each. Each body reserves its backing capacity plus 192 bytes for ownership and tracking. The client pool also reserves partial reads and overlapping input/output while splitting. Clones share the same allocation across ingress, known/pending batches, active and future consensus, decisions, replay, merge, application, stored keys/values and replies. Exact duplicate bodies can reuse allocation within a pool after a full byte comparison. Released reservations return immediately. Published allocations become reclaimable when the last strong reference is gone and are collected under byte pressure. Client pool exhaustion returns overload. Peer pool exhaustion counts and drops that frame so existing replay can retry. Retained log entries keep their bytes until the cluster is discarded. Sustained exhaustion can prevent progress. |
+| Speculative consensus and recovery | Each lane caps future consensus at 256 messages and 4 MiB of framed bytes. Duplicate checks precede charging, and replay or supersession subtracts the charge. A catch-up response emits up to 256 consecutive decisions or 4 MiB of framed bytes, whichever comes first. The requester continues from its next missing slot. Sparse learned decisions and installed logs share their payloads with the retained pools. |
+| Peer outbound and transient I/O | Each destination's `RABIA_PEER_QUEUE_BYTES` charges the capacity of its complete framed buffers, including the four-byte prefix, through dequeue, partial writes, and reconnect/retry. The default is `(queue capacity + peer batch count) × 3,751` clamped to one maximum framed message through 64 MiB. Writers use bounded vectored I/O over the credited frames. Each dispatch worker also has at most one frame in encoding/handoff. Peer readers have one capped scratch frame and a 32 KiB prefetch buffer per accepted connection, with at most `2 × replicas + 8` accepted peer connections. Binary client replies stream directly from shared bytes. Per-client prefetch, scalar frames, queue descriptors and state metadata retain their connection, entry, operation and slot count bounds. |
+
+The byte settings accept integer byte counts up to 2 GiB on x86-64. The
+admission minimum is one byte, the retained-pool minimum is 1,573,056 bytes,
+and the peer queue minimum is 1,572,926 bytes. `RABIA_STATS=1` reports
+`admission_live_bytes`, `future_consensus_bytes`,
+`retained_client_refusals`, `retained_peer_refusals`,
+`retained_client_charged_bytes` and `retained_peer_charged_bytes`. Charged
+bytes include published bodies that are awaiting collection.
+These budgets cover variable payload allocations and framed traffic. Process
+RSS also includes allocator overhead, runtime stacks, socket buffers, fixed
+queue and state structures, and separately bounded temporary I/O. This is
+still an in-memory, bounded-slot service with no log compaction.
+
+### Implementation and verification scope
+
+- `rules.rs`, `payload.rs`, `batch.rs`, `ledger.rs` and `pipeline.rs` carry
+  binary content in an immutable shared tail. The executable agreement rule
+  compares the complete byte sequence along with command metadata. The
+  scalar singleton projection and reserved idle marker reject binary tails.
+- `binary.rs` defines the canonical operation sequence and the byte-key
+  adapter over the existing sequential Store. Stable, local handles support
+  lookups and previous-value operations. Keys and responses share immutable
+  ranges of the command bytes. Handles never cross the wire.
+- `wire.rs`, `runtime.rs`, `byte_pool.rs` and `smr.rs` implement the codecs,
+  framing, client batching, lifetime reservations, bounded I/O and recovery
+  budgets described above. `request.rs` and `rabia-cli` expose the binary API.
+- The Rust tests exercise golden encodings, boundary lengths, truncation,
+  trailing data, complete-content equality, credit lifetime and
+  byte-limited recovery. `checks/binary_smoke.py` runs three TCP replicas
+  through binary operations, cross-lane ordering, scalar interoperability,
+  overload with no mutation and pause/resume catch-up. The proof suite adds a
+  mutation that removes binary contents from agreement.
+
+Verus checks the shared binary representation and exact consensus equality
+without new trusted bodies or assumptions. The byte-key adapter, codecs,
+resource accounting and TCP integration have executable tests. Global runtime
+refinement, codec verification, client-visible linearizability, independent
+review and matched performance measurements remain open.
+
+Local verification used Rust 1.99.1, Verus 0.2026.10.18.7d82994, Z3 4.13.3.0
+and Coq 8.20.1. The 86 regular Rust tests passed in debug and release.
+The ignored four-million-entry KV index stress test also passed when run
+explicitly. Rustfmt, Clippy with warnings denied, 57 Python harness tests,
+the harness dry runs and all 14 local process smoke configurations passed.
+Both parent and candidate passed the SMT gates (15/15 and 11/11). The
+no-cheating Verus gates passed, and all 51 deliberate mutations were rejected
+by the prover. The checked-in reference pin reproduced the original Coq proof
+and its assumption report.
+
+## V15b.2 — prior dynamic scalar command candidate
 
 Candidate branch `dev/v15b-dynamic-command` starts at the green V15b.1
 `6aef9f5676254d8fd5d952fe00f2f748e14e2c0b` ([Rust CI](https://github.com/ltseng3/rabia-rs/actions/runs/49704462226),
@@ -62,7 +163,7 @@ retention is not log garbage collection. Compare matched V14/V15a/V15b.1
 runs, including small and full batches, CPU, p99, memory high-water and
 recovery counters; no measured speedup claimed.
 
-**Scope outstanding:** binary keys/values, variable-size request/response
+**Scope at the V15b.2 checkpoint.** Binary keys/values, variable-size request/response
 and peer codecs, u32 frame lengths and complete byte accounting remain
 unfinished; this candidate is the scalar ownership migration, not a full
 etcd-compatible API. Do not enable bigger payload sizes before explicit
