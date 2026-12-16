@@ -52,7 +52,9 @@ impl Stages {
     }
 
     pub(super) fn due(&mut self) -> bool {
-        if self.samples != self.last_report && (self.samples == 1 || self.samples.is_multiple_of(16)) {
+        if self.samples != self.last_report
+            && (self.samples == 1 || self.samples.is_multiple_of(16))
+        {
             self.last_report = self.samples;
             true
         } else {

@@ -143,7 +143,10 @@ impl IdentityProfile {
 }
 
 fn body_bytes(command: &Command) -> u64 {
-    command.tail.binary().map_or(0, |body| body.capacity() as u64)
+    command
+        .tail
+        .binary()
+        .map_or(0, |body| body.capacity() as u64)
 }
 
 #[derive(Default)]

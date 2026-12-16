@@ -5,10 +5,16 @@ import unittest
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "experiments"))
-from v16_point_compare import profile_cost, rotated
+from v16_point_compare import effective_sample_every, profile_cost, rotated
 
 
 class TestDRepeat(unittest.TestCase):
+    def test_sampling_plan_preserves_high_rate_and_increases_low_rate_coverage(self):
+        self.assertEqual(effective_sample_every(256, 1_300_000, 5, 128), 256)
+        self.assertEqual(effective_sample_every(256, 10_000, 5, 128), 6)
+        self.assertEqual(effective_sample_every(256, 1, 5, 128), 1)
+        self.assertEqual(effective_sample_every(1, 1_300_000, 5, 128), 1)
+
     def test_rotation_balances_each_position_across_full_cycle(self):
         arms = list(range(5))
         orders = [rotated(arms, rep, 2) for rep in range(5)]

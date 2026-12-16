@@ -2506,3 +2506,42 @@ for the Rust job and executes a bounded five-arm D-repeat dry run in
 detached worktrees (no SSH), in addition to pure Python tests for arm
 rotation, CPU evidence and profile-setting validation. The original
 formal workflow is not changed. No actual CloudLab run has been made.
+
+### V16b.2a final review corrections and point kernel diagnostic
+
+At e058e340 (Rust 49925579970) both locked profiles passed 126 tests,
+79 Python tests passed, the five-arm D-repeat dry run and diagnostic
+three-replica TCP smoke passed, as did Clippy, index growth, and the
+pinned etcd oracle. Only two rustfmt wraps failed. Apply those exact
+corrections without changing runtime behavior. The earlier 6e7ca35e
+formal workflow 49925081151 completed successfully; its Rust job had
+one formatting and one Clippy failure (subsequent commit corrected
+the manual modulo lint). All gates must still pass at the final SHA.
+
+For the low-rate workloads, --sample-every is the maximum interval:
+the driver lowers it to min(maximum, max(1, offered_ops_s *
+duration_seconds / (consensus_batch * 64), integer floor)) to aim
+for roughly 64 samples even with full batches. For example 256 at
+1.3M/5s/128, 6 at 10K/5s/128. Actual completed traffic, empty slots,
+partial batches and periodic reporting affect coverage; this is
+not a statistical sampling guarantee. The effective interval is
+recorded in each suite, startup marker and combined.csv. The archive
+now retains both the wrapper and the named shared driver.
+
+The separate examples/v16_point_timing.rs diagnostic uses the actual
+unchanged Application::apply API, 64 populated four-byte keys,
+8/256/4096-byte values, and distinct homogeneous exact Range hit/miss,
+Put with previous, and DeleteRange with previous blocks. Delete keys
+are repopulated outside the timed block; inputs are already normalized,
+and elapsed time includes result construction and disposal. It excludes
+ordered batch installation, RPC, consensus, admission and queue costs.
+This is useful alongside the existing v16b_timing range-width probe,
+not a substitute for D-repeat. Run in an isolated pinned environment:
+
+    cargo run --locked --release --example v16_point_timing -- 1024
+
+The argument sets blocks per operation and value size (64 operations
+per block); 16 untimed warmup blocks precede each case. The reported
+upper median is elapsed ns/op, not a CPU or allocation count. CI
+runs a four-block functionality smoke only, with no latency threshold.
+No kernel contracts, proof sources or trusted adapter changes.

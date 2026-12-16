@@ -51,6 +51,12 @@ def profile_cost(output, rate):
     )
 
 
+def effective_sample_every(maximum, offered_rate, duration, batch_size):
+    # Target roughly 64 samples in the scheduled window even if batches
+    # are full. This is a planning heuristic, not a coverage guarantee.
+    return min(maximum, max(1, offered_rate * duration // (batch_size * 64)))
+
+
 def rotated(versions, rep, workload_index):
     offset = (rep + workload_index) % len(versions)
     return versions[offset:] + versions[:offset]
@@ -61,7 +67,8 @@ def main(d_repeat=False):
     parser.add_argument("--candidate", default="HEAD")
     parser.add_argument("--reps", type=int, default=3 if d_repeat else 1)
     if d_repeat:
-        parser.add_argument("--sample-every", type=int, default=256)
+        parser.add_argument("--sample-every", type=int, default=256,
+                            help="maximum sample interval; lower at low offered rates")
         parser.add_argument("--large-rate", type=int, default=10_000)
         parser.add_argument("--pool-diagnostic", action="store_true")
         parser.add_argument("--no-profile", action="store_true")
@@ -167,6 +174,7 @@ def main(d_repeat=False):
     checkout = root / ".checkout"
     (root / "driver.py").write_bytes(Path(__file__).read_bytes())
     if d_repeat:
+        (root / "v16_point_compare.py").write_bytes(Path(__file__).read_bytes())
         (root / "v16_d_repeat.py").write_bytes(
             Path(__file__).with_name("v16_d_repeat.py").read_bytes())
     (root / "topology.json").write_text(json.dumps(topo, indent=2) + "\n")
@@ -180,6 +188,9 @@ def main(d_repeat=False):
     def run_trial(workload, version, rep):
         name, protocol, kb, vb, rate = workload
         label, sha, ordered, sample_every, pool_snapshot = version
+        if d_repeat and sample_every:
+            sample_every = effective_sample_every(
+                sample_every, rate, base["duration_seconds"], base["consensus_batches"][0])
         arm = root / f"rep-{rep+1:02d}" / name / label
         arm.mkdir(parents=True)
         suite = dict(base, name=f"{name}-{label}-r{rep+1}",
