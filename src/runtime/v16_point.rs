@@ -209,9 +209,8 @@ mod tests {
             4,
         )
         .unwrap();
-        let decoded = DecodedBatch::Binary(
-            SharedPayload::from_vec(body, binary::MAX_BATCH_BYTES).unwrap(),
-        );
+        let decoded =
+            DecodedBatch::Binary(SharedPayload::from_vec(body, binary::MAX_BATCH_BYTES).unwrap());
         let points = normalize(&decoded).unwrap();
         let ops: Vec<_> = points.iter().map(Point::operation).collect();
         let mut store = OrderedApplication::new(policy().application());
@@ -223,8 +222,7 @@ mod tests {
             },
             3,
         );
-        let Installed::Applied { results, .. } =
-            store.install(Slot(0), Some(id), &ops).unwrap()
+        let Installed::Applied { results, .. } = store.install(Slot(0), Some(id), &ops).unwrap()
         else {
             panic!("expected applied");
         };
@@ -242,10 +240,7 @@ mod tests {
             Installed::Replay
         );
         assert_eq!(store.revision(), 4);
-        assert_eq!(
-            store.install(Slot(2), None, &[]).unwrap(),
-            Installed::Empty
-        );
+        assert_eq!(store.install(Slot(2), None, &[]).unwrap(), Installed::Empty);
         assert_eq!(store.next_slot(), Slot(3));
     }
 

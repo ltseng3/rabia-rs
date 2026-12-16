@@ -2333,10 +2333,7 @@ mod tests {
     #[tokio::test]
     async fn point_backend_handshake_rejects_mixed_modes() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let mut legacy = Cluster::parse(
-            "1\n2\n127.0.0.1:10000 127.0.0.1:10001\n127.0.0.1:10002 127.0.0.1:10003\n127.0.0.1:10004 127.0.0.1:10005\n",
-        )
-        .unwrap();
+        let mut legacy = Cluster::parse("1\n2\n127.0.0.1:10000 127.0.0.1:10001\n127.0.0.1:10002 127.0.0.1:10003\n127.0.0.1:10004 127.0.0.1:10005\n").unwrap();
         legacy.nodes[1].peer = listener.local_addr().unwrap();
         let mut ordered = legacy.clone();
         ordered.ordered_point = true;

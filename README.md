@@ -8,6 +8,14 @@ V8 raised the consensus batch cap to 64 and used peer protocol RB06. The [batchi
 
 ## V16b — ordered application candidate
 
+**Experimental serving branch:** `dev/v16b-point-bench` adds an opt-in
+point-only compatibility adapter that runs this ordered kernel on the
+actual application thread. The original V16b checkpoint and default
+serving mode still use the V15 backend. See
+[V16b experimental point-serving integration](#v16b-experimental-point-serving-integration-separate-benchmark-branch)
+for the exact scope and reproduction instructions. Historical sections
+below describe the original candidate before that experimental switch.
+
 Development branch `dev/v16b-ordered-application` starts at
 `0fcd74a996b5c17ba065726962107b62df18eb42`. V16a already supplied the
 abstract keyspace and revision contracts and the independent etcd oracle.
