@@ -8,7 +8,11 @@ use crate::request::Operation as LegacyOperation;
 use crate::v16_application::{Installed, Limits, Operation, OrderedApplication, Response, Span};
 use crate::v16_policy::Policy;
 use crate::v16_wire::CommandLimits;
-use std::{borrow::Cow, io, sync::{Arc, atomic::Ordering}};
+use std::{
+    borrow::Cow,
+    io,
+    sync::{Arc, atomic::Ordering},
+};
 use tokio::sync::mpsc;
 
 pub(super) const MAX_KEY: usize = 64;
@@ -98,7 +102,9 @@ fn normalize(requests: &DecodedBatch) -> io::Result<Vec<Point<'_>>> {
                 points.push(Point {
                     tag,
                     key: Cow::Owned(key.to_be_bytes().to_vec()),
-                    value: value.map(|v| SharedPayload::from_vec(v.to_be_bytes().to_vec(), MAX_VALUE).unwrap()),
+                    value: value.map(|v| {
+                        SharedPayload::from_vec(v.to_be_bytes().to_vec(), MAX_VALUE).unwrap()
+                    }),
                 });
             }
         }
@@ -123,7 +129,13 @@ pub(super) fn run(
 ) -> io::Result<()> {
     let mut application = OrderedApplication::new(policy().application());
     let mut executed = 0;
-    while let Some(AppWork { slot, batch, requests, queued }) = rx.blocking_recv() {
+    while let Some(AppWork {
+        slot,
+        batch,
+        requests,
+        queued,
+    }) = rx.blocking_recv()
+    {
         metrics.observe(Handoff::Apply, queued);
         // All fields, including learned/catch-up bodies, are checked before
         // advancing the installer. Correct origins reject invalid groups.
@@ -145,16 +157,23 @@ pub(super) fn run(
                     // These limits permit every validated point request under
                     // the existing global slot bound. An unexpected error is
                     // terminal, not a fabricated legacy success or absence.
-                    let applied = result.map_err(|e| io::Error::other(format!("ordered point result: {e:?}")))?;
+                    let applied = result
+                        .map_err(|e| io::Error::other(format!("ordered point result: {e:?}")))?;
                     if local {
                         replies.push(project(applied.response));
                     }
                 }
                 executed += operations.len() as u64;
-                local.then(|| ReplyWork::Applied { batch, replies, queued: metrics.stamp() })
+                local.then(|| ReplyWork::Applied {
+                    batch,
+                    replies,
+                    queued: metrics.stamp(),
+                })
             }
         };
-        metrics.applied.store(application.next_slot().0, Ordering::Relaxed);
+        metrics
+            .applied
+            .store(application.next_slot().0, Ordering::Relaxed);
         metrics.executed.store(executed, Ordering::Relaxed);
         if let Some(result) = result {
             reply.blocking_send(result).map_err(io::Error::other)?;
@@ -166,41 +185,77 @@ pub(super) fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::binary::BinaryOperation;
     use crate::batch::BatchId;
+    use crate::binary::BinaryOperation;
     use crate::request::RequestId;
     use crate::{PeerId, Slot};
 
     #[test]
     fn bounded_point_projection_preserves_order_and_replay() {
         let key = vec![0, 255];
-        let body = binary::encode(&[
-            BinaryOperation::Put { key: key.clone(), value: vec![] },
-            BinaryOperation::Put { key: key.clone(), value: vec![9; MAX_VALUE] },
-            BinaryOperation::Get { key: key.clone() },
-            BinaryOperation::Delete { key },
-        ], 4).unwrap();
-        let decoded = DecodedBatch::Binary(SharedPayload::from_vec(body, binary::MAX_BATCH_BYTES).unwrap());
+        let body = binary::encode(
+            &[
+                BinaryOperation::Put {
+                    key: key.clone(),
+                    value: vec![],
+                },
+                BinaryOperation::Put {
+                    key: key.clone(),
+                    value: vec![9; MAX_VALUE],
+                },
+                BinaryOperation::Get { key: key.clone() },
+                BinaryOperation::Delete { key },
+            ],
+            4,
+        )
+        .unwrap();
+        let decoded = DecodedBatch::Binary(
+            SharedPayload::from_vec(body, binary::MAX_BATCH_BYTES).unwrap(),
+        );
         let points = normalize(&decoded).unwrap();
         let ops: Vec<_> = points.iter().map(Point::operation).collect();
         let mut store = OrderedApplication::new(policy().application());
-        let id = BatchId::new(PeerId(0), RequestId { client: 1, sequence: 2 }, 3);
-        let Installed::Applied { results, .. } = store.install(Slot(0), Some(id), &ops).unwrap() else { panic!("expected applied"); };
-        let replies: Vec<_> = results.into_iter().map(|r| project(r.unwrap().response)).collect();
+        let id = BatchId::new(
+            PeerId(0),
+            RequestId {
+                client: 1,
+                sequence: 2,
+            },
+            3,
+        );
+        let Installed::Applied { results, .. } =
+            store.install(Slot(0), Some(id), &ops).unwrap()
+        else {
+            panic!("expected applied");
+        };
+        let replies: Vec<_> = results
+            .into_iter()
+            .map(|r| project(r.unwrap().response))
+            .collect();
         assert_eq!(replies[0].as_bytes(), None);
         assert_eq!(replies[1].as_bytes(), Some(&[][..]));
         assert_eq!(replies[2].as_bytes(), Some(&vec![9; MAX_VALUE][..]));
         assert_eq!(replies[3].as_bytes(), replies[2].as_bytes());
         assert_eq!(store.revision(), 4);
-        assert_eq!(store.install(Slot(1), Some(id), &ops).unwrap(), Installed::Replay);
+        assert_eq!(
+            store.install(Slot(1), Some(id), &ops).unwrap(),
+            Installed::Replay
+        );
         assert_eq!(store.revision(), 4);
-        assert_eq!(store.install(Slot(2), None, &[]).unwrap(), Installed::Empty);
+        assert_eq!(
+            store.install(Slot(2), None, &[]).unwrap(),
+            Installed::Empty
+        );
         assert_eq!(store.next_slot(), Slot(3));
     }
 
     #[test]
     fn rejects_empty_oversized_and_trailing_fields() {
-        for (key, value) in [(vec![], vec![]), (vec![1; MAX_KEY + 1], vec![]), (vec![1], vec![2; MAX_VALUE + 1])] {
+        for (key, value) in [
+            (vec![], vec![]),
+            (vec![1; MAX_KEY + 1], vec![]),
+            (vec![1], vec![2; MAX_VALUE + 1]),
+        ] {
             let body = binary::encode(&[BinaryOperation::Put { key, value }], 1).unwrap();
             assert!(validate(&body).is_err());
         }

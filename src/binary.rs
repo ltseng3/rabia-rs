@@ -183,7 +183,11 @@ impl AppliedValue {
     pub(crate) fn from_payload(value: Option<SharedPayload>) -> Self {
         Self(value.map(|body| {
             let end = body.as_slice().len();
-            Blob::Shared { body, start: 0, end }
+            Blob::Shared {
+                body,
+                start: 0,
+                end,
+            }
         }))
     }
 

@@ -125,7 +125,11 @@ impl Cluster {
     }
 
     fn peer_magic(&self) -> [u8; 4] {
-        if self.ordered_point { POINT_BENCH_MAGIC } else { MAGIC }
+        if self.ordered_point {
+            POINT_BENCH_MAGIC
+        } else {
+            MAGIC
+        }
     }
 
     fn proposal_mode(&self) -> u8 {
@@ -413,7 +417,9 @@ impl Admission {
     }
 
     fn try_group(&self, operations: ClientOperations) -> io::Result<Option<ClientResults>> {
-        if self.ordered_point && let ClientOperations::Binary { batches, .. } = &operations {
+        if self.ordered_point
+            && let ClientOperations::Binary { batches, .. } = &operations
+        {
             for body in batches {
                 v16_point::validate(body.as_slice())?;
             }
@@ -1790,7 +1796,14 @@ pub async fn serve(mut c: Cluster, own: PeerId) -> io::Result<()> {
     c.weak_mvc_all = setting_range("RABIA_WEAK_MVC_ALL", 0, 0, 1)? == 1;
     c.ordered_point = setting_range("RABIA_V16_POINT_BENCH", 0, 0, 1)? == 1;
     let ordered_point = c.ordered_point;
-    eprintln!("EXPERIMENT application_backend={}", if ordered_point { "v16-ordered-point" } else { "v15-fingerprint" });
+    eprintln!(
+        "EXPERIMENT application_backend={}",
+        if ordered_point {
+            "v16-ordered-point"
+        } else {
+            "v15-fingerprint"
+        }
+    );
     let config = Config::new(c.nodes.len() as u16)
         .map_err(io::Error::other)?
         .with_all_members(c.weak_mvc_all);
@@ -2320,15 +2333,27 @@ mod tests {
     #[tokio::test]
     async fn point_backend_handshake_rejects_mixed_modes() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let mut legacy = Cluster::parse("1\n2\n127.0.0.1:10000 127.0.0.1:10001\n127.0.0.1:10002 127.0.0.1:10003\n127.0.0.1:10004 127.0.0.1:10005\n").unwrap();
+        let mut legacy = Cluster::parse(
+            "1\n2\n127.0.0.1:10000 127.0.0.1:10001\n127.0.0.1:10002 127.0.0.1:10003\n127.0.0.1:10004 127.0.0.1:10005\n",
+        )
+        .unwrap();
         legacy.nodes[1].peer = listener.local_addr().unwrap();
         let mut ordered = legacy.clone();
         ordered.ordered_point = true;
-        for (sender, receiver, expected) in [(&legacy, &ordered, false), (&ordered, &legacy, false), (&ordered, &ordered, true)] {
-            let (sent, accepted) = tokio::join!(outbound_connect(sender, PeerId(0), PeerId(1)), listener.accept());
+        for (sender, receiver, expected) in [
+            (&legacy, &ordered, false),
+            (&ordered, &legacy, false),
+            (&ordered, &ordered, true),
+        ] {
+            let (sent, accepted) = tokio::join!(
+                outbound_connect(sender, PeerId(0), PeerId(1)),
+                listener.accept()
+            );
             let _sent = sent.unwrap();
             let (mut stream, _) = accepted.unwrap();
-            let result = timeout(IO_TIMEOUT, inbound_hello(receiver, PeerId(1), &mut stream)).await.unwrap();
+            let result = timeout(IO_TIMEOUT, inbound_hello(receiver, PeerId(1), &mut stream))
+                .await
+                .unwrap();
             assert_eq!(result.is_ok(), expected);
         }
     }
@@ -2631,6 +2656,7 @@ mod tests {
             retained: retained.clone(),
             binary_batch_size: 2,
             binary_batch_bytes: TARGET_BINARY_BATCH_BYTES,
+            ordered_point: false,
             metrics,
         };
         let group = |len| ClientOperations::Binary {
