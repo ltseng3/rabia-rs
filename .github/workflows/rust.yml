@@ -9,6 +9,7 @@ on:
       - 'checks/binary_smoke.py'
       - 'checks/v16_application_model.py'
       - 'checks/v16_etcd_oracle.py'
+      - 'reference/v16-etcd.sha256'
       - 'checks/persistent_smoke.py'
       - 'checks/pipeline_smoke.py'
       - 'checks/recovery_smoke.py'
@@ -110,6 +111,7 @@ jobs:
             test "$(wc -l < archive.sha256)" -eq 1
             sha256sum --check --strict archive.sha256
             tar -xzf "$archive" --strip-components=1 etcd-v3.6.15-linux-amd64/etcd
+            sha256sum --check --strict "$GITHUB_WORKSPACE/reference/v16-etcd.sha256"
             sha256sum etcd > executable.sha256
           )
           cp "$RUNNER_TEMP/etcd-v16/"{SHA256SUMS,archive.sha256,executable.sha256} evidence/v16-oracle/
