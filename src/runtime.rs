@@ -1674,9 +1674,9 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert!(matches!(proposal, NetWork::Broadcast(m) if matches!(*m,
+        assert!(matches!(proposal, NetWork::Broadcast(m) if matches!(&*m,
             PeerMessage::Consensus { slot: Slot(0), message: crate::Message::Proposal(c) }
-            if pipeline::is_idle(&c, 0))));
+            if pipeline::is_idle(c, 0))));
         assert!(before_wake.elapsed() >= grace);
         drop(tx);
         assert!(lane.join().unwrap().is_err());
