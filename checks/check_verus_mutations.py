@@ -139,6 +139,15 @@ CASES=[
     ("binary_store_returns_whole_body", "binary_store.rs",
      "slice_subrange(bytes, *start, *end)", "bytes"),
 
+    ("v16_put_wrong_revision", "v16_application_model.rs",
+     "next: Keyspace { revision: s.revision + 1, entries: s.entries.insert(key, entry) },",
+     "next: Keyspace { revision: s.revision, entries: s.entries.insert(key, entry) },"),
+    ("v16_put_reset_version", "v16_application_model.rs",
+     "                s.entries[key].version + 1\n            } else { 1 },",
+     "                1\n            } else { 1 },"),
+    ("v16_delete_keeps_matching_keys", "v16_application_model.rs",
+     "entries: s.entries.remove_keys(keys)", "entries: s.entries"),
+
 ]
 
 def main():
@@ -147,7 +156,7 @@ def main():
     for name,file,old,new in CASES:
         with tempfile.TemporaryDirectory(prefix="rabia-mut-") as td:
             p=pathlib.Path(td)
-            for src in ("weak_mvc.rs","operational.rs","value_carrying.rs"):
+            for src in ("weak_mvc.rs","operational.rs","value_carrying.rs","v16_application_model.rs"):
                 shutil.copyfile(ROOT/"spec"/src,p/src)
             for src in ("rules.rs","sender_row.rs","kv.rs","ledger.rs","batch_apply.rs","decided_log.rs","pipeline.rs","sparse_decisions.rs","payload.rs","binary_store.rs"):
                 shutil.copyfile(ROOT/"src"/src,p/src)
