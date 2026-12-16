@@ -59,6 +59,15 @@ jobs:
           sha256sum "$RUNNER_TEMP/$archive"
           unzip -q "$RUNNER_TEMP/$archive" -d "$RUNNER_TEMP/verus-release"
           echo "VERUS_BIN=$RUNNER_TEMP/verus-release/verus-x86-linux/verus" >> "$GITHUB_ENV"
+      - name: Verify abstract V16a application keyspace
+        shell: bash
+        run: |
+          set -o pipefail
+          mkdir -p evidence/v16-application
+          git rev-parse HEAD | tee evidence/v16-application/commit.txt
+          "$VERUS_BIN" --version | tee evidence/v16-application/version.txt
+          sha256sum spec/v16_application_model.rs | tee evidence/v16-application/source.sha256
+          "$VERUS_BIN" --no-cheating spec/v16_application_model.rs 2>&1 | tee evidence/v16-application/verification.log
       - name: Verify candidate without cheating
         shell: bash
         run: |
@@ -150,6 +159,7 @@ jobs:
             evidence/batch-apply/
             evidence/payload/
             evidence/binary-store/
+            evidence/v16-application/
           if-no-files-found: warn
   coq:
     runs-on: ubuntu-24.04
