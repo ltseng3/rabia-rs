@@ -183,6 +183,7 @@ pub(crate) fn encode_framed(m: &PeerMessage) -> Result<Vec<u8>, DecodeError> {
 struct Reader<'a> {
     bytes: &'a [u8],
     budget: Option<&'a Arc<BytePool>>,
+    policy: Option<crate::v16_policy::Policy>,
 }
 impl Reader<'_> {
     fn take<const N: usize>(&mut self) -> Result<[u8; N], DecodeError> {
@@ -233,7 +234,13 @@ impl Reader<'_> {
             if c.key != 0 || c.value != 0 {
                 return Err(DecodeError::Invalid);
             }
-            binary::validate(self.bytes, MAX_BATCH)?;
+            if let Some(policy) = self.policy {
+                policy
+                    .validate_binary(self.bytes)
+                    .map_err(|_| DecodeError::Invalid)?;
+            } else {
+                binary::validate(self.bytes, MAX_BATCH)?;
+            }
             let body = match self.budget {
                 Some(budget) => budget.copy(self.bytes).ok_or(DecodeError::Capacity)?,
                 None => SharedPayload::from_vec(self.bytes.to_vec(), binary::MAX_BATCH_BYTES)
@@ -247,6 +254,10 @@ impl Reader<'_> {
             .ok_or(DecodeError::Invalid)?;
         let count = self.u8()? as usize;
         if count == 0 || count > MAX_BATCH {
+            return Err(DecodeError::Invalid);
+        }
+        // The reserved idle command is checked exactly by its lane owner.
+        if c.proxy != u16::MAX && self.policy.is_some_and(|p| !p.accepts_scalar(count)) {
             return Err(DecodeError::Invalid);
         }
         let size = BATCH_ITEM_LEN * (count - 1);
@@ -283,10 +294,24 @@ pub(crate) fn decode_in(
     bytes: &[u8],
     budget: Option<&Arc<BytePool>>,
 ) -> Result<PeerMessage, DecodeError> {
+    decode_in_policy(bytes, budget, None)
+}
+
+/// Decode with the negotiated policy. Validation precedes the retained-body
+/// copy, including Decision frames used for catch-up.
+pub(crate) fn decode_in_policy(
+    bytes: &[u8],
+    budget: Option<&Arc<BytePool>>,
+    policy: Option<crate::v16_policy::Policy>,
+) -> Result<PeerMessage, DecodeError> {
     if bytes.len() > MAX_FRAME {
         return Err(DecodeError::Invalid);
     }
-    let mut r = Reader { bytes, budget };
+    let mut r = Reader {
+        bytes,
+        budget,
+        policy,
+    };
     let m = match r.u8()? {
         0 => PeerMessage::Request(r.batch()?),
         1 => PeerMessage::Consensus {
@@ -342,6 +367,7 @@ pub fn decode_client(bytes: &[u8]) -> Result<crate::request::Request, DecodeErro
     let mut r = Reader {
         bytes,
         budget: None,
+        policy: None,
     };
     if r.u8()? != 0 {
         return Err(DecodeError::Invalid);
@@ -375,6 +401,7 @@ pub(crate) fn decode_submission(bytes: &[u8]) -> Result<Operation, DecodeError> 
     let mut r = Reader {
         bytes,
         budget: None,
+        policy: None,
     };
     if r.u8()? != 7 {
         return Err(DecodeError::Invalid);

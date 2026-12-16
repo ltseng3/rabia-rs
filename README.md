@@ -2174,3 +2174,137 @@ The driver uses detached worktrees, preserves suites, logs, summaries,
 source revisions, hashes and SCP instructions. The new workload is a
 point-only regression measurement; full V16b integration follows after
 measuring and reviewing these results.
+
+## V16b.1 — policy and immutable command boundary (review increment)
+
+Parent: [7b28c116](https://github.com/ltseng3/rabia-rs/commit/7b28c116a0e572a57139e6aefef7f64d29845b5a).
+Independent pre-activation checkpoint: 05f71b609b5e6940f51a65bc2aa7739587f98b64.
+Frozen serving baseline: b0b058dc8ae3227ba235836b41edb1a4f4905053.
+Experiment D measured the parent, not this increment. Keep all three
+checkpoints and do not compare unmeasured changes against those numbers.
+
+### Owner decisions and trust boundary
+
+On 2026-12-16 the owner explicitly approved the six audited standard-library
+forwarding functions and opaque remaining-iterator model described in
+"Conditional stable-index refinement", conditional on their contracts,
+exact source and toolchain audit. The reviewed adapter SHA-256 remains
+6bdb90261403fa90d2037db0feadc9d577fae9a66851bf2eeaebd1fb67b7acd4
+(src/v16_index.rs), Rust 1.99.1 and Verus 0.2026.10.18.7d82994. The seven
+expected --no-cheating diagnostics, 89 proof mutations, reference lock and
+existing SMT/Coq/Verus gates are unchanged. This is not unrestricted
+no-cheating verification or an end-to-end proof. Owner also approved
+rejecting empty keys in V16 (no required legacy compatibility), the
+provisional matched point-regression targets (99% of offered 1.3M
+binary operations/s, p99 and aggregate CPU/op within 15% of V15b.6,
+preferably under 60% of one application core), and separate review of
+history reclamation if needed. None is new performance evidence.
+
+### Changes and precise scope
+
+- src/v16_policy.rs: the immutable descriptor is now 39 bytes:
+  RV16, descriptor/application-semantics version 2, command format
+  (0 = experimental scalar/RC01 point, 1 = canonical V16), command codec
+  version (1 for either current format), followed by eight u32 big-endian
+  limits in the existing order. A point policy must allow all validated
+  exact operations and their previous values and before/after images;
+  scalar keys and values have fixed widths 4 and 8. The binary command
+  byte cap applies to the encoded body; scalar batches retain the bounded
+  inline format and operation count. The descriptor includes no queue,
+  byte-pool, connection or local reply-admission capacity settings.
+- src/runtime.rs: the selected fixed policy is stored in Cluster, sent
+  and compared exactly on every peer handshake, passed to peer decoding,
+  lane owners and the point application owner. R16Q intentionally replaces
+  R16P for this increment; old point peers and RB11 peers cannot join
+  the policy-bound mode. RB11 remains the default frozen-style
+  benchmark control, not a V16 compatibility requirement. Mismatched
+  peers fail the handshake; no rolling upgrade claim. The router checks
+  its assigned identity and command/reply cardinality before registering
+  replies or exposing a batch to the lane.
+- src/v16_wire.rs: one parser checks canonical magic, version, operation
+  count, field lengths, nonempty keys, tags, flags, span encodings,
+  nonnegative limits and exact consumption. validate_command is a
+  nonmaterializing path; CommandBatch::decode uses the same parser and
+  only afterwards allocates independent Put value owners. Structural
+  validation is separate from deterministic state-dependent application
+  errors. Do not reject a valid Range solely because its eventual scan
+  might be too expensive.
+- src/wire.rs and src/batch.rs: the negotiated policy is applied before
+  the peer retained-body copy for Request, Proposal, State, Known Vote
+  and Decision (including catch-up). The lane independently validates
+  commands before accepting them. DecodedBatch distinguishes canonical V16
+  bytes from the legacy point body; count is the validated header count.
+  The opaque consensus command envelope and exact equality of the full
+  immutable bytes remain unchanged. Reserved idle commands are recognized
+  exactly by the lane and are not ordinary requests.
+- src/smr.rs: policy-bound lanes reuse the existing bounded known map to
+  bind a full BatchId (origin, incarnation, sequence) to the first accepted
+  validated Command. Known conflicts fail closed before cached decoding
+  or application. Binding alone does not add pending/staged eligibility.
+  Local admission, Request, active/deferred Proposal/State/Known Vote,
+  retained future messages and learned decisions all use validate;
+  exact installed Decision equality is the pre-existing safe bypass.
+  Retained future decisions are bound at receipt rather than only when
+  their gap closes. Future messages dropped by the existing speculative
+  capacity policy are not accepted and do not create identity bindings.
+  Existing exact lane partition checks imply that one identity has one
+  owner lane on a replica. The registry retains full commands, not a hash
+  or a second copy of the underlying payload. No new global mutex.
+- src/runtime/v16_point.rs: point admission uses the policy validator;
+  application revalidates and uses the agreed application limits. Both
+  current serving loops explicitly reject canonical V16 bodies rather
+  than silently treating them as scalar/RC01. Canonical peer codec and
+  lane paths are executable and tested by policy-bound Orderer tests,
+  but canonical client transport, full V16 serving selection, R16 reply
+  encoding and live reply credits are deliberately not activated in
+  this increment. The live ordered mode remains point-only.
+
+### Invariant, costs and remaining obligations
+
+For a policy-bound lane, successful validation of a non-idle command
+establishes or checks the exact identity binding before it can become
+eligible or be installed; known entries are not retired. Same ID and
+same full command are allowed; different content with the same ID is a
+terminal ConflictingOrder at the lane. Independent identical operations
+with distinct IDs remain independent. The binding is replica-local,
+not Byzantine authentication, decision provenance, persistent incarnation
+identity, global trace refinement or logical client-request deduplication.
+Origins still use the existing random incarnation and checked sequence;
+the crash-stop/no-restart assumption is unchanged.
+
+Tradeoff: checking full byte equality and retaining identities from
+accepted state/vote/future traffic adds owner-local lookup work and can
+keep an already charged peer allocation alive after a speculative message
+is superseded. The existing max_log + max_pending registry cap and peer
+byte pool still apply; the registry can reach capacity sooner in this
+mode. Capacity exhaustion remains fail-closed, never a silent identity
+eviction. This is not an RSS bound. The existing future-message count and
+byte refusal order, proposal eligibility, quorum, coin, decision rules,
+log installation and recovery semantics are not changed. No speculative
+buffer drop is converted to a new proposal. Measure extra validation and
+retention cost in D-repeat before optimizing. Do not add a hash-only
+identity or truncate retained history without separate approval.
+
+### Verification and reproducibility
+
+New negative tests exercise all six command-bearing event paths in both
+point and canonical policies, across open and closed windows, including
+malformed peer/catch-up bodies, direct lane injection, conflicts after
+installation, separately allocated exact replay and fresh identities.
+The canonical validator is also checked against the existing codec's
+truncation/mutation cases. Descriptor tests flip every byte; real TCP
+hello tests cover mixed backend, policy limit and command format mismatch,
+and matching reconnect after rejection. No existing proof control is
+removed; these new controls are executable tests, not new Verus theorems.
+
+Run the existing Rust and formal CI workflows at the exact new revision:
+cargo test --locked, cargo test --locked --release, separate index growth
+test, cargo fmt --all -- --check, strict Clippy, Python and TCP smoke,
+checks/run_smt.sh, the existing proof/audit and mutation scripts with
+pinned Verus, and pinned etcd oracle and original Coq reproduction.
+The parent Rust and formal runs 49908622825 and 49908622852 succeeded.
+This increment was edited through the GitHub connector; the authoring
+environment has no pinned Rust/Verus installation or direct git network
+access. No local execution, new CI success, new CloudLab measurements or
+independent audit is asserted until exact-revision evidence is available.
+Do not activate canonical serving or start V16c from an unreviewed build.

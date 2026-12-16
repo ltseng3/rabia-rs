@@ -122,7 +122,12 @@ pub fn requests(c: Command) -> Option<Vec<Request>> {
 pub fn len(c: &Command) -> usize {
     c.tail.binary().map_or_else(
         || 1 + c.tail.as_slice().len(),
-        |body| body.as_slice().first().copied().unwrap_or_default() as usize,
+        |body| {
+            let bytes = body.as_slice();
+            // A legacy body cannot start with V16: its second byte is a tag.
+            let offset = if bytes.starts_with(b"V16") { 4 } else { 0 };
+            bytes.get(offset).copied().unwrap_or_default() as usize
+        },
     )
 }
 
@@ -134,30 +139,50 @@ pub(crate) enum DecodedBatch {
     Empty,
     Scalar(Arc<Vec<Request>>),
     Binary(SharedPayload),
+    V16(SharedPayload),
 }
 
 impl DecodedBatch {
     pub(crate) fn decode(command: &Command) -> Option<Self> {
+        Self::decode_with_policy(command, None)
+    }
+
+    pub(crate) fn decode_with_policy(
+        command: &Command,
+        policy: Option<crate::v16_policy::Policy>,
+    ) -> Option<Self> {
         if let Some(body) = command.tail.binary() {
             if command.operation != BINARY_COMMAND || command.key != 0 || command.value != 0 {
                 return None;
             }
-            binary::validate(body.as_slice(), MAX_BATCH).ok()?;
+            if let Some(policy) = policy {
+                policy.validate_binary(body.as_slice()).ok()?;
+                if policy.is_canonical() {
+                    return Some(Self::V16(body.share()));
+                }
+            } else {
+                binary::validate(body.as_slice(), MAX_BATCH).ok()?;
+            }
             return Some(Self::Binary(body.share()));
         }
-        requests_ref(command).map(|requests| Self::Scalar(Arc::new(requests)))
+        let requests = requests_ref(command)?;
+        if policy.is_some_and(|p| !p.accepts_scalar(requests.len())) {
+            return None;
+        }
+        Some(Self::Scalar(Arc::new(requests)))
     }
 
     pub(crate) fn as_slice(&self) -> &[Request] {
         match self {
             Self::Scalar(requests) => requests,
-            Self::Empty | Self::Binary(_) => &[],
+            Self::Empty | Self::Binary(_) | Self::V16(_) => &[],
         }
     }
 
     pub(crate) fn len(&self) -> usize {
         match self {
             Self::Binary(body) => body.as_slice()[0] as usize,
+            Self::V16(body) => body.as_slice()[4] as usize,
             _ => self.as_slice().len(),
         }
     }

@@ -178,6 +178,7 @@ pub(crate) struct Orderer {
     spreader: Option<Spreader>,
     trace_proposals: bool,
     known: BTreeMap<BatchId, KnownBatch>,
+    policy: Option<crate::v16_policy::Policy>,
     log: DecidedLog,
     // The standalone Engine retains the logical-request contract.
     ordered: Option<BTreeSet<RequestId>>,
@@ -269,6 +270,21 @@ impl Orderer {
         // A common, lane-specific deterministic coin domain.
         self.seed ^= (lane as u64).wrapping_mul(0x9e3779b97f4a7c15);
     }
+    /// Configure once before any stateless lane traffic. The existing
+    /// registry also serves as the immutable command binding registry.
+    pub(crate) fn configure_policy(&mut self, policy: crate::v16_policy::Policy) {
+        assert!(
+            self.ordered.is_none()
+                && self.policy.is_none()
+                && self.known.is_empty()
+                && self.log.is_empty()
+                && self.active.is_none()
+                && self.future_consensus.is_empty()
+                && self.future.len() == 0
+        );
+        self.policy = Some(policy);
+    }
+
     pub(crate) fn configure_recovery_bytes(&mut self, future: usize, catchup: usize) {
         assert!(self.log.is_empty() && self.future_consensus.is_empty());
         assert!(future >= wire::MAX_FRAME + wire::PEER_PREFIX);
@@ -343,6 +359,7 @@ impl Orderer {
             spreader: None,
             trace_proposals: false,
             known: BTreeMap::new(),
+            policy: None,
             log: DecidedLog::new(),
             ordered: Some(BTreeSet::new()),
             batch_size: 1,
@@ -432,6 +449,13 @@ impl Orderer {
             return Err(Error::InvalidCommand);
         }
         let key = self.batch_key(c);
+        // State/vote and learned future decisions must agree with the first
+        // validated full command for their ID, before any cached decode.
+        if self.policy.is_some()
+            && self.known.get(&key).is_some_and(|known| &known.command != c)
+        {
+            return Err(Error::ConflictingOrder);
+        }
         if let Some(pending) = self.pending.get(&key)
             && &pending.command == c
         {
@@ -452,11 +476,21 @@ impl Orderer {
             return Ok(decoded.clone());
         }
         self.stats.batch_decodes = self.stats.batch_decodes.saturating_add(1);
-        let decoded = DecodedBatch::decode(c).ok_or(Error::InvalidCommand)?;
-        if self.ordered.is_some() && matches!(decoded, DecodedBatch::Binary(_))
+        let decoded = match self.policy {
+            Some(policy) => DecodedBatch::decode_with_policy(c, Some(policy)),
+            None => DecodedBatch::decode(c),
+        }
+        .ok_or(Error::InvalidCommand)?;
+        if self.ordered.is_some()
+            && matches!(decoded, DecodedBatch::Binary(_) | DecodedBatch::V16(_))
             || self.ordered.is_none() && decoded.as_slice().iter().any(|r| r.id != key.incarnation)
         {
             return Err(Error::InvalidCommand);
+        }
+        if self.policy.is_some() {
+            // Binding alone confers no pending/staged eligibility. A future
+            // consensus message reaches here only after retention checks.
+            self.remember_identity(key, c.clone())?;
         }
         Ok(decoded)
     }
@@ -1381,6 +1415,208 @@ mod recovery_tests {
                 key: 0,
                 value: sequence,
             },
+        }
+    }
+
+    fn boundary_policy(canonical: bool) -> crate::v16_policy::Policy {
+        use crate::v16_policy::Policy;
+        let application = crate::v16_application::Limits {
+            scan_entries: 8,
+            delete_entries: 8,
+            response_bytes: 4096,
+            change_bytes: 8192,
+        };
+        let commands = crate::v16_wire::CommandLimits {
+            batch_bytes: 4096,
+            operations: 8,
+            key_bytes: 64,
+            value_bytes: 64,
+        };
+        if canonical {
+            Policy::new(application, commands).unwrap()
+        } else {
+            Policy::point(application, commands).unwrap()
+        }
+    }
+
+    fn boundary_command(
+        policy: crate::v16_policy::Policy,
+        sequence: u64,
+        byte: u8,
+    ) -> Command {
+        let id = BatchId::new(
+            PeerId(0),
+            RequestId {
+                client: 100,
+                sequence: 200,
+            },
+            sequence,
+        );
+        let body = if policy.is_canonical() {
+            use crate::v16_application::Operation;
+            use crate::v16_wire::CommandBatch;
+            let value = crate::payload::SharedPayload::from_vec(vec![byte], 64).unwrap();
+            let command = CommandBatch::encode(
+                &[
+                    Operation::Put {
+                        key: b"a",
+                        value: &value,
+                        prev_kv: false,
+                    },
+                    Operation::Put {
+                        key: b"b",
+                        value: &value,
+                        prev_kv: true,
+                    },
+                ],
+                policy.commands(),
+            )
+            .unwrap();
+            command.payload().share()
+        } else {
+            use crate::binary::BinaryOperation;
+            let bytes = crate::binary::encode(
+                &[
+                    BinaryOperation::Put {
+                        key: b"a".to_vec(),
+                        value: vec![byte],
+                    },
+                    BinaryOperation::Put {
+                        key: b"b".to_vec(),
+                        value: vec![byte],
+                    },
+                ],
+                8,
+            )
+            .unwrap();
+            crate::payload::SharedPayload::from_vec(bytes, 4096).unwrap()
+        };
+        batch::build_binary(body, id)
+    }
+
+    // All command-bearing paths, including learned/catch-up Decision.
+    fn boundary_event(path: usize, command: Command, slot: Slot) -> Event {
+        let message = match path {
+            0 => return Event::Admit(command),
+            1 => PeerMessage::Request(command),
+            2 => PeerMessage::Consensus {
+                slot,
+                message: Message::Proposal(command),
+            },
+            3 => PeerMessage::Consensus {
+                slot,
+                message: Message::State {
+                    phase: Phase(0),
+                    value: Value::Command(command),
+                },
+            },
+            4 => PeerMessage::Consensus {
+                slot,
+                message: Message::Vote {
+                    phase: Phase(0),
+                    vote: crate::Vote::Known(Value::Command(command)),
+                },
+            },
+            5 => PeerMessage::Decision {
+                slot,
+                value: Value::Command(command),
+            },
+            _ => unreachable!(),
+        };
+        Event::Peer(PeerId(1), message)
+    }
+
+    fn boundary_orderer(policy: crate::v16_policy::Policy, ceiling: u64) -> Orderer {
+        let mut orderer =
+            Orderer::new_stateless(Config::new(3).unwrap(), PeerId(0), 1, Limits::default())
+                .unwrap();
+        orderer.configure_policy(policy);
+        orderer.set_window(ceiling, 0);
+        orderer
+    }
+
+    #[test]
+    fn policy_bound_identity_rejects_conflicts_across_every_accepted_path() {
+        for canonical in [false, true] {
+            let policy = boundary_policy(canonical);
+            for ceiling in [0, 1] {
+                for first in 0..6 {
+                    for second in 0..6 {
+                        let mut o = boundary_orderer(policy, ceiling);
+                        let a = boundary_command(policy, 0, 1);
+                        let b = boundary_command(policy, 0, 2);
+                        assert_eq!(BatchId::of(&a), BatchId::of(&b));
+                        o.step(boundary_event(first, a, Slot(0))).unwrap();
+                        let before = o.log().to_vec();
+                        assert_eq!(
+                            o.step(boundary_event(second, b, Slot(0))),
+                            Err(Error::ConflictingOrder),
+                            "canonical={canonical} ceiling={ceiling} first={first} second={second}"
+                        );
+                        assert_eq!(o.log(), before.as_slice());
+                        assert!(o.failed());
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn policy_bound_malformed_bodies_fail_at_wire_and_lane_boundaries() {
+        for canonical in [false, true] {
+            let policy = boundary_policy(canonical);
+            let good = boundary_command(policy, 0, 7);
+            let mut bytes = good.tail.binary().unwrap().as_slice().to_vec();
+            bytes.pop();
+            let bad = batch::build_binary(
+                crate::payload::SharedPayload::from_vec(bytes, 4096).unwrap(),
+                BatchId::of(&good),
+            );
+            for path in 0..6 {
+                let mut o = boundary_orderer(policy, 0);
+                if let Event::Peer(_, message) = boundary_event(path, good.clone(), Slot(0)) {
+                    assert_eq!(
+                        wire::decode_in_policy(&wire::encode(message.clone()), None, Some(policy)),
+                        Ok(message)
+                    );
+                }
+                let event = boundary_event(path, bad.clone(), Slot(0));
+                if let Event::Peer(_, message) = &event {
+                    assert_eq!(
+                        wire::decode_in_policy(&wire::encode(message.clone()), None, Some(policy)),
+                        Err(wire::DecodeError::Invalid)
+                    );
+                }
+                assert_eq!(o.step(event), Err(Error::InvalidCommand));
+                assert!(o.known.is_empty());
+                assert!(o.log().is_empty());
+                assert_eq!(o.future.len(), 0);
+                assert_eq!(o.future_consensus_len, 0);
+            }
+        }
+    }
+
+    #[test]
+    fn policy_bound_exact_replay_and_fresh_identity_remain_distinct() {
+        for canonical in [false, true] {
+            let policy = boundary_policy(canonical);
+            let mut o = boundary_orderer(policy, 3);
+            for (slot, sequence) in [(0, 0), (1, 0), (2, 1)] {
+                // Independently allocate the same bytes, not just Arc clones.
+                let command = boundary_command(policy, sequence, 9);
+                let effects = o.step(boundary_event(5, command, Slot(slot))).unwrap();
+                assert!(effects.iter().any(|effect| matches!(
+                    effect,
+                    OrderEffect::Apply(Slot(s), _, decoded) if *s == slot && decoded.len() == 2
+                )));
+            }
+            assert_eq!(o.known.len(), 2);
+            assert_eq!(o.stats().new_requests, 4);
+            assert_eq!(o.next_slot(), Slot(3));
+            assert_eq!(
+                o.step(boundary_event(5, boundary_command(policy, 0, 8), Slot(3))),
+                Err(Error::ConflictingOrder)
+            );
         }
     }
 

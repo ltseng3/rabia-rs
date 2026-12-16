@@ -20,7 +20,7 @@ pub(super) const MAX_VALUE: usize = 4096;
 const ENTRY_BYTES: usize = MAX_KEY + MAX_VALUE + 24;
 
 pub(super) fn policy() -> Policy {
-    Policy::new(
+    Policy::point(
         Limits {
             scan_entries: 1,
             delete_entries: 1,
@@ -37,12 +37,10 @@ pub(super) fn policy() -> Policy {
     .expect("fixed point benchmark policy")
 }
 
-fn valid_fields(key: &[u8], value: Option<&[u8]>) -> bool {
-    !key.is_empty() && key.len() <= MAX_KEY && value.is_none_or(|v| v.len() <= MAX_VALUE)
-}
-
 pub(super) fn validate(bytes: &[u8]) -> io::Result<()> {
-    binary::visit_points(bytes, |_, key, value| valid_fields(key, value))
+    policy()
+        .validate_binary(bytes)
+        .map(|_| ())
         .map_err(|_| invalid("invalid point benchmark command"))
 }
 
@@ -75,24 +73,32 @@ impl Point<'_> {
     }
 }
 
-fn normalize(requests: &DecodedBatch) -> io::Result<Vec<Point<'_>>> {
+fn normalize(requests: &DecodedBatch, policy: Policy) -> io::Result<Vec<Point<'_>>> {
     let mut points = Vec::with_capacity(requests.len());
     match requests {
         DecodedBatch::Binary(body) => {
+            let limits = policy.commands();
+            if body.as_slice().len() > limits.batch_bytes || requests.len() > limits.operations {
+                return Err(invalid("invalid decided point benchmark command"));
+            }
             binary::visit_points(body.as_slice(), |tag, key, value| {
-                if !valid_fields(key, value) {
+                if !policy.accepts_point_fields(key, value) {
                     return false;
                 }
                 points.push(Point {
                     tag,
                     key: Cow::Borrowed(key),
-                    value: value.map(|v| SharedPayload::from_vec(v.to_vec(), MAX_VALUE).unwrap()),
+                    value: value.map(|v| SharedPayload::from_vec(v.to_vec(), limits.value_bytes).unwrap()),
                 });
                 true
             })
             .map_err(|_| invalid("invalid decided point benchmark command"))?;
         }
+        DecodedBatch::V16(_) => return Err(invalid("canonical V16 backend inactive")),
         _ => {
+            if !requests.is_empty() && !policy.accepts_scalar(requests.len()) {
+                return Err(invalid("invalid decided scalar benchmark command"));
+            }
             for request in requests.as_slice() {
                 let (tag, key, value) = match request.operation {
                     LegacyOperation::Get { key } => (0, key, None),
@@ -126,8 +132,12 @@ pub(super) fn run(
     reply: mpsc::Sender<ReplyWork>,
     metrics: Arc<Metrics>,
     origin: Origin,
+    policy: Policy,
 ) -> io::Result<()> {
-    let mut application = OrderedApplication::new(policy().application());
+    if policy.is_canonical() {
+        return Err(invalid("canonical V16 backend inactive"));
+    }
+    let mut application = OrderedApplication::new(policy.application());
     let mut executed = 0;
     while let Some(AppWork {
         slot,
@@ -139,7 +149,7 @@ pub(super) fn run(
         metrics.observe(Handoff::Apply, queued);
         // All fields, including learned/catch-up bodies, are checked before
         // advancing the installer. Correct origins reject invalid groups.
-        let points = normalize(&requests)?;
+        let points = normalize(&requests, policy)?;
         let operations: Vec<_> = points.iter().map(Point::operation).collect();
         let installed = application
             .install(slot, batch, &operations)
@@ -211,7 +221,7 @@ mod tests {
         .unwrap();
         let decoded =
             DecodedBatch::Binary(SharedPayload::from_vec(body, binary::MAX_BATCH_BYTES).unwrap());
-        let points = normalize(&decoded).unwrap();
+        let points = normalize(&decoded, policy()).unwrap();
         let ops: Vec<_> = points.iter().map(Point::operation).collect();
         let mut store = OrderedApplication::new(policy().application());
         let id = BatchId::new(

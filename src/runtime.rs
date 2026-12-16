@@ -59,7 +59,7 @@ const _: () = assert!(GLOBAL_LOG_LIMIT * crate::MAX_BATCH as u64 <= u32::MAX as 
 const CLIENT_BATCH_TAG: u8 = 6;
 const IO_TIMEOUT: Duration = Duration::from_secs(10);
 const MAGIC: [u8; 4] = *b"RB11";
-const POINT_BENCH_MAGIC: [u8; 4] = *b"R16P";
+const POINT_BENCH_MAGIC: [u8; 4] = *b"R16Q";
 #[derive(Clone, Debug)]
 pub struct Node {
     pub peer: SocketAddr,
@@ -74,7 +74,7 @@ pub struct Cluster {
     spreader: bool,
     idle_proposals: bool,
     weak_mvc_all: bool,
-    ordered_point: bool,
+    policy: Option<crate::v16_policy::Policy>,
 }
 fn invalid(s: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, s)
@@ -120,12 +120,12 @@ impl Cluster {
             spreader: false,
             idle_proposals: true,
             weak_mvc_all: false,
-            ordered_point: false,
+            policy: None,
         })
     }
 
     fn peer_magic(&self) -> [u8; 4] {
-        if self.ordered_point {
+        if self.policy.is_some() {
             POINT_BENCH_MAGIC
         } else {
             MAGIC
@@ -191,8 +191,8 @@ async fn outbound_connect(c: &Cluster, own: PeerId, peer: PeerId) -> io::Result<
     s.write_u8(c.proposal_mode()).await?;
     s.write_u16(own.0).await?;
     s.write_u16(peer.0).await?;
-    if c.ordered_point {
-        s.write_all(v16_point::policy().peer_descriptor()).await?;
+    if let Some(policy) = c.policy {
+        s.write_all(policy.peer_descriptor()).await?;
     }
     Ok(s)
 }
@@ -226,8 +226,7 @@ async fn inbound_hello(c: &Cluster, own: PeerId, s: &mut TcpStream) -> io::Resul
     if s.peer_addr()?.ip() != p.peer.ip() {
         return Err(invalid("peer address mismatch"));
     }
-    if c.ordered_point {
-        let policy = v16_point::policy();
+    if let Some(policy) = c.policy {
         let mut descriptor = vec![0; policy.peer_descriptor().len()];
         s.read_exact(&mut descriptor).await?;
         if !policy.accepts_peer(&descriptor) {
@@ -327,7 +326,7 @@ async fn peer_reader(
         )
         .await
         .map_err(io::Error::other)??;
-        let message = wire::decode_in(&bytes, Some(&retained));
+        let message = wire::decode_in_policy(&bytes, Some(&retained), c.policy);
         if bytes.capacity() > wire::LEGACY_FRAME {
             bytes = Vec::with_capacity(wire::LEGACY_FRAME);
         }
@@ -824,6 +823,7 @@ fn application_loop(
                 };
                 match &requests {
                     DecodedBatch::Binary(body) => store.binary(body, &mut reply),
+                    DecodedBatch::V16(_) => return Err(invalid("canonical V16 backend inactive")),
                     _ => {
                         for request in requests.as_slice() {
                             reply(store.scalar(request.operation));
@@ -1110,6 +1110,12 @@ impl Router {
     ) -> io::Result<()> {
         let count = replies.len();
         let sequence = self.sequence;
+        if batch != self.origin.batch(sequence)
+            || BatchId::of(&command) != batch
+            || batch::len(&command) != count
+        {
+            return Err(invalid("router batch identity or operation count mismatch"));
+        }
         let lane = pipeline::partition(sequence, self.origin.peer.0, self.lanes);
         self.sequence = sequence
             .checked_add(1)
@@ -1794,8 +1800,9 @@ pub async fn serve(mut c: Cluster, own: PeerId) -> io::Result<()> {
         .ok_or(invalid("local ID"))?
         .clone();
     c.weak_mvc_all = setting_range("RABIA_WEAK_MVC_ALL", 0, 0, 1)? == 1;
-    c.ordered_point = setting_range("RABIA_V16_POINT_BENCH", 0, 0, 1)? == 1;
-    let ordered_point = c.ordered_point;
+    let ordered_point = setting_range("RABIA_V16_POINT_BENCH", 0, 0, 1)? == 1;
+    c.policy = ordered_point.then(v16_point::policy);
+    let policy = c.policy;
     eprintln!(
         "EXPERIMENT application_backend={}",
         if ordered_point {
@@ -1920,6 +1927,9 @@ pub async fn serve(mut c: Cluster, own: PeerId) -> io::Result<()> {
             let mut o =
                 Orderer::new_stateless(config, own, c.seed, limits).map_err(io::Error::other)?;
             o.configure_lane(lane as u16, lanes);
+            if let Some(policy) = policy {
+                o.configure_policy(policy);
+            }
             o.configure_recovery_bytes(future_bytes, catchup_bytes);
             o.configure_spreader(c.spreader, profile);
             o.configure_idle_proposals(c.idle_proposals);
@@ -1956,8 +1966,8 @@ pub async fn serve(mut c: Cluster, own: PeerId) -> io::Result<()> {
     let m = metrics.clone();
     let apply_reply = reply_tx.clone();
     worker("rabia-apply", fault_tx.clone(), move || {
-        if ordered_point {
-            v16_point::run(app_rx, apply_reply, m, origin)
+        if let Some(policy) = policy {
+            v16_point::run(app_rx, apply_reply, m, origin, policy)
         } else {
             application_loop(app_rx, apply_reply, m, origin)
         }
@@ -2336,10 +2346,27 @@ mod tests {
         let mut legacy = Cluster::parse("1\n2\n127.0.0.1:10000 127.0.0.1:10001\n127.0.0.1:10002 127.0.0.1:10003\n127.0.0.1:10004 127.0.0.1:10005\n").unwrap();
         legacy.nodes[1].peer = listener.local_addr().unwrap();
         let mut ordered = legacy.clone();
-        ordered.ordered_point = true;
+        ordered.policy = Some(v16_point::policy());
+        let policy = ordered.policy.unwrap();
+        let mut mismatch = ordered.clone();
+        mismatch.policy = crate::v16_policy::Policy::point(
+            policy.application(),
+            crate::v16_wire::CommandLimits {
+                key_bytes: policy.commands().key_bytes - 1,
+                ..policy.commands()
+            },
+        );
+        assert!(mismatch.policy.is_some());
+        let mut canonical = ordered.clone();
+        canonical.policy =
+            crate::v16_policy::Policy::new(policy.application(), policy.commands());
+        assert!(canonical.policy.is_some());
         for (sender, receiver, expected) in [
             (&legacy, &ordered, false),
             (&ordered, &legacy, false),
+            (&ordered, &ordered, true),
+            (&mismatch, &ordered, false),
+            (&canonical, &ordered, false),
             (&ordered, &ordered, true),
         ] {
             let (sent, accepted) = tokio::join!(

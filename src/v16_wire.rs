@@ -119,24 +119,9 @@ impl CommandBatch {
     /// values. A transport must separately bound frame allocation at ingress.
     pub fn decode(payload: SharedPayload, limits: CommandLimits) -> Result<Self, WireError> {
         let bytes = payload.as_slice();
-        if bytes.len() > limits.batch_bytes {
-            return Err(WireError::SizeLimit);
-        }
-        let mut reader = Reader { bytes, position: 0 };
-        if reader.array::<3>()? != COMMAND_MAGIC {
-            return Err(WireError::Malformed);
-        }
-        if reader.byte()? != VERSION {
-            return Err(WireError::UnsupportedVersion);
-        }
-        let count = checked_count(usize::from(reader.byte()?), limits.operations)?;
+        let (mut reader, count) = command_reader(bytes, limits)?;
         let mut checked = Vec::with_capacity(usize::from(count));
-        for _ in 0..count {
-            checked.push(reader.operation(limits)?);
-        }
-        if reader.position != bytes.len() {
-            return Err(WireError::Trailing);
-        }
+        read_commands(&mut reader, count, limits, |fields| checked.push(fields))?;
         let fields = checked
             .into_iter()
             .map(|fields| fields.retain_value(bytes, limits.value_bytes))
@@ -227,6 +212,44 @@ impl Fields<SharedPayload> {
             },
         }
     }
+}
+
+/// Validate a complete canonical body without allocating field owners or a
+/// descriptor vector. The materializing decoder uses the same parser.
+pub fn validate_command(bytes: &[u8], limits: CommandLimits) -> Result<usize, WireError> {
+    let (mut reader, count) = command_reader(bytes, limits)?;
+    read_commands(&mut reader, count, limits, |_| {})?;
+    Ok(usize::from(count))
+}
+
+fn command_reader(bytes: &[u8], limits: CommandLimits) -> Result<(Reader<'_>, u8), WireError> {
+    if bytes.len() > limits.batch_bytes {
+        return Err(WireError::SizeLimit);
+    }
+    let mut reader = Reader { bytes, position: 0 };
+    if reader.array::<3>()? != COMMAND_MAGIC {
+        return Err(WireError::Malformed);
+    }
+    if reader.byte()? != VERSION {
+        return Err(WireError::UnsupportedVersion);
+    }
+    let count = checked_count(usize::from(reader.byte()?), limits.operations)?;
+    Ok((reader, count))
+}
+
+fn read_commands(
+    reader: &mut Reader<'_>,
+    count: u8,
+    limits: CommandLimits,
+    mut visit: impl FnMut(Fields<Range<usize>>),
+) -> Result<(), WireError> {
+    for _ in 0..count {
+        visit(reader.operation(limits)?);
+    }
+    if reader.position != reader.bytes.len() {
+        return Err(WireError::Trailing);
+    }
+    Ok(())
 }
 
 fn checked_count(count: usize, limit: usize) -> Result<u8, WireError> {
@@ -609,7 +632,12 @@ mod tests {
         };
         let batch = CommandBatch::encode(&[op], LIMITS).unwrap();
         let bytes = batch.payload().as_slice();
+        assert_eq!(validate_command(bytes, LIMITS), Ok(1));
         for length in 0..bytes.len() {
+            assert_eq!(
+                validate_command(&bytes[..length], LIMITS),
+                Err(WireError::Truncated)
+            );
             assert!(matches!(
                 CommandBatch::decode(payload(&bytes[..length]), LIMITS),
                 Err(WireError::Truncated)
@@ -629,6 +657,7 @@ mod tests {
         ] {
             let mut corrupted = bytes.to_vec();
             corrupted[offset] = byte;
+            assert_eq!(validate_command(&corrupted, LIMITS), Err(error));
             assert!(matches!(
                 CommandBatch::decode(payload(&corrupted), LIMITS),
                 Err(actual) if actual == error
@@ -636,6 +665,7 @@ mod tests {
         }
         let mut trailing = bytes.to_vec();
         trailing.push(0);
+        assert_eq!(validate_command(&trailing, LIMITS), Err(WireError::Trailing));
         assert!(matches!(
             CommandBatch::decode(payload(&trailing), LIMITS),
             Err(WireError::Trailing)
