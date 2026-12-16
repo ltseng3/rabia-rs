@@ -78,8 +78,18 @@ count and more, key metadata, delete/recreation, invalid empty key and
 duplicate writes in an unselected Txn branch, and a post-error read.
 It fails on the first mismatch while retaining evidence. Transaction
 execution and positive modifying-branch cases remain open. The gateway
-does not replace the future native gRPC adapter tests. Binary digest has
-not yet been obtained/locked and no live server comparison has run here.
+does not replace the future native gRPC adapter tests. The exact Linux x86-64 release archive and executable digests are now
+recorded in `reference/v16-etcd.sha256` (the original `reference/sources.lock`
+is unchanged). The CI job downloads the official release archive and
+SHA256SUMS, validates the official checksum, extracts the executable, checks
+both locked digests, and runs the differential comparison. Actual live
+result: **22/22 matched**, server version 3.6.15, cluster/storage 3.6.0,
+exit 0. Empty-key Put and duplicate-key Txn in the unselected branch returned
+HTTP 400 / gRPC code 3 with the upstream error messages. Evidence includes
+raw server.log and oracle.json. The first verified artifact is
+[oracle run 49837452311](https://github.com/ltseng3/rabia-rs/actions/runs/49837452311),
+[artifact 17019570585](https://github.com/ltseng3/rabia-rs/actions/runs/49837452311/artifacts/17019570585)
+(zip SHA-256 `65ede2027e8b84dfc386dbcab36d4efe2773f1e61e848a539c1c0ff8f98b7c7f`).
 
 **Local verification actually performed.** On the isolated new files,
 `python3 -m unittest discover -s tests/python -v` passed 11/11 tests;
@@ -97,8 +107,7 @@ Published file blobs match the locally tested content:
 | tests/python/test_v16_etcd_oracle.py | 7ab568c807e9bfdf87bf732c5a0cb0a413260c819434120e30508edfb5d81def |
 
 Run the live oracle with the executable from a release archive whose official
-checksum has been verified, then record the exact executable digest in the
-reference artifact lock before accepting the oracle:
+checksum and locked archive/executable digests have been verified:
 
 ```bash
 python3 checks/v16_etcd_oracle.py --etcd /path/to/etcd \
@@ -111,8 +120,9 @@ O(n log n) for a full sorted scan or copied mutation and unbounded in history
 size; it must never be used on the service hot path. The oracle is deliberately
 small and single-node, checks application semantics rather than consensus,
 and has no throughput significance. No production Rust code, consensus,
-payload or response paths, reference lock, original proofs, dependency pins
-or 59 negative controls changed in this increment. Therefore no production
+payload or response paths, original reference lock, original proofs or
+dependency pins changed in this increment. The original 59 proof controls
+remain unchanged; three new application controls were appended. Therefore no production
 performance change is expected; no new performance measurement is claimed.
 
 **Ordered index investigation (source inspection only).** The pinned
@@ -129,15 +139,76 @@ Check cursor availability in normal pinned Rust as well as Verus.
 If no efficient proven bounded scan is available, return the library gap
 and alternatives for review rather than implementing a custom tree or
 adding an unjustified assumption. Stdlib contracts remain in the TCB.
-Source inspection is not a successful proof spike.
+`checks/run_v16_index_probe.sh` now generates and runs isolated pinned-Rust
+functional tests (equal content in distinct allocations, exact interval and
+prefix boundary scans) and an independently verified primitive comparison
+control. It records separate stable-cursor, Vec<u8> ordering-law and direct
+Range verification attempts with complete exit status/logs. The exploratory
+probes are deliberately non-gating, while functional and primitive controls
+must pass. The [probe CI](https://github.com/ltseng3/rabia-rs/actions/runs/49838947468)
+step succeeded; the full probe artifact and individual exit statuses must be
+inspected before choosing the production index. Source inspection and
+functional tests alone are not a successful byte-key scan proof.
+
+**Machine-checked application core.** `spec/v16_application_model.rs` uses a
+mathematical Map<Seq<u8>, Entry>, not a tree. It defines initial state,
+valid key metadata, unsigned-byte lexicographic interval membership, a
+relational ordered-prefix Range contract including count/more, and Put and
+DeleteRange transitions. `initial_valid`, `put_contract`, `delete_contract`,
+and `lifecycle_witness` check metadata/revision bounds, exact previous values,
+creation/update/recreation, removal of the matching set, preservation of
+unrelated keys and no mutation on errors. The lifecycle witness demonstrates
+non-vacuity, including an identical-value Put. This proves abstract keyspace
+transitions, not the Python model or actual runtime, not an executable range
+scan or existence of the ordered enumeration, not full logical-ID, slot,
+transaction or client-boundary refinement.
+
+**Exact CI evidence.** Commit `147d27b9807d7b5c42a41d3a9544f7211c88a5d8`:
+[Rust CI 49838295645](https://github.com/ltseng3/rabia-rs/actions/runs/49838295645)
+and [formal CI 49838295971](https://github.com/ltseng3/rabia-rs/actions/runs/49838295971)
+both completed successfully. Rust debug/release tests, TCP and recovery
+checks, Python/harness dry runs, formatting and Clippy with warnings denied,
+parent/candidate SMT, pinned Verus `--no-cheating`, and original Coq all passed.
+The pinned verifier reports 4 verified / 0 errors for the new model; source
+SHA-256 `831e99f236a2c659ae4558888323433d2b5500a8794df2b7b16db5745a312969`.
+All 62/62 mutation controls rejected with actual proof errors. The new
+mutations (wrong Put revision, reset existing version, keep deleted keys)
+each produced 3 verified / 1 error, exit 1. Downloaded and inspected
+[formal artifact 17017609793](https://github.com/ltseng3/rabia-rs/actions/runs/49838295971/artifacts/17017609793)
+(zip SHA-256 `460e316e7037e6c717da8f533cce4ac1bd2374d5e67d6e02848f413cabce7b12`).
+`.github/workflows/rust.yml` adds the oracle as a separate job and relevant
+path triggers; `.github/workflows/proofs.yml` adds the abstract model and
+index investigation steps with evidence artifacts. `checks/check_verus_mutations.py`
+adds three cases and copies the new spec to the isolated mutation workspace.
+No claim that the later documentation/probe commits are covered by the
+147d27b checkpoint; see their individual CI runs.
+
+**V16b review proposal.** Prefer one authoritative `BTreeMap` with canonical
+owned byte keys and immutable shared values, subject to successful library
+integration proof. Exact lookups, half-open intervals, prefix normalization
+(including all-0xff), open ends, ascending byte order, current revision,
+keys_only/count_only and prev_kv are the proposed initial subset. Keep full
+count separate from limit; it can require scanning the entire matching set.
+Reject unsupported sorting, historical options and unsupported filters
+explicitly. Propose deterministic scan-work, response-byte and mutation
+bounds; an oversized read returns an explicit error, and oversized
+DeleteRange must be rejected before any mutation. Exact numerical thresholds,
+error status mappings, normalization and resource-accounting rules require
+owner review. No stable multi-request pagination before MVCC. Do not use
+local pressure or wall-clock time to alter committed results. Proof plan:
+byte comparison laws, content identity across allocations, exact interval
+soundness/completeness/order, unrelated-key frame, revision and metadata
+refinement, preflight atomicity and real negative controls.
 
 **Outstanding acceptance gates.** This is a partial candidate, not a
-verified V16a checkpoint. The local environment lacks network Git clone,
-Rust 1.99.1, Verus 0.2026.10.18.7d82994 and etcd; full Rust/SMT/Verus/Coq
-and all historical mutation controls must pass for the exact candidate.
-Machine-checked application model and proofs, proof-spike executable source,
-new genuine negative proof controls, observability increment and overhead
-measurements are not complete. No new end-to-end, durability or strict
+completed verified V16a checkpoint. The local environment lacks network Git
+clone, Rust/Verus/etcd and usable CloudLab credentials; remote CI supplied the
+actual verification evidence above. Full slot and logical-request
+machine-checked composition, transaction validation/branch semantics,
+physical byte-index proof spike and its negative controls, actual reply
+refinement, observability increment and measured overhead are not complete.
+Historical performance diagnosis is deferred per owner instruction. No
+runtime instrumentation or performance claims are included in this increment. No new end-to-end, durability or strict
 serializability claim. Independent review remains mandatory. Before V16b:
 settle deterministic scan/result/affected-key/change-record limits, atomic
 oversize failure, normalized wire schema, transaction semantics, logical ID
