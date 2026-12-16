@@ -30,7 +30,7 @@ from client import BINARY_MAX_BODY, FMT, frame
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 Q = shlex.quote
-MAX_OFFERED_OPS_S = 1_300_000
+MAX_OFFERED_OPS_S = 2_200_000
 MAX_CONSENSUS_BATCH = 128
 _PEER_MAX_FRAME = BINARY_MAX_BODY + 62
 _BYTE_SETTINGS = {

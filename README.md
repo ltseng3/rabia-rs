@@ -2545,3 +2545,137 @@ per block); 16 untimed warmup blocks precede each case. The reported
 upper median is elapsed ns/op, not a CPU or allocation count. CI
 runs a four-block functionality smoke only, with no latency threshold.
 No kernel contracts, proof sources or trusted adapter changes.
+
+## V16b.2c — bounded point normalization and compact application outcomes (candidate)
+
+**Evidence motivating the change.** The owner's single-repeat D-repeat archive
+at `9910956` supplied a matched 1.3M RC01 4-byte key/8-byte value, 50% write
+control: ordered instrumented-off 1,299,375 ops/s, p99 4.57 ms, busiest apply
+72.6% (~559 CPU ns/client completion per replica). The corrected
+observability checkpoint `aa16165accb1030859d19cf99ccc5112c40b5c53` changes
+only the point microbenchmark's formatting; its Rust and formal CI passed.
+The subsequent local capacity probes used 384 clients, batch 128/group 64,
+16 lanes, four ordering/client workers, four rounds, majority, 1 s recovery,
+1 GiB each retained body budget and 256 MiB peer queue; 1 s warmup/5 s
+measurement. The legacy control at 12 cores/six peer workers completed
+2,045,399 ops/s at 2.05M offered (p99 6.69 ms, busiest apply 25.6%, 192
+future count drops). Ordered A (8/4) at 1.7M offered completed 1,681,199
+(p99 16.02 ms, busiest apply 96.4%). Ordered C (12/6) at 1.7/1.85/2.05M
+offered completed 1,671,086/1,716,896/1,828,528 (p99 18.01/27.02/22.22 ms,
+busiest apply 94.2/98.6/99.6%). Ordered D (16/8) at 1.85/2.05M completed
+1,760,768/1,881,141 (p99 20.79/26.60 ms, busiest apply 98.0/98.8%).
+D at 2.05M delivered only 91.76% and had 1,086 future count drops; it
+used 6.50 of 16 server core equivalents on average. These are short,
+single trials from owner stdout, not a sustained acceptance result.
+Client completion counts are not synchronized application-execution
+counts; CPU ns/op estimates are diagnostic. The combination motivates
+reducing sequential apply work, not changing the quorum or widening
+the application window. No performance result for this new code yet.
+
+**2c.1–2: normalization and ownership.** `src/binary.rs` exposes the same
+Reader's validated field offsets through `visit_point_ranges`; existing
+`visit_points` delegates and retains the same tags, limits, exact count,
+truncation and trailing-byte checks. No new parser or codec. The runtime
+point owner allocates one descriptor Vec at MAX_BATCH and clears it
+between slots (before any blocking reply enqueue). Binary keys are slices
+of the current immutable command, through those checked offsets; scalar
+keys are inline [u8;4], not separately allocated Vecs. The operation Vec
+still contains borrowed operations and is allocated per nonempty batch;
+keeping it scoped avoids lifetime erasure, unsafe, or pinning earlier
+commands. Put values still copy into independent SharedPayload owners,
+exactly as before; no small stored value now pins a large entire command.
+No change to binary/scalar shared namespace, ordering, field bounds or
+activation. Malformed bodies cannot reach installation; partially prepared
+descriptors are discarded on terminal error or before the next prepare.
+The descriptor buffer is bounded by MAX_BATCH; not an RSS accounting
+claim. Shape field 3 now counts inline scalar key bytes instead of
+heap-owned scalar key bytes, field 4 still counts copied value bytes.
+
+**2c.3–4: compact verified projection and change-buffer recycling.**
+`OrderedApplication::install_point_slot` is an additional verified
+point-adapter entry, using the same ApplicationOrder::install, slot
+bound, replay key and full application_step/batch_steps relation as
+the original install_slot. It returns PointInstalled (Empty, Replay,
+Applied) with one compact result per original position, retaining the
+exact error, logical change and response-entry counts, and only the
+first response value on the origin (including present empty values).
+It moves that value out of the full response rather than cloning it.
+Non-origin replicas retain no value in the compact result. The
+execute_point_batch loop retains the full outcomes and state trace in
+ghost state and proves the positional projection against that full
+witness. The original canonical full-result installer and its theorem
+are retained. The runtime uses the compact method with the same MAX_BATCH
+and origin predicate; every operation still executes and every error
+is still detected, including an error before subsequent operations.
+No early return truncates execution. The projected interface is not
+an etcd response, watch or MVCC event stream. Existing exact field
+validation and canonical activation guards remain mandatory.
+
+Each operation still constructs its full verified response and change
+images before compacting them immediately. In particular, this is **not**
+a proof that remote response/change construction can be skipped. It
+eliminates keeping the full batch of those objects live and retains
+only compact positional records. For Put, the existing transition body
+is factored into put_reusing_changes, with an internal precondition
+of an empty Vec. The original put delegates using a new empty Vec.
+The compact batch recycles the cleared Put change allocation across
+successful puts, including across intervening reads/deletes. A failed
+Put may discard its scratch; no stale change can survive. Clearing
+releases the entry/value owners before the next operation, while the
+allocation remains bounded by the Put change cardinality (one).
+Range/DeleteRange still materialize their vectors and execute their
+original preflight and mutation paths. Reusing a Vec rather than
+changing the public Change/Applied representations keeps their existing
+specifications, oracle, reply-budget size accounting and future watch
+semantics intact; Vec push may reserve extra capacity on its first
+allocation. The compact path still allocates an operation vector and
+a compact result vector per nonempty batch. This is an incremental
+optimization, not a complete removal of per-operation allocation.
+Future work may avoid physical remote response construction or use
+inline payloads, but must prove all logical outcomes and deterministic
+limit errors, preserve the original full path for actual V16 replies,
+and account for retained backing/temporary storage before activation.
+
+**Observability and correctness.** Stage 3 (applied install) now
+includes per-operation projection/disposal and change-buffer recycling,
+previously much of that was stage 4; compare the sum of stage 3+4 and
+synchronized thread CPU rather than directly comparing stage 3 or 4
+alone. No new clocks on disabled path. Existing shape counts and
+reply position are preserved. Added executable full-versus-compact
+differential histories (including errors, arbitrary byte range shapes,
+empty values, repeated keys, different incarnations, replay, empty
+slots and full metadata snapshots) plus bounded normalization reuse
+test. New proof mutations target projected outcome, empty-slot result,
+and wrong operation position. The same reviewed index source and
+seven trust sites, original proof statements, no-cheating/source-audit
+gates, pinned tools and oracle remain; no new trusted function,
+unsafe, dependency, or protocol/wire change. Treat failed CI as
+a blocker, not a completed checkpoint. No end-to-end or durable
+linearizability claim.
+
+**Reproducible capacity probes.** Controller-only offered-rate bound
+in experiments/run.py increases from 1.3M to 2.2M; no change to
+MAX_BATCH, protocol or existing D-repeat defaults. Checked-in
+v16-point-capacity-{c,d,legacy}.json reproduce the resource
+configurations above, with C also including the 1.3M control under
+matched hardware. From node4, on the exact committed candidate:
+
+```sh
+python3 experiments/run.py --replicas 3 --suite experiments/suites/v16-point-capacity-c.json --dry-run
+python3 experiments/run.py --replicas 3 --suite experiments/suites/v16-point-capacity-c.json
+python3 experiments/run.py --replicas 3 --suite experiments/suites/v16-point-capacity-d.json
+python3 experiments/run.py --replicas 3 --suite experiments/suites/v16-point-capacity-legacy.json
+```
+
+For an attribution repeat, use the existing D-repeat driver at 1.3M
+with five rotated repetitions; compare this candidate also to
+aa16165a on matched C hardware using separate committed harness-rate
+adjustment only. Once short probes are healthy, repeat/rotate both
+revisions, preserve raw logs, verify source/binary hashes and check
+retained-body capacity before extending duration (no history GC).
+Provisional target from the owner's discussion: 2M completed at
+>=99% offered delivery, busiest apply <=80% (<=400 ns per client
+completion), preferably 300–350 ns, p99 <=10 ms, no unexpected
+rejections/unknowns/drop/refusals; the previously approved 1.3M
+regression gates remain. These are diagnostic point-workload goals,
+not acceptance of canonical V16, full etcd, or durability.

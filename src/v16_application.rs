@@ -637,7 +637,7 @@ impl Application {
                 _ => (self.execute(&operations[i]), scratch),
             };
             proof {
-                assert(application_step(&past.last(), self, &operations[i], outcome));
+                assert(application_step(&past.last(), self, &operations@[i as int], outcome));
             }
             let (projected, returned) = compact_point(outcome, keep_value);
             scratch = if matches!(operations[i], Operation::Put { .. }) {
@@ -1681,6 +1681,81 @@ mod tests {
         ));
         assert_eq!(app.revision(), 4);
         assert_eq!(app.next_slot(), Slot(4));
+    }
+
+    // Compare the compact installer to the original public full-result
+    // installer, independently inspecting the original response and state.
+    #[test]
+    fn compact_installer_matches_full_results_and_metadata() {
+        let empty = SharedPayload::from_vec(vec![], 0).unwrap();
+        let value = SharedPayload::from_vec(vec![0, 255, 9], 3).unwrap();
+        for keep in [false, true] {
+            let mut full = OrderedApplication::new(LIMITS);
+            let mut compact = OrderedApplication::new(LIMITS);
+            let operations = || {
+                [
+                    Operation::Put { key: b"a", value: &empty, prev_kv: true },
+                    Operation::Put { key: b"a", value: &value, prev_kv: true },
+                    Operation::Put { key: b"b", value: &empty, prev_kv: false },
+                    Operation::Range { span: Span::Exact(b"a"), limit: 1, keys_only: false, count_only: false },
+                    Operation::Range { span: Span::From(b"a"), limit: 0, keys_only: false, count_only: false },
+                    Operation::Range { span: Span::Exact(b"a"), limit: 1, keys_only: true, count_only: false },
+                    Operation::Range { span: Span::Exact(b"a"), limit: 0, keys_only: false, count_only: true },
+                    Operation::Range { span: Span::Exact(b"missing"), limit: 1, keys_only: false, count_only: false },
+                    Operation::Put { key: b"", value: &empty, prev_kv: true },
+                    Operation::DeleteRange { span: Span::From(b"a"), prev_kv: true },
+                    Operation::DeleteRange { span: Span::Exact(b"missing"), prev_kv: true },
+                    Operation::Put { key: b"c", value: &value, prev_kv: false },
+                ]
+            };
+            assert_eq!(
+                compact.install_point_slot(1, Some(batch(1, 1)), &operations(), MAX_BATCH, keep),
+                Err(InstallError::Slot(SlotError::OutOfOrder))
+            );
+            assert_eq!(
+                compact.install_point_slot(0, Some(batch(1, 1)), &[], MAX_BATCH, keep),
+                Err(InstallError::Slot(SlotError::BatchKind))
+            );
+            assert_eq!(
+                compact.install_point_slot(0, Some(batch(1, 1)), &operations(), 1, keep),
+                Err(InstallError::BatchTooLarge)
+            );
+            for sequence in 0..32u64 {
+                let slot = sequence * 3;
+                let id = batch(sequence / 2, 1 + sequence % 2);
+                let ops = operations();
+                let Installed::Applied { batch: a, results: expected } =
+                    full.install(Slot(slot), Some(id), &ops).unwrap() else { panic!() };
+                let PointInstalled::Applied { batch: b, results: actual } =
+                    compact.install_point_slot(slot, Some(id), &ops, MAX_BATCH, keep).unwrap()
+                    else { panic!() };
+                assert_eq!(a, b);
+                assert_eq!(actual.len(), expected.len());
+                for (expected, actual) in expected.into_iter().zip(actual) {
+                    match (expected, actual) {
+                        (Err(a), Err(b)) => assert_eq!(a, b),
+                        (Ok(a), Ok(b)) => {
+                            let (count, first) = match a.response {
+                                Response::Range { entries, .. } => (entries.len(), entries.into_iter().next()),
+                                Response::Put { previous } => (usize::from(previous.is_some()), previous),
+                                Response::DeleteRange { previous, .. } => (previous.len(), previous.into_iter().next()),
+                            };
+                            assert_eq!(b.entry_count, count);
+                            assert_eq!(b.change_count, a.changes.len());
+                            assert_eq!(b.value, if keep { first.and_then(|entry| entry.value) } else { None });
+                        }
+                        _ => panic!("changed operation status"),
+                    }
+                }
+                assert_eq!(snapshot(&full.application), snapshot(&compact.application));
+                assert_eq!(full.install(Slot(slot + 1), Some(id), &ops), Ok(Installed::Replay));
+                assert_eq!(compact.install_point_slot(slot + 1, Some(id), &ops, MAX_BATCH, keep), Ok(PointInstalled::Replay));
+                assert_eq!(full.install(Slot(slot + 2), None, &[]), Ok(Installed::Empty));
+                assert_eq!(compact.install_point_slot(slot + 2, None, &[], MAX_BATCH, keep), Ok(PointInstalled::Empty));
+                assert_eq!(full.next_slot(), compact.next_slot());
+                assert_eq!(snapshot(&full.application), snapshot(&compact.application));
+            }
+        }
     }
 
     #[test]

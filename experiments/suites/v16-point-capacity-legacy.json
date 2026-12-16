@@ -1,0 +1,72 @@
+{
+  "name": "v16-point-capacity-legacy",
+  "pipeline_lanes": [
+    16
+  ],
+  "consensus_workers": [
+    4
+  ],
+  "consensus_batches": [
+    128
+  ],
+  "transport_batches": [
+    64
+  ],
+  "total_clients": [
+    384
+  ],
+  "server_cores": 12,
+  "client_cores": 16,
+  "client_workers": 4,
+  "peer_workers": 6,
+  "peer_batch": 16,
+  "pipeline_rounds": 4,
+  "app_window": 64,
+  "keys": 64,
+  "write_pct": 50,
+  "warmup_seconds": 1,
+  "duration_seconds": 5,
+  "drain_gap_seconds": 1,
+  "request_timeout": 10,
+  "repetitions": 1,
+  "seed": 2026,
+  "batch_wait_us": [
+    500
+  ],
+  "offered_ops_s": [
+    2050000
+  ],
+  "send_lag_us": 5000,
+  "admission_operations": 32768,
+  "profile": true,
+  "batch_spreader": [
+    0
+  ],
+  "idle_proposals": [
+    1
+  ],
+  "queue_capacity": 65536,
+  "client_connections": 4096,
+  "idle_grace_us": [
+    0
+  ],
+  "weak_mvc_all": [
+    0
+  ],
+  "recovery_interval_ms": [
+    1000
+  ],
+  "client_protocol": "binary",
+  "key_bytes": 4,
+  "value_bytes": 8,
+  "v16_point_bench": 0,
+  "v16_sample_every": 0,
+  "v16_pool_snapshot": 0,
+  "admission_bytes": 33554432,
+  "retained_client_bytes": 1073741824,
+  "retained_peer_bytes": 1073741824,
+  "peer_queue_bytes": 268435456,
+  "binary_batch_target_bytes": 262144,
+  "future_consensus_bytes_per_lane": 4194304,
+  "catchup_page_bytes": 4194304
+}
