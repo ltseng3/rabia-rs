@@ -1,7 +1,8 @@
-use crate::kv::{Operation, Response, Store};
+use crate::binary_store::{BinaryStore, Blob};
+use crate::kv::{Operation, Response};
 use crate::payload::SharedPayload;
 use crate::wire::DecodeError;
-use std::{borrow::Borrow, collections::BTreeMap, ops::Range};
+use std::ops::Range;
 
 /// The length of a singleton batch is the client request size limit.
 pub const MAX_BATCH_BYTES: usize = 1_572_864;
@@ -57,51 +58,6 @@ pub(crate) fn encode(
         }
     }
     Ok(out)
-}
-
-#[derive(Clone, Debug)]
-enum Blob {
-    Scalar { bytes: [u8; 8], len: usize },
-    Shared(SharedPayload, Range<usize>),
-}
-
-impl Blob {
-    fn key(n: u32) -> Self {
-        let mut bytes = [0; 8];
-        bytes[..4].copy_from_slice(&n.to_be_bytes());
-        Self::Scalar { bytes, len: 4 }
-    }
-
-    fn value(n: u64) -> Self {
-        Self::Scalar {
-            bytes: n.to_be_bytes(),
-            len: 8,
-        }
-    }
-}
-impl Borrow<[u8]> for Blob {
-    fn borrow(&self) -> &[u8] {
-        match self {
-            Self::Scalar { bytes, len } => &bytes[..*len],
-            Self::Shared(body, range) => &body.as_slice()[range.clone()],
-        }
-    }
-}
-impl PartialEq for Blob {
-    fn eq(&self, other: &Self) -> bool {
-        self.cmp(other).is_eq()
-    }
-}
-impl Eq for Blob {}
-impl PartialOrd for Blob {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-impl Ord for Blob {
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        Borrow::<[u8]>::borrow(self).cmp(other.borrow())
-    }
 }
 
 struct Entry {
@@ -189,14 +145,12 @@ pub(crate) fn partition(
     batches
 }
 
-/// Maps byte keys to stable local handles for the existing sequential Store.
-/// The Store owns presence and returns the previous handle; the side table
-/// owns the bytes for that handle. No handles cross the wire or enter consensus.
-#[derive(Default)]
-pub(crate) struct ApplicationStore {
-    store: Store,
-    keys: BTreeMap<Blob, u32>,
-    values: Vec<Option<Blob>>,
+pub(crate) struct ApplicationStore(BinaryStore);
+
+impl Default for ApplicationStore {
+    fn default() -> Self {
+        Self(BinaryStore::new())
+    }
 }
 
 #[derive(Debug)]
@@ -204,7 +158,7 @@ pub(crate) struct AppliedValue(Option<Blob>);
 
 impl AppliedValue {
     pub(crate) fn as_bytes(&self) -> Option<&[u8]> {
-        self.0.as_ref().map(Borrow::borrow)
+        self.0.as_ref().map(Blob::bytes)
     }
 
     pub(crate) fn scalar(&self) -> Option<Response> {
@@ -218,35 +172,16 @@ impl AppliedValue {
 }
 
 impl ApplicationStore {
-    fn execute(&mut self, tag: u8, key: Blob, value: Option<Blob>) -> AppliedValue {
-        let index = match self.keys.get(Borrow::<[u8]>::borrow(&key)) {
-            Some(&index) => index,
-            None if tag != 1 => return AppliedValue(None),
-            None => {
-                // The global slot cap times MAX_BATCH is below u32::MAX.
-                let index = u32::try_from(self.values.len()).expect("application key limit");
-                self.keys.insert(key, index);
-                self.values.push(None);
-                index
-            }
-        };
-        let stored = &mut self.values[index as usize];
-        if tag == 0 {
-            return AppliedValue(self.store.get(index).and(stored.clone()));
-        }
-        let present = value.is_some().then_some(u64::from(index));
-        let previous = self.store.write(index, present);
-        AppliedValue(previous.and(std::mem::replace(stored, value)))
-    }
-
     pub(crate) fn scalar(&mut self, op: Operation) -> AppliedValue {
-        match op {
-            Operation::Get { key } => self.execute(0, Blob::key(key), None),
-            Operation::Put { key, value } => {
-                self.execute(1, Blob::key(key), Some(Blob::value(value)))
-            }
-            Operation::Delete { key } => self.execute(2, Blob::key(key), None),
-        }
+        let value = match op {
+            Operation::Get { key } => self.0.get(&Blob::InlineKey(key.to_be_bytes())),
+            Operation::Put { key, value } => self.0.write(
+                Blob::InlineKey(key.to_be_bytes()),
+                Some(Blob::InlineValue(value.to_be_bytes())),
+            ),
+            Operation::Delete { key } => self.0.write(Blob::InlineKey(key.to_be_bytes()), None),
+        };
+        AppliedValue(value)
     }
 
     pub(crate) fn binary(&mut self, body: &SharedPayload, mut reply: impl FnMut(AppliedValue)) {
@@ -254,11 +189,19 @@ impl ApplicationStore {
             bytes: body.as_slice(),
             pos: 1,
         };
+        let shared = |range: Range<usize>| {
+            Blob::from_body(body, range.start, range.end).expect("validated byte range")
+        };
         for _ in 0..body.as_slice()[0] {
             let e = reader.next().expect("validated binary operation");
-            let key = Blob::Shared(body.share(), e.key);
-            let value = e.value.map(|range| Blob::Shared(body.share(), range));
-            reply(self.execute(e.tag, key, value));
+            let key = shared(e.key);
+            let previous = match e.tag {
+                0 => self.0.get(&key),
+                1 => self.0.write(key, e.value.map(shared)),
+                2 => self.0.write(key, None),
+                _ => unreachable!("validated operation tag"),
+            };
+            reply(AppliedValue(previous));
         }
     }
 }

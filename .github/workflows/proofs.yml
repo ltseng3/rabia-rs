@@ -123,6 +123,13 @@ jobs:
           "$VERUS_BIN" --version | tee evidence/payload/version.txt
           sha256sum src/payload.rs | tee evidence/payload/source.sha256
           "$VERUS_BIN" --no-cheating --crate-type=lib src/payload.rs 2>&1 | tee evidence/payload/verification.log
+      - name: Verify executable indexed binary KV
+        shell: bash
+        run: |
+          set -o pipefail
+          mkdir -p evidence/binary-store
+          sha256sum src/binary_store.rs src/payload.rs spec/binary_store_entry.rs | tee evidence/binary-store/source.sha256
+          "$VERUS_BIN" --no-cheating spec/binary_store_entry.rs 2>&1 | tee evidence/binary-store/verification.log
       - name: Reject intentionally broken proof models
         shell: bash
         run: python3 checks/check_verus_mutations.py
@@ -142,6 +149,7 @@ jobs:
             evidence/ledger/
             evidence/batch-apply/
             evidence/payload/
+            evidence/binary-store/
           if-no-files-found: warn
   coq:
     runs-on: ubuntu-24.04

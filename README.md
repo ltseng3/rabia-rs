@@ -6,6 +6,40 @@ For a distributed run, follow the [CloudLab guide](docs/cloudlab.md). After coll
 
 V8 raised the consensus batch cap to 64 and used peer protocol RB06. The [batching comparison](docs/cloudlab.md#compare-consensus-batches-of-32-and-64) pairs batches of 32 and 64 at each supported test lane count on the same build.
 
+## V15b.5b — verified indexed binary point operations
+
+The TCP application owner now uses the same `BinaryStore` for RC01 and
+legacy scalar operations. A B-tree indexed by a verified full-key
+fingerprint selects a bucket. A complete byte comparison then selects the
+entry. Each bucket owns its entries and previous values. The scalar
+handle table and the second, linear scan over the original scalar store
+are gone from the TCP path. Legacy scalar keys and values still use
+inline big-endian bytes. Binary keys and values borrow checked ranges of
+immutable retained payloads. Equal byte strings identify the same key
+across the two client formats and across allocations.
+
+The no-cheating Verus entry point at `spec/binary_store_entry.rs` checks
+the executable source. The model gives each byte sequence an optional
+byte-sequence value. GET returns the prior mapping. PUT and DELETE
+return the prior mapping and set just the requested key. The contracts
+preserve the distinction between an empty value and absence and verify
+the shared-range projection. The proof uses the pinned Verus standard
+library's numeric B-tree, slice, wrapping arithmetic and Arc contracts.
+It adds eight negative controls for key identity, value updates, previous
+values and range selection. The historically scalar standalone ledger
+and its original proofs remain available.
+
+A lookup costs one tree lookup plus full comparison of the candidate
+bucket. Large collision buckets still require a scan, since the
+fingerprint has no collision-resistance guarantee. The index order is by
+fingerprint. An etcd v3 Range adapter will need a verified byte-ordered
+index or another proved way to serve byte-ordered ranges. Tombstones and
+decided logs still retain objects. The decoder, batch-application loop,
+and global runtime refinement are separate proof obligations. A bounded
+concurrent TCP test compares observed replies and final reads with a
+reference map, and mixed-format TCP checks cover applied mutations and
+retries after an unrepresentable scalar reply.
+
 ## V15b.5a — queue diagnostics, capacity outcomes, and RC01 workloads
 
 This checkpoint starts at V15b.4 (`eb27f58217082905c68494469cd2c9d276d70547`).

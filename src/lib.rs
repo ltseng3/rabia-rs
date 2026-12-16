@@ -22,6 +22,7 @@ pub mod kv;
 pub mod ledger;
 pub use rules::payload;
 mod binary;
+mod binary_store;
 mod byte_pool;
 pub mod pipeline;
 pub mod request;

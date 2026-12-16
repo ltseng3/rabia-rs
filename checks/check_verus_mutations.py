@@ -121,6 +121,24 @@ CASES=[
     ("dynamic_tail_ignore_length","rules.rs",
      "if left.len()!=right.len() {return false;}",
      "if false {return false;}"),
+    ("binary_key_compare_ignores_last_byte", "binary_store.rs",
+     "while i < a.len()", "while i < a.len().saturating_sub(1)"),
+    ("binary_key_compare_ignores_length", "binary_store.rs",
+     "if a.len() != b.len() { return false; }", "if a.len() > b.len() { return false; }"),
+    ("binary_index_aliases_first_entry", "binary_store.rs",
+     "if same_key(self.entries[i].key.bytes(), key) { return Some(i); }",
+     "if same_key(self.entries[i].key.bytes(), key) { return Some(0); }"),
+    ("binary_store_drops_existing_value", "binary_store.rs",
+     "let prev = share_value(&self.entries[i].value);", "let prev: Option<Blob> = None;"),
+    ("binary_store_clears_value_on_put", "binary_store.rs",
+     "self.entries[i] = Entry { key, value };", "self.entries[i] = Entry { key, value: None };"),
+    ("binary_store_overwrites_unrelated_key", "binary_store.rs",
+     "self.entries[i] = Entry { key, value };", "self.entries[0] = Entry { key, value };"),
+    ("binary_store_empty_value_disappears", "binary_store.rs",
+     "if value.is_none() {", "if value.is_none() || value.as_ref().unwrap().bytes().is_empty() {"),
+    ("binary_store_returns_whole_body", "binary_store.rs",
+     "slice_subrange(bytes, *start, *end)", "bytes"),
+
 ]
 
 def main():
@@ -131,7 +149,7 @@ def main():
             p=pathlib.Path(td)
             for src in ("weak_mvc.rs","operational.rs","value_carrying.rs"):
                 shutil.copyfile(ROOT/"spec"/src,p/src)
-            for src in ("rules.rs","sender_row.rs","kv.rs","ledger.rs","batch_apply.rs","decided_log.rs","pipeline.rs","sparse_decisions.rs","payload.rs"):
+            for src in ("rules.rs","sender_row.rs","kv.rs","ledger.rs","batch_apply.rs","decided_log.rs","pipeline.rs","sparse_decisions.rs","payload.rs","binary_store.rs"):
                 shutil.copyfile(ROOT/"src"/src,p/src)
             target=p/file
             s=target.read_text()
@@ -142,6 +160,9 @@ def main():
             entry=file
             if file in ("rules.rs","sender_row.rs","kv.rs","payload.rs"):
                 command.append("--crate-type=lib")
+            if file=="binary_store.rs":
+                entry="binary_store_entry.rs"
+                (p/entry).write_text('mod payload;\nmod binary_store;\nfn main() {}\n')
             if file=="ledger.rs":
                 entry="ledger_entry.rs"
                 (p/entry).write_text('pub mod kv;\npub mod rules;\npub mod ledger;\nfn main() {}\n')

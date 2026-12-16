@@ -7,6 +7,7 @@ import socket
 import struct
 import subprocess
 from contextlib import ExitStack
+from concurrent.futures import ThreadPoolExecutor
 import tempfile
 import time
 
@@ -54,6 +55,49 @@ def group(stream, *operations):
     if first == OVERLOAD:
         return OVERLOAD
     return [first, *(reply(stream) for _ in operations[1:])]
+
+
+def check_concurrent_history(connect):
+    """Check observed replies against an independent, bounded reference map."""
+    key = b"concurrent\x00"
+    other = key + b"\xff"
+    plans = [
+        [(put, key, b""), (get, other), (delete, key)],
+        [(put, other, b"\xff\x80"), (get, key), (put, key, b"value")],
+    ]
+
+    def client(node, ops):
+        rows = []
+        with connect(node) as stream:
+            for (operation, key, *value) in ops:
+                start = time.monotonic_ns()
+                (previous,) = group(stream, operation(key, *value))
+                rows.append((start, time.monotonic_ns(), operation, key, value, previous))
+        return rows
+
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        tasks = [workers.submit(client, node, ops) for node, ops in enumerate(plans)]
+        history = [record for task in tasks for record in task.result()]
+    history.extend(client(2, [(get, key), (get, other)]))
+
+    def possible(state, remaining):
+        if not remaining:
+            return True
+        for i, (start, _, op, k, values, previous) in enumerate(remaining):
+            if any(end <= start for _, end, *_ in remaining):
+                continue
+            if state.get(k) != previous:
+                continue
+            next_state = state.copy()
+            if op is put:
+                next_state[k] = values[0]
+            elif op is delete:
+                next_state.pop(k, None)
+            if possible(next_state, remaining[:i] + remaining[i+1:]):
+                return True
+        return False
+
+    assert possible({}, history), history
 
 
 def exercise(folder):
@@ -118,7 +162,17 @@ def exercise(folder):
                     assert group(c, put(scalar_key, b"binary")) == [struct.pack(">Q", 258)]
                     legacy.sendall(req(101, 2, 0, 17))
                     assert receive(legacy, 3) == b"\x00\x01\x04"
+                    legacy.sendall(req(101, 3, 1, 17, 259))
+                    assert receive(legacy, 3) == b"\x00\x01\x04"
+                    assert group(c, get(scalar_key)) == [struct.pack(">Q", 259)]
+                    legacy.sendall(req(101, 3, 1, 17, 259))
+                    assert result(legacy) == 259
+                    assert group(c, put(scalar_key, b"binary-again")) == [struct.pack(">Q", 259)]
+                    legacy.sendall(req(101, 4, 2, 17))
+                    assert receive(legacy, 3) == b"\x00\x01\x04"
+                    assert group(c, get(scalar_key)) == [None]
 
+                check_concurrent_history(connect)
                 largest = b"z" * (MAX_BODY - 11)
                 assert group(a, put(b"", largest)) == [None]
                 # One more byte fits the wire body but exceeds the live
