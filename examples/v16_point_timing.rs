@@ -88,9 +88,7 @@ fn main() {
             for _ in 0..16 {
                 black_box(block(&mut app, &value, kind));
             }
-            let mut samples: Vec<_> = (0..blocks)
-                .map(|_| block(&mut app, &value, kind))
-                .collect();
+            let mut samples: Vec<_> = (0..blocks).map(|_| block(&mut app, &value, kind)).collect();
             samples.sort_by(f64::total_cmp);
             let median = samples[blocks / 2];
             println!("{value_bytes},{label},{KEYS},{blocks},{median:.1}");
