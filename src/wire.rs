@@ -158,6 +158,8 @@ pub(crate) fn decision_len(value: &Value) -> usize {
 }
 
 pub(crate) const PEER_PREFIX: usize = 4;
+pub(crate) const MAX_DECISION_FRAME: usize =
+    10 + COMMAND_LEN + binary::MAX_BATCH_BYTES + PEER_PREFIX;
 
 pub fn encode(m: PeerMessage) -> Vec<u8> {
     let mut out = Vec::with_capacity(encoded_len(&m));

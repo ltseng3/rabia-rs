@@ -69,6 +69,14 @@ def print_summary(rows, selected):
           number(row, "p99_ms", 2), number(row, "max_drain_ms", 1), number(row, "late")]
          for i, row in enumerate(rows, 1)),
     )
+    if any("sent_wire_bytes_s" in row for row in rows):
+        lines += ["", "Client traffic   |   Framed bytes/s and pooled p99.9 in ms"]
+        lines += _table(
+            ["Run", "Protocol", "Request B/s", "Response B/s", "p99.9"],
+            ([str(i), row.get("client_protocol", "scalar"), number(row, "sent_wire_bytes_s", 1),
+              number(row, "received_wire_bytes_s", 1), number(row, "p999_ms", 2)]
+             for i, row in enumerate(rows, 1)),
+        )
     if any(row.get("offered_ops_s", 0) for row in rows):
         lines += ["", "Load delivery   |   Offered, sent and rejected rates in ops/s"]
         lines += _table(
@@ -110,6 +118,17 @@ def print_summary(rows, selected):
         "Spread is the difference between highest and lowest applied slot counts.",
         "Samples are asynchronous. A dash means unavailable.",
     ]
+    if any("sampled_outbound_count_drops" in row for row in rows):
+        lines += ["", "Queue and recovery pressure   |   Last available samples"]
+        fields = ("outbound_count_drops", "outbound_byte_drops", "outbound_peak_bytes",
+                  "future_consensus_count_drops", "future_consensus_byte_drops",
+                  "catchup_pages", "catchup_bytes", "retained_peer_refusals")
+        lines += _table(
+            ["Run", "Count drops", "Byte drops", "Max peer bytes", "Future count", "Future bytes",
+             "Catch-up pages", "Catch-up bytes", "Peer pool refusals"],
+            ([str(i), *(number(row, "sampled_" + k) for k in fields)]
+             for i, row in enumerate(rows, 1)),
+        )
     if any("sampled_decision_decode_skips" in row for row in rows):
         lines += ["", "Batch projection   |   Last cumulative totals across replicas"]
         lines += _table(

@@ -22,15 +22,25 @@ from concurrent.futures import ThreadPoolExecutor
 from cluster import Remote, Topology, discover_ipoib
 from bootstrap import TOOLCHAIN, bootstrap
 from clock_sync import ClockCheckError, require_tolerance
-from metrics import host_offer_rate, summarize, protocol_samples, queue_drops, replica_summary
+from metrics import (BYTE_DIAGNOSTICS, CLIENT_BYTE_FIELDS, host_offer_rate, summarize,
+                     protocol_samples, queue_drops, replica_summary)
 from reporting import archive_path, archive_results, case_label, print_summary
 from profile_summary import collect_profile
-from client import FMT, frame
+from client import BINARY_MAX_BODY, FMT, frame
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 Q = shlex.quote
 MAX_OFFERED_OPS_S = 1_300_000
 MAX_CONSENSUS_BATCH = 128
+_PEER_MAX_FRAME = BINARY_MAX_BODY + 62
+_BYTE_SETTINGS = {
+    "admission_bytes": (1, 32 * 1024**2),
+    "retained_client_bytes": (BINARY_MAX_BODY + 192, 512 * 1024**2),
+    "retained_peer_bytes": (BINARY_MAX_BODY + 192, 512 * 1024**2),
+    "peer_queue_bytes": (_PEER_MAX_FRAME, None),
+    "future_consensus_bytes_per_lane": (_PEER_MAX_FRAME, 4 * 1024**2),
+    "catchup_page_bytes": (_PEER_MAX_FRAME - 9, 4 * 1024**2),
+}
 
 def parallel(nodes, fn):
     with ThreadPoolExecutor(max_workers=max(1, len(nodes))) as pool:
@@ -68,6 +78,24 @@ def cases(suite, topo):
         ("repetitions",1,100), ("seed",0,2**63),
     ]:
         integer(suite,key,lo,hi)
+    suite.setdefault("client_protocol", "scalar")
+    suite.setdefault("key_bytes", 4)
+    suite.setdefault("value_bytes", 8)
+    integer(suite, "key_bytes", 1, 65536)
+    integer(suite, "value_bytes", 0, 65536)
+    if suite["client_protocol"] == "scalar":
+        if (suite["key_bytes"], suite["value_bytes"]) != (4, 8):
+            raise ValueError("scalar protocol requires four-byte keys and eight-byte values")
+    elif suite["client_protocol"] == "binary":
+        if (suite["keys"] - 1).bit_length() > 8 * suite["key_bytes"]:
+            raise ValueError("key population exceeds key width")
+    else:
+        raise ValueError("client_protocol must be scalar or binary")
+    for key, (minimum, default) in _BYTE_SETTINGS.items():
+        if default is None:
+            default = min(64 * 1024**2, max(minimum, (suite["queue_capacity"] + suite["peer_batch"]) * 3751))
+        suite.setdefault(key, default)
+        integer(suite, key, minimum, 2 * 1024**3)
     keys = ("pipeline_lanes","consensus_workers","consensus_batches","transport_batches",
             "total_clients","batch_wait_us","offered_ops_s","batch_spreader")
     for key, lo, hi in zip((*keys, "idle_grace_us", "idle_proposals", "weak_mvc_all", "recovery_interval_ms"),
@@ -78,6 +106,10 @@ def cases(suite, topo):
             raise ValueError(f"{key} must be a nonempty distinct integer list in {lo}..{hi}")
     if any(suite["offered_ops_s"]) and 0 in suite["transport_batches"]:
         raise ValueError("open-loop runs require persistent transport groups of size 1..64")
+    if suite["client_protocol"] == "binary":
+        entry_bytes = 5 + suite["key_bytes"] + (4 + suite["value_bytes"] if suite["write_pct"] else 0)
+        if 1 + max(1, *suite["transport_batches"]) * entry_bytes > BINARY_MAX_BODY:
+            raise ValueError("a binary transport group could exceed the RC01 body limit")
     out=[]
     modes = suite["idle_proposals"]
     paired_modes = [(repeat, mode) for repeat in range(suite["repetitions"])
@@ -98,7 +130,8 @@ def cases(suite, topo):
                 "server_cores","client_cores","client_workers","peer_workers","peer_batch",
                 "pipeline_rounds","app_window","queue_capacity","admission_operations","client_connections",
                 "keys","write_pct","warmup_seconds","send_lag_us",
-                "duration_seconds","drain_gap_seconds","request_timeout","seed","profile")}))
+                "duration_seconds","drain_gap_seconds","request_timeout","seed","profile",
+                "client_protocol","key_bytes","value_bytes",*_BYTE_SETTINGS)}))
     if not out:
         raise ValueError("no compatible cases")
     return out
@@ -141,6 +174,9 @@ def server_env(case):
     settings["RABIA_IDLE_PROPOSALS"] = str(case.get("idle_proposals", 1))
     settings["RABIA_WEAK_MVC_ALL"] = str(case.get("weak_mvc_all", 0))
     settings["RABIA_RECOVERY_INTERVAL_MS"] = str(case.get("recovery_interval_ms", 200))
+    for key in _BYTE_SETTINGS:
+        if key in case:
+            settings["RABIA_" + key.upper()] = str(case[key])
     if case.get("profile"):
         settings["RABIA_PROFILE"] = "1"
     return settings
@@ -683,6 +719,7 @@ def main():
                          "sampled_future_consensus_replayed","sampled_future_consensus_superseded",
                          "sampled_future_consensus_buffered","sampled_peak_future_consensus_buffered",
                          "sampled_r0_merged","sampled_r0_applied","sampled_ingress_waits","sampled_outbound_drops","sampled_catchup_requests","sampled_catchup_decisions","sampled_max_future","sampled_applied_spread","error"]
+    fields += [*CLIENT_BYTE_FIELDS, *(f"sampled_{k}" for k in BYTE_DIAGNOSTICS)]
     failures=execute_sweep(remote,topologies,plans,nodes,remote_dir,output,inventory,a.clock_tolerance_ms,fields)
     print("OUTPUT",output,flush=True)
     if (output/"summary.csv").is_file():

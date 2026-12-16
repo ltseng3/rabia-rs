@@ -16,7 +16,7 @@ sys.path.insert(0,str(ROOT/"experiments"))
 from metrics import protocol_samples, summarize
 from profile_summary import STAGES, collect_profile
 
-def main(replicas, *, lanes, workers, batch, group, rate=0, wait_us=0, client_cores=1, profile=False):
+def main(replicas, *, lanes, workers, batch, group, rate=0, wait_us=0, client_cores=1, profile=False, binary=False):
     socks=[socket.socket() for _ in range(2*replicas)]
     for s in socks: s.bind(("127.0.0.1",0))
     ports=[s.getsockname()[1] for s in socks]
@@ -55,7 +55,8 @@ def main(replicas, *, lanes, workers, batch, group, rate=0, wait_us=0, client_co
                          addresses=[["127.0.0.1",port] for port in ports[1::2]],
                          seed=10,keys=64,write_pct=50,transport_batch=group,
                          warmup_seconds=1,duration_seconds=duration,drain_gap_seconds=1,request_timeout=5,
-                         offered_ops_s=rate,host_offer_rate=rate//2,client_cores=client_cores)
+                         offered_ops_s=rate,host_offer_rate=rate//2,client_cores=client_cores,
+                         client_protocol="binary" if binary else "scalar",key_bytes=16,value_bytes=256)
                 path=p/f"client{node}.json"
                 path.write_text(json.dumps(cfg))
                 drivers.append(subprocess.Popen([sys.executable,ROOT/"experiments/client.py",path,gate],
@@ -79,6 +80,10 @@ def main(replicas, *, lanes, workers, batch, group, rate=0, wait_us=0, client_co
                                   transport_batch=group),
                              records, {6:3,7:3}, "smoke")
             assert result["completed"]>0
+            if binary:
+                assert result["sent_wire_bytes_s"] > result["ops_per_second"] * 20
+                assert result["received_wire_bytes_s"] > result["ops_per_second"] * 4
+                assert result["p999_ms"] >= result["p99_ms"]
             if client_cores > 1:
                 assert all(len(r["worker_cpu_seconds"]) == client_cores for r in records)
             if rate and group > 1:
@@ -140,8 +145,11 @@ if __name__=="__main__":
     parser.add_argument("--open-throughput", action="store_true",
                         help="exercise group 64 with multiple load-generator processes")
     parser.add_argument("--profile", action="store_true", help="collect timed thread and queue profiles over TCP")
+    parser.add_argument("--binary", action="store_true", help="exercise native RC01 groups")
     args = parser.parse_args()
-    if args.batch128:
+    if args.binary:
+        main(3, lanes=4, workers=2, batch=8, group=8, rate=1600, client_cores=2, binary=True)
+    elif args.batch128:
         main(3, lanes=4, workers=2, batch=128, group=64, rate=12800,
              wait_us=50_000, client_cores=2, profile=True)
     elif args.profile:

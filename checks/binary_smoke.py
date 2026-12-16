@@ -164,6 +164,41 @@ def exercise(folder):
                     proc.wait()
 
 
+def capacity_boundary(folder):
+    """A bounded service rejects a new group before modifying its KV state."""
+    with ExitStack() as stack:
+        holders = [stack.enter_context(socket.socket()) for _ in range(2)]
+        for sock in holders:
+            sock.bind(("127.0.0.1", 0))
+        peer, client = [sock.getsockname()[1] for sock in holders]
+    config = folder / "capacity.conf"
+    config.write_text(f"114013\n42\n127.0.0.1:{peer} 127.0.0.1:{client}\n")
+    env = dict(os.environ, RABIA_RETAINED_CLIENT_BYTES=str(MAX_BODY + 192))
+    with (folder / "capacity.log").open("w+") as log:
+        proc = subprocess.Popen([SERVER, config, "0"], env=env, stdout=log, stderr=log)
+        try:
+            until = time.monotonic() + 5
+            while True:
+                try:
+                    stream = socket.create_connection(("127.0.0.1", client), timeout=5)
+                    break
+                except ConnectionRefusedError:
+                    if proc.poll() is not None or time.monotonic() > until:
+                        raise
+                    time.sleep(.05)
+            with stream:
+                stream.sendall(b"\x00\x00RC01")
+                assert group(stream, put(b"held", b"a" * 900_000)) == [None]
+                assert group(stream, put(b"rejected", b"b" * 900_000)) is OVERLOAD
+                assert group(stream, get(b"rejected"), get(b"held")) == [None, b"a" * 900_000]
+            print("PASS: retained history stays readable after a pre-admission capacity refusal")
+        finally:
+            if proc.poll() is None:
+                proc.terminate()
+            proc.wait(timeout=5)
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as directory:
         exercise(Path(directory))
+        capacity_boundary(Path(directory))

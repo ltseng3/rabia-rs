@@ -35,7 +35,8 @@ def merge_rows(rows):
         out[key] = rows[0][key]
     for key in ("clients", "reads", "writes", "late", "rejected", "completed", "errors",
                 "process_cpu_seconds", "scheduled", "sent", "sent_groups", "unsent",
-                "unknown", "pool_missed", "pacing_missed", "pre_send_failed"):
+                "unknown", "pool_missed", "pacing_missed", "pre_send_failed",
+                "sent_wire_bytes", "received_wire_bytes"):
         if key in rows[0]:
             out[key] = sum(row[key] for row in rows)
     for key in ("start_late_ns", "drain_ns", "max_dispatch_lag_ns"):

@@ -18,6 +18,10 @@ REQUEST_FRAME = struct.Struct(">HBBIQ")
 GROUP_HEADER = struct.Struct(">HBH")
 BIN_NS = 10_000
 SECOND_NS = 1_000_000_000
+BINARY_HELLO = b"\x00\x00RC01"
+BINARY_MAX_BODY = 1_572_864
+BINARY_MAX_FIELD = BINARY_MAX_BODY - 10
+U32 = struct.Struct(">I")
 
 def frame(payload):
     return struct.pack(">H", len(payload)) + payload
@@ -36,34 +40,66 @@ class Replies:
     writes: int = 0
     late: int = 0
     rejected: int = 0
+    sent_wire_bytes: int = 0
+    received_wire_bytes: int = 0
 
     @property
     def count(self):
         return self.reads + self.writes + self.late + self.rejected
 
 
+async def connect_session(address, binary):
+    session = await asyncio.open_connection(*address)
+    if binary:
+        try:
+            session[1].write(BINARY_HELLO)
+            await session[1].drain()
+        except BaseException:
+            await close(session)
+            raise
+    return session
+
+
+async def read_reply(reader, binary):
+    prefix_size = 4 if binary else 2
+    prefix = await reader.readexactly(prefix_size)
+    size = int.from_bytes(prefix, "big")
+    if (binary and not 1 <= size <= 5 + BINARY_MAX_FIELD
+            or not binary and size not in (1, 9)):
+        raise ValueError(f"invalid response length {size}")
+    reply = await reader.readexactly(size)
+    if reply in (b"\x00", b"\x03"):
+        return reply, prefix_size + size
+    if binary:
+        valid = size >= 5 and reply[0] == 1 and U32.unpack_from(reply, 1)[0] == size - 5
+    else:
+        valid = size == 9 and reply[0] == 1
+    if not valid:
+        raise ValueError(f"invalid response tag or value length: tag={reply[0]} size={size}")
+    return reply, prefix_size + size
+
+
 async def request_group(session, address, payload, operations, deadline, scheduled, hist, replies,
-                        *, send_by=None, mark_sent=None):
+                        *, send_by=None, mark_sent=None, binary=False):
     if session is None:
-        session = await asyncio.open_connection(*address)
+        session = await connect_session(address, binary)
     reader, writer = session
     try:
         if send_by is not None and time.monotonic_ns() >= send_by:
             return session
         writer.write(payload)
+        replies.sent_wire_bytes = len(payload)
         if mark_sent is not None:
             mark_sent()
         await writer.drain()
         for i, op in enumerate(operations):
-            size = struct.unpack(">H", await reader.readexactly(2))[0]
-            if size not in (1, 9):
-                raise ValueError(f"invalid response length {size}")
-            reply = await reader.readexactly(size)
-            if reply == b"\x03" and i == 0:
+            reply, wire_size = await read_reply(reader, binary)
+            replies.received_wire_bytes += wire_size
+            if reply == b"\x03":
+                if i != 0:
+                    raise ValueError("overload after a previous reply")
                 replies.rejected = len(operations)
                 return session
-            if reply != b"\x00" and not (size == 9 and reply[0] == 1):
-                raise ValueError(f"invalid/conflict response {reply.hex()}")
             now = time.monotonic_ns()
             if now < deadline:
                 if hist is not None:
@@ -96,6 +132,8 @@ def target(cfg, i):
 
 def make_group(cfg, rng, count):
     """Encode the group's requests into a single allocation and TCP write."""
+    if cfg.get("client_protocol") == "binary":
+        return make_binary_group(cfg, rng, count)
     prefix = GROUP_HEADER.size if count > 1 else 0
     payload = bytearray(prefix + count * REQUEST_FRAME.size)
     if prefix:
@@ -112,9 +150,27 @@ def make_group(cfg, rng, count):
     return operations, payload
 
 
+def make_binary_group(cfg, rng, count):
+    key_bytes, value_bytes = cfg["key_bytes"], cfg["value_bytes"]
+    body = bytearray([count])
+    operations = []
+    for _ in range(count):
+        op = int(rng.randrange(100) < cfg["write_pct"])
+        key = rng.randrange(cfg["keys"]).to_bytes(key_bytes, "big")
+        body.append(op)
+        body.extend(U32.pack(key_bytes))
+        body.extend(key)
+        if op:
+            body.extend(U32.pack(value_bytes))
+            body.extend(rng.randbytes(value_bytes))
+        operations.append(op)
+    return operations, U32.pack(len(body)) + body
+
+
 async def phase(cfg, sessions, rngs, begin, end, measure):
     start_late = await wait_for_phase(begin)
     stop = asyncio.Event()
+    binary = cfg.get("client_protocol") == "binary"
 
     async def worker(i):
         hist = collections.Counter()
@@ -132,11 +188,14 @@ async def phase(cfg, sessions, rngs, begin, end, measure):
             try:
                 async with asyncio.timeout(cfg["request_timeout"]):
                     sessions[i] = await request_group(
-                        sessions[i], address, payload, ops, end, sent, hist if measure else None, replies)
+                        sessions[i], address, payload, ops, end, sent, hist if measure else None, replies,
+                        binary=binary)
                 totals.reads += replies.reads
                 totals.writes += replies.writes
                 totals.late += replies.late
                 totals.rejected += replies.rejected
+                totals.sent_wire_bytes += replies.sent_wire_bytes
+                totals.received_wire_bytes += replies.received_wire_bytes
                 if replies.rejected:
                     await asyncio.sleep(.001)
             except (OSError, TimeoutError, ValueError, asyncio.IncompleteReadError) as exc:
@@ -159,6 +218,8 @@ async def phase(cfg, sessions, rngs, begin, end, measure):
     return dict(histogram=dict(histogram), reads=sum(r.reads for _, r, _ in rows),
                 writes=sum(r.writes for _, r, _ in rows), late=sum(r.late for _, r, _ in rows),
                 rejected=sum(r.rejected for _, r, _ in rows), start_late_ns=start_late,
+                sent_wire_bytes=sum(r.sent_wire_bytes for _, r, _ in rows),
+                received_wire_bytes=sum(r.received_wire_bytes for _, r, _ in rows),
                 drain_ns=max(0, time.monotonic_ns() - end))
 
 
@@ -170,6 +231,7 @@ def groups_before(since_begin, rate, stride):
 async def open_phase(cfg, sessions, rngs, begin, end, measure):
     """Schedule groups by operation rate, with at most one RPC per socket."""
     start_late = await wait_for_phase(begin)
+    binary = cfg.get("client_protocol") == "binary"
     rate = cfg["host_offer_rate"]
     width = cfg.get("transport_batch", 1)
     max_lag = cfg.get("send_lag_us", 5000) * 1000
@@ -183,7 +245,8 @@ async def open_phase(cfg, sessions, rngs, begin, end, measure):
     pending = set()
     hist = collections.Counter()
     counts = dict(sent=0, sent_groups=0, rejected=0, unknown=0, reads=0, writes=0, late=0,
-                  pool_missed=0, pacing_missed=0, pre_send_failed=0)
+                  pool_missed=0, pacing_missed=0, pre_send_failed=0,
+                  sent_wire_bytes=0, received_wire_bytes=0)
     invalid_responses = []
     max_dispatch_lag = 0
 
@@ -208,7 +271,7 @@ async def open_phase(cfg, sessions, rngs, begin, end, measure):
             async with asyncio.timeout(cfg["request_timeout"]):
                 sessions[i] = await request_group(
                     sessions[i], cfg["addresses"][target_cycle[i]], payload, ops, end, due,
-                    hist if measure else None, replies, send_by=send_by, mark_sent=mark_sent)
+                    hist if measure else None, replies, send_by=send_by, mark_sent=mark_sent, binary=binary)
             if not sent:
                 counts["pacing_missed"] += count
         except (OSError, TimeoutError, asyncio.IncompleteReadError):
@@ -225,6 +288,8 @@ async def open_phase(cfg, sessions, rngs, begin, end, measure):
             counts["writes"] += replies.writes
             counts["late"] += replies.late
             counts["rejected"] += replies.rejected
+            counts["sent_wire_bytes"] += replies.sent_wire_bytes
+            counts["received_wire_bytes"] += replies.received_wire_bytes
             available.append(i)
 
     def operations_before(index):
@@ -283,7 +348,8 @@ async def workload(cfg, start_file):
     if run_phase is open_phase:
         async def prepare(i):
             async with asyncio.timeout(cfg["request_timeout"]):
-                sessions[i] = await asyncio.open_connection(*cfg["addresses"][target(cfg, i)])
+                sessions[i] = await connect_session(
+                    cfg["addresses"][target(cfg, i)], cfg.get("client_protocol") == "binary")
         try:
             async with asyncio.TaskGroup() as group:
                 for i in range(cfg["clients"]):

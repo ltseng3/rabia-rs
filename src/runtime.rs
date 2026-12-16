@@ -2,6 +2,7 @@
 //! Connection identity is checked against static configuration; this is NOT
 //! cryptographic authentication. Use only a private trusted experiment LAN.
 mod idle_alarm;
+mod peer_queue;
 
 use crate::batch::{self, BatchId, DecodedBatch};
 use crate::binary::{self, ApplicationStore, AppliedValue};
@@ -13,6 +14,7 @@ use crate::smr::{Event, Limits, OrderEffect, Orderer, PeerMessage, Stats, sample
 use crate::wire::{self, MAX_FRAME};
 use crate::{Config, PeerId, Slot, Value};
 use idle_alarm::{IdleAlarm, IdleTimers};
+use peer_queue::{QueueCredit, QueueStats};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt::Write as _,
@@ -211,11 +213,12 @@ async fn inbound_hello(c: &Cluster, own: PeerId, s: &mut TcpStream) -> io::Resul
 // through queueing, coalescing, partial writes and reconnect/retry.
 struct QueuedFrame {
     frame: SharedPayload,
-    _credit: OwnedSemaphorePermit,
+    _credit: QueueCredit,
 }
 struct PeerWriter {
     tx: mpsc::Sender<QueuedFrame>,
     bytes: Arc<Semaphore>,
+    stats: Arc<QueueStats>,
 }
 async fn peer_writer(
     c: Arc<Cluster>,
@@ -684,6 +687,7 @@ struct Metrics {
     executed: AtomicU64,
     batch_replays: AtomicU64,
     dropped: AtomicU64,
+    peer_queues: Vec<Arc<QueueStats>>,
     ingress_waits: AtomicU64,
     admitted_ops: AtomicU64,
     rejected_ops: AtomicU64,
@@ -1425,7 +1429,7 @@ impl Merger {
                             sum(|s| s.future_consensus_replayed),
                             sum(|s| s.future_consensus_superseded),
                             format_args!(
-                                " admission_live_bytes={} retained_client_refusals={} retained_peer_refusals={} retained_client_charged_bytes={} retained_peer_charged_bytes={} future_consensus_bytes={}{}",
+                                " admission_live_bytes={} retained_client_refusals={} retained_peer_refusals={} retained_client_charged_bytes={} retained_peer_charged_bytes={} future_consensus_bytes={} future_consensus_count_drops={} future_consensus_byte_drops={} future_consensus_slot_drops={} catchup_pages={} catchup_bytes={}{}{}",
                                 self.admission_bytes.0 - self.admission_bytes.1.available_permits(),
                                 self.metrics
                                     .retained_client_refusals
@@ -1434,6 +1438,12 @@ impl Merger {
                                 self.retained_client.charged(),
                                 self.retained_peer.charged(),
                                 sum(|s| s.future_consensus_bytes),
+                                sum(|s| s.future_consensus_count_drops),
+                                sum(|s| s.future_consensus_byte_drops),
+                                sum(|s| s.future_consensus_slot_drops),
+                                sum(|s| s.catchup_pages),
+                                sum(|s| s.catchup_bytes),
+                                peer_queue::fields(&self.metrics.peer_queues, self.own.0),
                                 self.metrics.profile_fields()
                             ),
                         );
@@ -1457,15 +1467,20 @@ fn enqueue(
     if let Some(writer) = tx {
         let charge = u32::try_from(frame.capacity()).map_err(io::Error::other)?;
         let Ok(credit) = writer.bytes.clone().try_acquire_many_owned(charge) else {
+            writer.stats.byte_drop();
             metrics.dropped.fetch_add(1, Ordering::Relaxed);
             return Ok(());
         };
-        match writer.tx.try_send(QueuedFrame {
-            frame,
-            _credit: credit,
-        }) {
-            Ok(()) => {}
+        match writer.tx.try_reserve() {
+            Ok(slot) => {
+                let credit = writer.stats.track(charge, credit);
+                slot.send(QueuedFrame {
+                    frame,
+                    _credit: credit,
+                });
+            }
             Err(mpsc::error::TrySendError::Full(_)) => {
+                writer.stats.count_drop();
                 metrics.dropped.fetch_add(1, Ordering::Relaxed);
             }
             Err(mpsc::error::TrySendError::Closed(_)) => {
@@ -1531,6 +1546,7 @@ async fn peer_service(
         writers.push(Some(PeerWriter {
             tx: send,
             bytes: Arc::new(Semaphore::new(byte_limit)),
+            stats: metrics.peer_queues[i].clone(),
         }));
         tokio::spawn(peer_writer(c.clone(), own, PeerId(i as u16), recv, batch));
     }
@@ -1664,6 +1680,19 @@ pub async fn serve(mut c: Cluster, own: PeerId) -> io::Result<()> {
     let client_workers = setting("RABIA_CLIENT_WORKERS", 1, 64)?;
     let peer_workers = setting("RABIA_PEER_WORKERS", 1, 64)?;
     let app_window = setting("RABIA_APP_WINDOW", 64, 4096)?;
+    let largest_frame = MAX_FRAME + wire::PEER_PREFIX;
+    let future_bytes = setting_range(
+        "RABIA_FUTURE_CONSENSUS_BYTES_PER_LANE",
+        crate::smr::DEFAULT_RECOVERY_BYTES,
+        largest_frame,
+        MAX_BYTE_SETTING,
+    )?;
+    let catchup_bytes = setting_range(
+        "RABIA_CATCHUP_PAGE_BYTES",
+        crate::smr::DEFAULT_RECOVERY_BYTES,
+        wire::MAX_DECISION_FRAME,
+        MAX_BYTE_SETTING,
+    )?;
     let queue = setting("RABIA_QUEUE_CAPACITY", DEFAULT_QUEUE, MAX_QUEUE)?;
     let operation_limit = setting(
         "RABIA_ADMISSION_OPERATIONS",
@@ -1712,6 +1741,9 @@ pub async fn serve(mut c: Cluster, own: PeerId) -> io::Result<()> {
     let c = Arc::new(c);
     let metrics = Arc::new(Metrics {
         handoffs: profile.then(Box::default),
+        peer_queues: (0..c.nodes.len())
+            .map(|_| Arc::new(QueueStats::default()))
+            .collect(),
         ..Metrics::default()
     });
     let progress = Arc::new(Progress::default());
@@ -1740,6 +1772,7 @@ pub async fn serve(mut c: Cluster, own: PeerId) -> io::Result<()> {
             let mut o =
                 Orderer::new_stateless(config, own, c.seed, limits).map_err(io::Error::other)?;
             o.configure_lane(lane as u16, lanes);
+            o.configure_recovery_bytes(future_bytes, catchup_bytes);
             o.configure_spreader(c.spreader, profile);
             o.configure_idle_proposals(c.idle_proposals);
             o.configure_idle_grace(idle_grace);
@@ -1839,6 +1872,56 @@ pub async fn serve(mut c: Cluster, own: PeerId) -> io::Result<()> {
             .unwrap_or_else(|| "all workers stopped".to_owned()),
     ))
 }
+/// What the client can conclude about a submission after sending it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SubmissionOutcome {
+    RejectedBeforeAdmission,
+    Unknown { confirmed_replies: usize },
+    AppliedResponseUnrepresentable,
+}
+
+/// Available via `io::Error::get_ref` and `downcast_ref` on submission errors.
+#[derive(Debug)]
+pub struct SubmissionError {
+    pub outcome: SubmissionOutcome,
+    cause: io::Error,
+}
+
+impl std::fmt::Display for SubmissionError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.outcome {
+            SubmissionOutcome::Unknown { confirmed_replies } => {
+                write!(
+                    f,
+                    "submission outcome unknown after {confirmed_replies} replies: {}",
+                    self.cause
+                )
+            }
+            _ => self.cause.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for SubmissionError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.cause)
+    }
+}
+
+fn submission_error(outcome: SubmissionOutcome, cause: io::Error) -> io::Error {
+    io::Error::new(cause.kind(), SubmissionError { outcome, cause })
+}
+
+fn overload() -> io::Error {
+    submission_error(
+        SubmissionOutcome::RejectedBeforeAdmission,
+        io::Error::new(
+            io::ErrorKind::WouldBlock,
+            "server overloaded before admission",
+        ),
+    )
+}
+
 /// Compatibility wrapper for Rust callers that previously supplied an ID.
 pub async fn call(addr: SocketAddr, request: Request) -> io::Result<Response> {
     submit(addr, request.operation).await
@@ -1849,25 +1932,37 @@ pub async fn submit(addr: SocketAddr, operation: Operation) -> io::Result<Respon
         .await
         .map_err(io::Error::other)??;
     s.set_nodelay(true)?;
+    let unknown = |e| {
+        submission_error(
+            SubmissionOutcome::Unknown {
+                confirmed_replies: 0,
+            },
+            e,
+        )
+    };
     timeout(
         IO_TIMEOUT,
         write_frame(&mut s, &wire::encode_submission(operation)),
     )
     .await
-    .map_err(io::Error::other)??;
+    .map_err(io::Error::other)
+    .and_then(|r| r)
+    .map_err(unknown)?;
     let bytes = timeout(Duration::from_secs(35), read_frame(&mut s))
         .await
-        .map_err(io::Error::other)??;
+        .map_err(io::Error::other)
+        .and_then(|r| r)
+        .map_err(unknown)?;
     if bytes == OVERLOADED {
-        return Err(io::Error::new(
-            io::ErrorKind::WouldBlock,
-            "server overloaded before admission",
-        ));
+        return Err(overload());
     }
     if bytes == REPLY_UNREPRESENTABLE {
-        return Err(invalid("previous value is not a scalar u64"));
+        return Err(submission_error(
+            SubmissionOutcome::AppliedResponseUnrepresentable,
+            invalid("previous value is not a scalar u64"),
+        ));
     }
-    wire::decode_response(&bytes).map_err(|_| invalid("response"))
+    wire::decode_response(&bytes).map_err(|_| unknown(invalid("response")))
 }
 
 /// Submit an ordered binary group in one client frame. Return one previous
@@ -1877,13 +1972,20 @@ pub async fn submit_binary(
     operations: &[BinaryOperation],
 ) -> io::Result<Vec<BinaryResponse>> {
     let body = wire::encode_binary_submission(operations).map_err(|_| invalid("binary request"))?;
-    timeout(Duration::from_secs(35), async {
+    let deadline = Instant::now() + Duration::from_secs(35);
+    let mut stream = timeout_at(deadline, async {
         let mut stream = TcpStream::connect(addr).await?;
         stream.set_nodelay(true)?;
         stream.write_u16(0).await?;
         stream.write_all(BINARY_CLIENT_MAGIC).await?;
+        Ok::<_, io::Error>(stream)
+    })
+    .await
+    .map_err(io::Error::other)??;
+
+    let mut replies = Vec::with_capacity(operations.len());
+    let result = timeout_at(deadline, async {
         write_binary_frame(&mut stream, &body).await?;
-        let mut replies = Vec::with_capacity(operations.len());
         for _ in operations {
             let len = stream.read_u32().await? as usize;
             if !valid_frame_length(len, 5 + binary::MAX_VALUE_BYTES) {
@@ -1892,19 +1994,33 @@ pub async fn submit_binary(
             let mut bytes = vec![0; len];
             stream.read_exact(&mut bytes).await?;
             if replies.is_empty() && bytes == OVERLOADED {
-                return Err(io::Error::new(
-                    io::ErrorKind::WouldBlock,
-                    "server overloaded before admission",
-                ));
+                return Err(overload());
             }
             replies.push(
                 wire::decode_binary_response(&bytes).map_err(|_| invalid("binary response"))?,
             );
         }
-        Ok(replies)
+        Ok(())
     })
     .await
-    .map_err(io::Error::other)?
+    .map_err(io::Error::other)
+    .and_then(|r| r);
+    match result {
+        Ok(()) => Ok(replies),
+        Err(e)
+            if e.get_ref()
+                .and_then(|e| e.downcast_ref::<SubmissionError>())
+                .is_some() =>
+        {
+            Err(e)
+        }
+        Err(e) => Err(submission_error(
+            SubmissionOutcome::Unknown {
+                confirmed_replies: replies.len(),
+            },
+            e,
+        )),
+    }
 }
 
 #[cfg(test)]
@@ -1945,6 +2061,7 @@ mod tests {
         let writers = vec![Some(PeerWriter {
             tx,
             bytes: budget.clone(),
+            stats: Arc::new(QueueStats::default()),
         })];
         let metrics = Metrics::default();
         let frame = SharedPayload::from_vec(vec![1; 6], 10).unwrap();
@@ -1959,6 +2076,70 @@ mod tests {
         enqueue(&writers, PeerId(0), frame, &metrics).unwrap();
         drop(rx);
         assert_eq!(budget.available_permits(), 10);
+    }
+
+    #[test]
+    fn peer_stats_classify_count_and_byte_refusals() {
+        let (tx, mut rx) = mpsc::channel(1);
+        let stats = Arc::new(QueueStats::default());
+        let writers = vec![
+            None,
+            Some(PeerWriter {
+                tx,
+                bytes: Arc::new(Semaphore::new(10)),
+                stats: stats.clone(),
+            }),
+        ];
+        let metrics = Metrics::default();
+        let frame = SharedPayload::from_vec(vec![1; 4], 4).unwrap();
+        enqueue(&writers, PeerId(1), frame.share(), &metrics).unwrap();
+        enqueue(&writers, PeerId(1), frame.share(), &metrics).unwrap();
+        let first = rx.try_recv().unwrap();
+        enqueue(&writers, PeerId(1), frame.share(), &metrics).unwrap();
+        enqueue(&writers, PeerId(1), frame, &metrics).unwrap();
+        let fields = peer_queue::fields(&[Arc::new(QueueStats::default()), stats.clone()], 0);
+        assert!(fields.contains(" peerq_1_count_drops=1 "));
+        assert!(fields.contains(" peerq_1_byte_drops=1 "));
+        assert!(fields.contains(" peerq_1_live_bytes=8 "));
+        assert!(fields.contains(" peerq_1_peak_messages=2 "));
+        drop(first);
+        drop(rx);
+        let fields = peer_queue::fields(&[Arc::new(QueueStats::default()), stats], 0);
+        assert!(fields.contains(" outbound_live_bytes=0 outbound_peak_bytes=8 "));
+    }
+
+    #[tokio::test]
+    async fn binary_submission_preserves_confirmed_reply_count_on_disconnect() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = async {
+            let (mut s, _) = listener.accept().await.unwrap();
+            let mut hello = [0; 6];
+            s.read_exact(&mut hello).await.unwrap();
+            assert_eq!(&hello, b"\0\0RC01");
+            let size = s.read_u32().await.unwrap();
+            let mut request = vec![0; size as usize];
+            s.read_exact(&mut request).await.unwrap();
+            write_binary_frame(&mut s, &[0]).await.unwrap();
+        };
+        let ops = [
+            BinaryOperation::Get { key: vec![0] },
+            BinaryOperation::Get { key: vec![1] },
+        ];
+        let (result, ()) = tokio::join!(submit_binary(addr, &ops), server);
+        let error = result.unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
+        let detail = error
+            .get_ref()
+            .unwrap()
+            .downcast_ref::<SubmissionError>()
+            .unwrap();
+        assert_eq!(
+            detail.outcome,
+            SubmissionOutcome::Unknown {
+                confirmed_replies: 1
+            }
+        );
     }
 
     fn test_request(sequence: u64) -> Request {

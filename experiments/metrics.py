@@ -7,6 +7,19 @@ import re
 _COUNTS = ("node", "clients", "measurement_seconds", "errors", "bin_ns", "completed",
            "reads", "writes", "late", "start_late_ns", "scheduled_measurement_ns", "drain_ns")
 
+CLIENT_BYTE_FIELDS = ("sent_wire_bytes_s", "received_wire_bytes_s", "p999_ms")
+BYTE_DIAGNOSTICS = {
+    "outbound_count_drops": sum, "outbound_byte_drops": sum,
+    "outbound_live_bytes": sum, "outbound_peak_bytes": max,
+    "outbound_live_messages": sum, "outbound_peak_messages": max,
+    "future_consensus_bytes": max, "future_consensus_count_drops": sum,
+    "future_consensus_byte_drops": sum, "future_consensus_slot_drops": sum,
+    "catchup_pages": sum, "catchup_bytes": sum, "retained_client_refusals": sum,
+    "retained_peer_refusals": sum, "retained_client_charged_bytes": max,
+    "retained_peer_charged_bytes": max,
+}
+
+
 def percentile(hist, q, bin_ns):
     total = sum(hist.values())
     if not total:
@@ -97,6 +110,12 @@ def summarize(case, records, expected, trial_id):
         for field in ("unsent", "unknown", "pool_missed", "pacing_missed", "pre_send_failed"):
             summary[field] = sum(r[field] for r in records)
         summary["max_dispatch_lag_ms"] = max(r["max_dispatch_lag_ns"] for r in records) / 1e6
+    summary["p999_ms"] = percentile(hist, .999, 10000) if hist else None
+    for field in ("sent_wire_bytes", "received_wire_bytes"):
+        if any(field in r for r in records):
+            if any(type(r.get(field)) is not int or r[field] < 0 for r in records):
+                raise ValueError(f"invalid {field} counter")
+            summary[field + "_s"] = sum(r[field] for r in records) / case["duration_seconds"]
     return summary
 
 def protocol_samples(log):
@@ -117,6 +136,7 @@ def replica_summary(replicas, samples, drops):
         summary["reported_drops"] = sum(drops[n] for n in replicas)
     last = {s["node"]: s for s in samples}
     for field, aggregate in (
+        *BYTE_DIAGNOSTICS.items(),
         ("ingress_waits", sum), ("outbound_drops", sum), ("catchup_requests", sum),
         ("catchup_decisions", sum), ("future_buffered", max),
         ("batch_decodes", sum), ("batch_decode_reuses", sum), ("decision_decode_skips", sum),

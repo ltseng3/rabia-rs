@@ -137,8 +137,7 @@ struct RetryCursor {
 const RETRY_BATCHES_PER_TICK: usize = 32;
 // Speculative traffic cannot consume the whole retained peer pool on one lane.
 const FUTURE_CONSENSUS_LIMIT: usize = 256;
-const FUTURE_CONSENSUS_BYTES: usize = 4 * 1024 * 1024;
-const CATCH_UP_PAGE_BYTES: usize = 4 * 1024 * 1024;
+pub(crate) const DEFAULT_RECOVERY_BYTES: usize = 4 * 1024 * 1024;
 
 pub(crate) fn sample_slot(global: u64) -> bool {
     // Spread the sample across lanes even when the lane count is a power of two.
@@ -190,6 +189,8 @@ pub(crate) struct Orderer {
     future_consensus: BTreeMap<u64, Vec<(PeerId, Message)>>,
     future_consensus_len: usize,
     future_consensus_bytes: usize,
+    future_byte_limit: usize,
+    catchup_byte_limit: usize,
     future: SparseDecisions,
     recovery_peer: u16,
     failed: bool,
@@ -225,11 +226,16 @@ pub struct Stats {
     pub future_consensus_retained: u64,
     pub future_consensus_duplicates: u64,
     pub future_consensus_dropped: u64,
+    pub future_consensus_count_drops: u64,
+    pub future_consensus_byte_drops: u64,
+    pub future_consensus_slot_drops: u64,
     pub future_consensus_replayed: u64,
     pub future_consensus_superseded: u64,
     pub pending_batches: u64,
     pub catchup_requests: u64,
     pub catchup_decisions: u64,
+    pub catchup_pages: u64,
+    pub catchup_bytes: u64,
     pub idle: u64,
     pub batch_decodes: u64,
     pub batch_decode_reuses: u64,
@@ -262,6 +268,13 @@ impl Orderer {
         self.lanes = lanes;
         // A common, lane-specific deterministic coin domain.
         self.seed ^= (lane as u64).wrapping_mul(0x9e3779b97f4a7c15);
+    }
+    pub(crate) fn configure_recovery_bytes(&mut self, future: usize, catchup: usize) {
+        assert!(self.log.is_empty() && self.future_consensus.is_empty());
+        assert!(future >= wire::MAX_FRAME + wire::PEER_PREFIX);
+        assert!(catchup >= wire::MAX_DECISION_FRAME);
+        self.future_byte_limit = future;
+        self.catchup_byte_limit = catchup;
     }
     pub(crate) fn set_window(&mut self, ceiling: u64, demand: u64) {
         self.ceiling = ceiling;
@@ -340,6 +353,8 @@ impl Orderer {
             future_consensus: BTreeMap::new(),
             future_consensus_len: 0,
             future_consensus_bytes: 0,
+            future_byte_limit: DEFAULT_RECOVERY_BYTES,
+            catchup_byte_limit: DEFAULT_RECOVERY_BYTES,
             future: SparseDecisions::new(limits.max_log as u64),
             recovery_peer: (id.0 + 1) % config.replicas(),
             failed: false,
@@ -818,7 +833,7 @@ impl Orderer {
                                 self.log.as_slice().iter().enumerate().skip(start).take(256)
                             {
                                 let length = wire::decision_len(value) + wire::PEER_PREFIX;
-                                if !fits_bytes(bytes, length, CATCH_UP_PAGE_BYTES) {
+                                if !fits_bytes(bytes, length, self.catchup_byte_limit) {
                                     break;
                                 }
                                 bytes += length;
@@ -831,6 +846,12 @@ impl Orderer {
                                         value: value.clone(),
                                     },
                                 ));
+                            }
+                            if bytes != 0 {
+                                self.stats.catchup_pages =
+                                    self.stats.catchup_pages.saturating_add(1);
+                                self.stats.catchup_bytes =
+                                    self.stats.catchup_bytes.saturating_add(bytes as u64);
                             }
                         }
                     }
@@ -896,10 +917,18 @@ impl Orderer {
         let charge = wire::consensus_len(&message) + wire::PEER_PREFIX;
         // A saturated speculative buffer must not fail the active lane.
         // The existing replay/catch-up protocol repairs explicitly counted loss.
-        if slot.0 >= self.limits.max_log as u64
-            || self.future_consensus_len >= FUTURE_CONSENSUS_LIMIT.min(self.limits.max_deferred)
-            || !fits_bytes(self.future_consensus_bytes, charge, FUTURE_CONSENSUS_BYTES)
+        let refusal = if slot.0 >= self.limits.max_log as u64 {
+            Some(&mut self.stats.future_consensus_slot_drops)
+        } else if self.future_consensus_len >= FUTURE_CONSENSUS_LIMIT.min(self.limits.max_deferred)
         {
+            Some(&mut self.stats.future_consensus_count_drops)
+        } else if !fits_bytes(self.future_consensus_bytes, charge, self.future_byte_limit) {
+            Some(&mut self.stats.future_consensus_byte_drops)
+        } else {
+            None
+        };
+        if let Some(counter) = refusal {
+            *counter = counter.saturating_add(1);
             self.stats.future_consensus_dropped =
                 self.stats.future_consensus_dropped.saturating_add(1);
             return Ok(());
@@ -2143,6 +2172,8 @@ mod recovery_tests {
         let stats = orderer.stats();
         let frame = wire::consensus_len(&Message::Proposal(command(0))) + wire::PEER_PREFIX;
         assert_eq!(stats.future_consensus_dropped, 1);
+        assert_eq!(stats.future_consensus_byte_drops, 1);
+        assert_eq!(stats.future_consensus_count_drops, 0);
         assert_eq!(stats.future_consensus_buffered, 2);
         assert_eq!(stats.future_consensus_bytes, (2 * frame) as u64);
         assert_eq!(orderer.take_future_consensus(Slot(0)).len(), 1);
