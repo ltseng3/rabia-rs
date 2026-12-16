@@ -2617,18 +2617,18 @@ a proof that remote response/change construction can be skipped. It
 eliminates keeping the full batch of those objects live and retains
 only compact positional records. For Put, the existing transition body
 is factored into put_reusing_changes, with an internal precondition
-of an empty Vec. The original put delegates using a new empty Vec.
+of an empty Vec. The original put delegates using a new empty Vec and the original one-element vec! allocation after successful preflight (recycling disabled).
 The compact batch recycles the cleared Put change allocation across
 successful puts, including across intervening reads/deletes. A failed
 Put may discard its scratch; no stale change can survive. Clearing
 releases the entry/value owners before the next operation, while the
-allocation remains bounded by the Put change cardinality (one).
+allocation is reused for one logical Put change; capacity is allocator/Vec dependent and may exceed one.
 Range/DeleteRange still materialize their vectors and execute their
 original preflight and mutation paths. Reusing a Vec rather than
 changing the public Change/Applied representations keeps their existing
 specifications, oracle, reply-budget size accounting and future watch
-semantics intact; Vec push may reserve extra capacity on its first
-allocation. The compact path still allocates an operation vector and
+semantics intact; compact-path Vec push may reserve extra capacity on its first
+allocation. The original full-result path retains its one-element vector construction. The compact path still allocates an operation vector and
 a compact result vector per nonempty batch. This is an incremental
 optimization, not a complete removal of per-operation allocation.
 Future work may avoid physical remote response construction or use

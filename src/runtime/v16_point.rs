@@ -6,9 +6,9 @@ use crate::batch::DecodedBatch;
 use crate::binary::{self, AppliedValue};
 use crate::payload::SharedPayload;
 use crate::request::Operation as LegacyOperation;
-use crate::v16_application::{Limits, Operation, OrderedApplication, PointInstalled, Span};
 #[cfg(test)]
 use crate::v16_application::{Installed, Response};
+use crate::v16_application::{Limits, Operation, OrderedApplication, PointInstalled, Span};
 use crate::v16_policy::Policy;
 use crate::v16_wire::CommandLimits;
 use std::{

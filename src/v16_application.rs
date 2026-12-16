@@ -633,7 +633,7 @@ impl Application {
             let ghost prior_results = results@;
             let (outcome, unused) = match &operations[i] {
                 Operation::Put { key, value, prev_kv } =>
-                    (self.put_reusing_changes(key, value, *prev_kv, scratch), Vec::new()),
+                    (self.put_reusing_changes(key, value, *prev_kv, scratch, true), Vec::new()),
                 _ => (self.execute(&operations[i]), scratch),
             };
             proof {
@@ -1500,12 +1500,12 @@ impl Application {
                 Ok(applied) => put_success(old(self), final(self), key@, value.view(), prev_kv, applied),
             },
     {
-        self.put_reusing_changes(key, value, prev_kv, Vec::new())
+        self.put_reusing_changes(key, value, prev_kv, Vec::new(), false)
     }
 
     #[allow(clippy::manual_map)]
     fn put_reusing_changes(&mut self, key: &[u8], value: &SharedPayload, prev_kv: bool,
-        mut changes: Vec<Change>) -> (out: Result<Applied, Error>)
+        mut changes: Vec<Change>, recycle: bool) -> (out: Result<Applied, Error>)
         requires changes@.len() == 0,
         ensures
             final(self).limits == old(self).limits,
@@ -1557,12 +1557,18 @@ impl Application {
         };
         let after = stored.entry(&owned_key, false);
         let previous = if prev_kv { match &before { Some(entry) => Some(entry.share()), None => None } } else { None };
-        changes.push(Change {
+        let change = Change {
             revision,
             ordinal: 0,
             before,
             after: Some(after),
-        });
+        };
+        let changes = if recycle {
+            changes.push(change);
+            changes
+        } else {
+            vec![change]
+        };
         let ghost inserted = stored;
         self.entries.insert(owned_key, stored);
         self.revision = revision;
@@ -1694,18 +1700,69 @@ mod tests {
             let mut compact = OrderedApplication::new(LIMITS);
             let operations = || {
                 [
-                    Operation::Put { key: b"a", value: &empty, prev_kv: true },
-                    Operation::Put { key: b"a", value: &value, prev_kv: true },
-                    Operation::Put { key: b"b", value: &empty, prev_kv: false },
-                    Operation::Range { span: Span::Exact(b"a"), limit: 1, keys_only: false, count_only: false },
-                    Operation::Range { span: Span::From(b"a"), limit: 0, keys_only: false, count_only: false },
-                    Operation::Range { span: Span::Exact(b"a"), limit: 1, keys_only: true, count_only: false },
-                    Operation::Range { span: Span::Exact(b"a"), limit: 0, keys_only: false, count_only: true },
-                    Operation::Range { span: Span::Exact(b"missing"), limit: 1, keys_only: false, count_only: false },
-                    Operation::Put { key: b"", value: &empty, prev_kv: true },
-                    Operation::DeleteRange { span: Span::From(b"a"), prev_kv: true },
-                    Operation::DeleteRange { span: Span::Exact(b"missing"), prev_kv: true },
-                    Operation::Put { key: b"c", value: &value, prev_kv: false },
+                    Operation::Put {
+                        key: b"a",
+                        value: &empty,
+                        prev_kv: true,
+                    },
+                    Operation::Put {
+                        key: b"a",
+                        value: &value,
+                        prev_kv: true,
+                    },
+                    Operation::Put {
+                        key: b"b",
+                        value: &empty,
+                        prev_kv: false,
+                    },
+                    Operation::Range {
+                        span: Span::Exact(b"a"),
+                        limit: 1,
+                        keys_only: false,
+                        count_only: false,
+                    },
+                    Operation::Range {
+                        span: Span::From(b"a"),
+                        limit: 0,
+                        keys_only: false,
+                        count_only: false,
+                    },
+                    Operation::Range {
+                        span: Span::Exact(b"a"),
+                        limit: 1,
+                        keys_only: true,
+                        count_only: false,
+                    },
+                    Operation::Range {
+                        span: Span::Exact(b"a"),
+                        limit: 0,
+                        keys_only: false,
+                        count_only: true,
+                    },
+                    Operation::Range {
+                        span: Span::Exact(b"missing"),
+                        limit: 1,
+                        keys_only: false,
+                        count_only: false,
+                    },
+                    Operation::Put {
+                        key: b"",
+                        value: &empty,
+                        prev_kv: true,
+                    },
+                    Operation::DeleteRange {
+                        span: Span::From(b"a"),
+                        prev_kv: true,
+                    },
+                    Operation::DeleteRange {
+                        span: Span::Exact(b"missing"),
+                        prev_kv: true,
+                    },
+                    Operation::Put {
+                        key: b"c",
+                        value: &value,
+                        prev_kv: false,
+                    },
                 ]
             };
             assert_eq!(
@@ -1724,11 +1781,22 @@ mod tests {
                 let slot = sequence * 3;
                 let id = batch(sequence / 2, 1 + sequence % 2);
                 let ops = operations();
-                let Installed::Applied { batch: a, results: expected } =
-                    full.install(Slot(slot), Some(id), &ops).unwrap() else { panic!() };
-                let PointInstalled::Applied { batch: b, results: actual } =
-                    compact.install_point_slot(slot, Some(id), &ops, MAX_BATCH, keep).unwrap()
-                    else { panic!() };
+                let Installed::Applied {
+                    batch: a,
+                    results: expected,
+                } = full.install(Slot(slot), Some(id), &ops).unwrap()
+                else {
+                    panic!()
+                };
+                let PointInstalled::Applied {
+                    batch: b,
+                    results: actual,
+                } = compact
+                    .install_point_slot(slot, Some(id), &ops, MAX_BATCH, keep)
+                    .unwrap()
+                else {
+                    panic!()
+                };
                 assert_eq!(a, b);
                 assert_eq!(actual.len(), expected.len());
                 for (expected, actual) in expected.into_iter().zip(actual) {
@@ -1736,22 +1804,47 @@ mod tests {
                         (Err(a), Err(b)) => assert_eq!(a, b),
                         (Ok(a), Ok(b)) => {
                             let (count, first) = match a.response {
-                                Response::Range { entries, .. } => (entries.len(), entries.into_iter().next()),
-                                Response::Put { previous } => (usize::from(previous.is_some()), previous),
-                                Response::DeleteRange { previous, .. } => (previous.len(), previous.into_iter().next()),
+                                Response::Range { entries, .. } => {
+                                    (entries.len(), entries.into_iter().next())
+                                }
+                                Response::Put { previous } => {
+                                    (usize::from(previous.is_some()), previous)
+                                }
+                                Response::DeleteRange { previous, .. } => {
+                                    (previous.len(), previous.into_iter().next())
+                                }
                             };
                             assert_eq!(b.entry_count, count);
                             assert_eq!(b.change_count, a.changes.len());
-                            assert_eq!(b.value, if keep { first.and_then(|entry| entry.value) } else { None });
+                            assert_eq!(
+                                b.value,
+                                if keep {
+                                    first.and_then(|entry| entry.value)
+                                } else {
+                                    None
+                                }
+                            );
                         }
                         _ => panic!("changed operation status"),
                     }
                 }
                 assert_eq!(snapshot(&full.application), snapshot(&compact.application));
-                assert_eq!(full.install(Slot(slot + 1), Some(id), &ops), Ok(Installed::Replay));
-                assert_eq!(compact.install_point_slot(slot + 1, Some(id), &ops, MAX_BATCH, keep), Ok(PointInstalled::Replay));
-                assert_eq!(full.install(Slot(slot + 2), None, &[]), Ok(Installed::Empty));
-                assert_eq!(compact.install_point_slot(slot + 2, None, &[], MAX_BATCH, keep), Ok(PointInstalled::Empty));
+                assert_eq!(
+                    full.install(Slot(slot + 1), Some(id), &ops),
+                    Ok(Installed::Replay)
+                );
+                assert_eq!(
+                    compact.install_point_slot(slot + 1, Some(id), &ops, MAX_BATCH, keep),
+                    Ok(PointInstalled::Replay)
+                );
+                assert_eq!(
+                    full.install(Slot(slot + 2), None, &[]),
+                    Ok(Installed::Empty)
+                );
+                assert_eq!(
+                    compact.install_point_slot(slot + 2, None, &[], MAX_BATCH, keep),
+                    Ok(PointInstalled::Empty)
+                );
                 assert_eq!(full.next_slot(), compact.next_slot());
                 assert_eq!(snapshot(&full.application), snapshot(&compact.application));
             }

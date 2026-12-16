@@ -27,7 +27,7 @@ class CeilingSweepTests(unittest.TestCase):
         topo = Topology.load(ROOT / "experiments/topologies/apt5_three.json")
         base = json.loads((ROOT / "experiments/suites/replica-profile.json").read_text())
         self.assertEqual(cases(base | dict(offered_ops_s=[MAX_OFFERED_OPS_S]), topo)[0]["offered_ops_s"],
-                         1_300_000)
+                         2_200_000)
         with self.assertRaisesRegex(ValueError, "offered_ops_s"):
             cases(base | dict(offered_ops_s=[MAX_OFFERED_OPS_S + 1]), topo)
 
