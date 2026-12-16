@@ -2421,9 +2421,12 @@ mod tests {
             hello.extend(1u16.to_be_bytes());
             hello.extend(descriptor);
             sender.write_all(&hello).await.unwrap();
-            let result = timeout(IO_TIMEOUT, inbound_hello(&cluster, PeerId(1), &mut receiver))
-                .await
-                .unwrap();
+            let result = timeout(
+                IO_TIMEOUT,
+                inbound_hello(&cluster, PeerId(1), &mut receiver),
+            )
+            .await
+            .unwrap();
             assert_eq!(result.is_ok(), expected);
         }
     }
