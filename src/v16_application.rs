@@ -123,6 +123,83 @@ pub enum Operation<'a> {
     },
 }
 
+// Private ownership choice for Put; neither representation changes bytes.
+enum PutInput<'a> {
+    Borrowed(&'a SharedPayload),
+    Owned(SharedPayload),
+}
+
+impl PutInput<'_> {
+    spec fn view(&self) -> Seq<u8> {
+        match self {
+            Self::Borrowed(value) => value.view(),
+            Self::Owned(value) => value.view(),
+        }
+    }
+
+    fn as_slice(&self) -> (out: &[u8])
+        ensures out@ == self.view(),
+    {
+        match self {
+            Self::Borrowed(value) => value.as_slice(),
+            Self::Owned(value) => value.as_slice(),
+        }
+    }
+
+    fn into_owned(self) -> (out: SharedPayload)
+        ensures out.view() == self.view(),
+    {
+        match self {
+            Self::Borrowed(value) => value.share(),
+            Self::Owned(value) => value,
+        }
+    }
+}
+
+// Offsets, not self-referential slices: a descriptor buffer can be reused
+// with a new immutable decided body only after the old descriptors are gone.
+pub(crate) enum PointKey {
+    Binary { start: usize, end: usize },
+    Scalar([u8; 4]),
+}
+
+impl PointKey {
+    spec fn valid(&self, body: Seq<u8>) -> bool {
+        match self {
+            Self::Binary { start, end } => *start <= *end && *end <= body.len(),
+            Self::Scalar(_) => true,
+        }
+    }
+
+    spec fn bytes(&self, body: Seq<u8>) -> Seq<u8> {
+        match self {
+            Self::Binary { start, end } => body.subrange(*start as int, *end as int),
+            Self::Scalar(key) => key@,
+        }
+    }
+
+    fn key_slice<'a>(&'a self, body: &'a [u8]) -> (out: &'a [u8])
+        requires self.valid(body@),
+        ensures out@ == self.bytes(body@),
+    {
+        match self {
+            Self::Binary { start, end } => vstd::slice::slice_subrange(body, *start, *end),
+            Self::Scalar(key) => key.as_slice(),
+        }
+    }
+}
+
+pub(crate) enum PointAction {
+    Get,
+    Put(SharedPayload),
+    Delete,
+}
+
+pub(crate) struct OwnedPoint {
+    pub(crate) key: PointKey,
+    pub(crate) action: PointAction,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Entry {
     pub key: Arc<[u8]>,
@@ -565,6 +642,7 @@ pub(crate) closed spec fn fast_point_installation(
 }
 
 impl OrderedApplication {
+    #[allow(dead_code)] // Retain the verified borrowed-input reference path.
     pub(crate) fn install_fast_point_slot(
         &mut self,
         slot: u64,
@@ -588,6 +666,256 @@ impl OrderedApplication {
                 results: self.application.execute_fast_point_batch(operations, keep_value),
             }),
         }
+    }
+}
+
+pub(crate) closed spec fn owned_point_installation(
+    before: &OrderedApplication,
+    after: &OrderedApplication,
+    slot: u64,
+    batch: Option<BatchId>,
+    operations: Seq<Option<OwnedPoint>>,
+    body: Seq<u8>,
+    max_batch: usize,
+    keep_value: bool,
+    outcome: Result<PointInstalled, InstallError>,
+) -> bool {
+    &&& after.application.policy() == before.application.policy()
+    &&& match outcome {
+        Err(error) => after.model() == before.model()
+            && after.order.cursor() == before.order.cursor()
+            && after.order.seen() == before.order.seen()
+            && match error {
+                InstallError::BatchTooLarge => operations.len() > max_batch,
+                InstallError::Slot(SlotError::OutOfOrder) => operations.len() <= max_batch
+                    && (slot != before.order.cursor() || slot >= crate::application_slot::GLOBAL_LOG_LIMIT),
+                InstallError::Slot(SlotError::BatchKind) => operations.len() <= max_batch
+                    && slot == before.order.cursor() && slot < crate::application_slot::GLOBAL_LOG_LIMIT
+                    && batch.is_some() == (operations.len() == 0),
+            },
+        Ok(installed) => {
+            &&& slot == before.order.cursor()
+            &&& slot < crate::application_slot::GLOBAL_LOG_LIMIT
+            &&& after.order.cursor() as int == slot as int + 1
+            &&& operations.len() <= max_batch
+            &&& batch.is_none() == (operations.len() == 0)
+            &&& match (installed, batch) {
+                (PointInstalled::Empty, None) => after.model() == before.model()
+                    && after.order.seen() == before.order.seen(),
+                (PointInstalled::Replay, Some(id)) => after.model() == before.model()
+                    && before.order.seen().contains(id.replay_key())
+                    && after.order.seen() == before.order.seen(),
+                (PointInstalled::Applied { batch: applied, results }, Some(id)) => {
+                    &&& applied == id
+                    &&& !before.order.seen().contains(id.replay_key())
+                    &&& after.order.seen() == before.order.seen().insert(id.replay_key())
+                    &&& results@.len() == operations.len()
+                    &&& exists|trace: Seq<Application>|
+                        #[trigger] owned_point_steps(operations, body, results@, trace, keep_value)
+                        && trace[0] == before.application && trace.last() == after.application
+                },
+                _ => false,
+            }
+        },
+    }
+}
+
+impl OrderedApplication {
+    pub(crate) fn install_owned_point_slot(
+        &mut self,
+        slot: u64,
+        batch: Option<BatchId>,
+        operations: &mut Vec<Option<OwnedPoint>>,
+        body: &[u8],
+        max_batch: usize,
+        keep_value: bool,
+    ) -> (out: Result<PointInstalled, InstallError>)
+        requires valid_owned_points(old(operations)@, body@),
+        ensures owned_point_installation(old(self), final(self), slot, batch, old(operations)@,
+            body@, max_batch, keep_value, out),
+            final(operations)@.len() == old(operations)@.len(),
+            match out {
+                Ok(PointInstalled::Applied { .. }) => forall|i: int| 0 <= i < final(operations)@.len() ==>
+                    #[trigger] final(operations)@[i] is None,
+                _ => final(operations)@ == old(operations)@,
+            },
+    {
+        if max_batch < operations.len() {
+            return Err(InstallError::BatchTooLarge);
+        }
+        match self.order.install(slot, batch, operations.is_empty()) {
+            Err(error) => Err(InstallError::Slot(error)),
+            Ok(Install::Empty) => { return Ok(PointInstalled::Empty); },
+            Ok(Install::Replay) => Ok(PointInstalled::Replay),
+            Ok(Install::Execute(batch)) => Ok(PointInstalled::Applied {
+                batch,
+                results: self.application.execute_owned_point_batch(operations, body, keep_value),
+            }),
+        }
+    }
+}
+
+// A normalized point is related to the original borrowed operation by
+// exact bytes, not by the physical identity of a slice or allocation.
+spec fn point_matches(point: OwnedPoint, body: Seq<u8>, operation: Operation<'_>) -> bool {
+    let key = point.key.bytes(body);
+    match (point.action, operation) {
+        (PointAction::Get, Operation::Range {
+            span: Span::Exact(k), limit: 1, keys_only: false, count_only: false,
+        }) => k@ == key,
+        (PointAction::Put(value), Operation::Put { key: k, value: v, prev_kv: true }) =>
+            k@ == key && v.view() == value.view(),
+        (PointAction::Delete, Operation::DeleteRange { span: Span::Exact(k), prev_kv: true }) =>
+            k@ == key,
+        _ => false,
+    }
+}
+
+spec fn valid_owned_points(points: Seq<Option<OwnedPoint>>, body: Seq<u8>) -> bool {
+    forall|i: int| 0 <= i < points.len() ==> match #[trigger] points[i] {
+        Some(point) => point.key.valid(body),
+        None => false,
+    }
+}
+
+spec fn owned_point_step(before: &Application, after: &Application, point: OwnedPoint,
+    body: Seq<u8>, result: Result<PointResult, Error>, keep_value: bool) -> bool
+{
+    exists|op: Operation<'_>| #[trigger] point_matches(point, body, op)
+        && fast_point_step(before, after, &op, result, keep_value)
+}
+
+spec fn owned_point_steps(points: Seq<Option<OwnedPoint>>, body: Seq<u8>,
+    results: Seq<Result<PointResult, Error>>, trace: Seq<Application>, keep_value: bool) -> bool
+{
+    &&& results.len() == points.len()
+    &&& trace.len() == points.len() + 1
+    &&& forall|i: int| 0 <= i < points.len() ==>
+        points[i] is Some && #[trigger] owned_point_step(
+            &trace[i], &trace[i + 1], points[i].unwrap(), body, results[i], keep_value)
+}
+
+impl Application {
+    fn execute_owned_point(&mut self, point: OwnedPoint, body: &[u8], keep_value: bool)
+        -> (out: Result<PointResult, Error>)
+        requires point.key.valid(body@),
+        ensures owned_point_step(old(self), final(self), point, body@, out, keep_value),
+            final(self).policy() == old(self).policy(),
+    {
+        let ghost original = point;
+        let key = point.key.key_slice(body);
+        match point.action {
+            PointAction::Get => {
+                let op = Operation::Range {
+                    span: Span::Exact(key), limit: 1, keys_only: false, count_only: false,
+                };
+                let result = self.execute_fast_point(&op, keep_value);
+                proof {
+                    assert(point_matches(original, body@, op));
+                    assert(owned_point_step(old(self), self, original, body@, result, keep_value));
+                }
+                result
+            },
+            PointAction::Delete => {
+                let op = Operation::DeleteRange { span: Span::Exact(key), prev_kv: true };
+                let result = self.execute_fast_point(&op, keep_value);
+                proof {
+                    assert(point_matches(original, body@, op));
+                    assert(owned_point_step(old(self), self, original, body@, result, keep_value));
+                }
+                result
+            },
+            PointAction::Put(value) => {
+                let ghost op = Operation::Put { key, value: &value, prev_kv: true };
+                let result = self.put_point_input(key, PutInput::Owned(value), true, keep_value);
+                proof {
+                    assert(point_matches(original, body@, op));
+                    assert forall|full: Result<Applied, Error>|
+                        #[trigger] application_step(old(self), self, &op, full) implies
+                        full_point_view(full, keep_value) == compact_view(result) by {
+                        match op {
+                            Operation::Put { key: k, value: v, prev_kv } => {
+                                put_point_agrees_with_full(old(self), self, k, v, prev_kv, keep_value, full);
+                            },
+                            _ => { assert(false); },
+                        }
+                    };
+                    assert(fast_point_step(old(self), self, &op, result, keep_value));
+                    assert(owned_point_step(old(self), self, original, body@, result, keep_value));
+                }
+                result
+            },
+        }
+    }
+
+    fn execute_owned_point_batch(&mut self, points: &mut Vec<Option<OwnedPoint>>,
+        body: &[u8], keep_value: bool) -> (out: Vec<Result<PointResult, Error>>)
+        requires valid_owned_points(old(points)@, body@),
+        ensures final(self).policy() == old(self).policy(),
+            out@.len() == old(points)@.len(),
+            final(points)@.len() == old(points)@.len(),
+            forall|i: int| 0 <= i < final(points)@.len() ==> #[trigger] final(points)@[i] is None,
+            exists|trace: Seq<Application>|
+                #[trigger] owned_point_steps(old(points)@, body@, out@, trace, keep_value)
+                && trace[0] == *old(self) && trace.last() == *final(self),
+    {
+        let mut results = Vec::with_capacity(points.len());
+        let ghost original = points@;
+        let ghost initial = *self;
+        let ghost mut trace = seq![initial];
+        let mut index = 0;
+        while index < points.len()
+            invariant
+                original == old(points)@,
+                valid_owned_points(original, body@),
+                points@.len() == original.len(),
+                index <= points.len(), results@.len() == index,
+                forall|j: int| 0 <= j < points@.len() ==>
+                    #[trigger] points@[j] == if j < index { None } else { original[j] },
+                self.policy() == initial.policy(),
+                trace[0] == initial, trace.last() == *self,
+                owned_point_steps(original.take(index as int), body@, results@, trace, keep_value),
+            decreases points.len() - index,
+        {
+            let ghost past = trace;
+            let ghost prior_results = results@;
+            let ghost before_take = points@;
+            let point = {
+                let cell = vstd::std_specs::vec::vec_index_mut(points, index);
+                cell.take().unwrap()
+            };
+            proof {
+                assert(point == original[index as int].unwrap());
+                assert(points@ == before_take.update(index as int, None));
+            }
+            let result = self.execute_owned_point(point, body, keep_value);
+            results.push(result);
+            proof {
+                trace = past.push(*self);
+                let next = original.take(index as int + 1);
+                let prior = original.take(index as int);
+                assert forall|j: int| 0 <= j <= index implies
+                    next[j] is Some && #[trigger] owned_point_step(
+                        &trace[j], &trace[j + 1], next[j].unwrap(), body@, results@[j], keep_value) by {
+                    if j < index {
+                        assert(trace[j] == past[j] && trace[j + 1] == past[j + 1]);
+                        assert(next[j] == prior[j] && results@[j] == prior_results[j]);
+                    } else {
+                        assert(j == index && next[j] == Some(point) && results@[j] == result);
+                        assert(trace[j] == past.last() && trace[j + 1] == *self);
+                    }
+                };
+                assert(owned_point_steps(next, body@, results@, trace, keep_value));
+            }
+            index += 1;
+        }
+        proof {
+            assert(original.take(index as int) =~= original);
+            assert(exists|history: Seq<Application>|
+                #[trigger] owned_point_steps(original, body@, results@, history, keep_value)
+                && history[0] == initial && history.last() == *self);
+        }
+        results
     }
 }
 
@@ -1895,7 +2223,7 @@ impl Application {
     // Single verified preflight shared by full and compact Put. Borrow
     // the previous image and create only the new authoritative Stored.
     // No change/response object is required until the caller selects it.
-    fn prepare_put<'a>(&'a self, key: &[u8], value: &SharedPayload, prev_kv: bool)
+    fn prepare_put<'a>(&'a self, key: &[u8], value: PutInput<'_>, prev_kv: bool)
         -> (out: Result<PreparedPut<'a>, Error>)
         ensures match out {
             Err(error) => put_error(self.model(), self.limits, key@, value.view(), prev_kv) == Some(error),
@@ -1944,7 +2272,7 @@ impl Application {
         )
         .ok_or(Error::ChangeLimit)?;
         let stored = Stored {
-            value: value.share(),
+            value: value.into_owned(),
             create_revision,
             mod_revision: revision,
             version,
@@ -1968,6 +2296,15 @@ impl Application {
     }
 
     fn put_point(&mut self, key: &[u8], value: &SharedPayload, prev_kv: bool, keep_value: bool)
+        -> (out: Result<PointResult, Error>)
+        ensures final(self).policy() == old(self).policy(),
+            final(self).model() == put_point_model(old(self), key@, value.view(), prev_kv),
+            compact_view(out) == put_point_view(old(self), key@, value.view(), prev_kv, keep_value),
+    {
+        self.put_point_input(key, PutInput::Borrowed(value), prev_kv, keep_value)
+    }
+
+    fn put_point_input(&mut self, key: &[u8], value: PutInput<'_>, prev_kv: bool, keep_value: bool)
         -> (out: Result<PointResult, Error>)
         ensures final(self).policy() == old(self).policy(),
             final(self).model() == put_point_model(old(self), key@, value.view(), prev_kv),
@@ -2014,7 +2351,7 @@ impl Application {
     {
         let ghost before_state = self.model();
         let ghost before_entries = self.entries@;
-        let plan = self.prepare_put(key, value, prev_kv)?;
+        let plan = self.prepare_put(key, PutInput::Borrowed(value), prev_kv)?;
         let old = plan.previous;
         let stored = plan.stored;
         let revision = stored.mod_revision;
