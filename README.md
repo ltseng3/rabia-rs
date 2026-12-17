@@ -5365,3 +5365,44 @@ aaa954f7 had 138 passing library tests in both profiles,
 the new real backing lifetime test and three TCP scenarios
 (including opt-in pool), strict Clippy and etcd passed, but
 rustfmt failed. No new proof obligations or trust changes.
+
+### Verification checkpoint and first physical-load plan
+
+Initial backing candidate 9f03cc8b421ea4d723fecafdb5d2988f56d80776
+completed formal workflow 50103689231: 186 verified, 0 errors,
+126 proof mutations rejected, source closure, SMT and Coq passed.
+Artifact 17141386441 SHA256
+7cc13cbd5abbc56cc00687fc5b266f964582aa025b3dec94da6a3f6843623055.
+Native generator intermediate 20ef67dc similarly passed complete
+formal 50104132677 (186/0, 126 rejected, artifact 17140961664).
+Integrated candidate cdd505e99e9c60e471c20923df7715baa55d242e
+Rust run 50106292213: 142 library tests passed, zero failed,
+three ignored in each debug/release profile. 94 Python tests
+(including five new controller controls) passed. Both native
+process smoke runs passed with zero explicit refusals and
+6,092/34,512 completed ops respectively, on one shared CI runner
+for one second (debug/release; not a benchmark comparison or
+physical throughput result). Actual backing lifetime test,
+canonical smoke with and without pool, old regression tests,
+Clippy and etcd oracle passed. Only one rustfmt line wrapping
+diff remained; apply exact correction here. Positive application
+proof and source closure passed at inspection; full exact-source
+mutation suite still required. Verified application source,
+reference locks, theorem statements, reviewed exclusions and
+all 126 proof controls unchanged.
+
+First physical exploratory trials after exact CI green:
+three replicas, 16 lanes, four consensus workers, four server
+client-I/O workers, four generator workers on node4, group 64,
+8-byte values, mixed, 32/128/384 clients, 2s warmup + 5s measured,
+512 MiB reply budget. Separate matched 128-client/group64/16-lane
+256-byte mixed trials with sampling off/pool off, sampling 128/pool
+off, sampling 128/512 MiB value pool. No CPU pinning in this
+initial controller; not a matched legacy V16 point performance
+qualification. Fresh state per trial, unique per-key version
+prefixes, no open-loop offered-rate claim. Preserve raw histograms,
+RSS/CPU snapshots, sampled stages and all refusal counters.
+Actual creation-time application-vector capacity enforcement,
+broad Range/Delete scratch reuse, key/index and inline-image
+backing accounting, proof of full physical domain and independent
+review still open. Keep production canonical serving disabled.

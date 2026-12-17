@@ -144,7 +144,10 @@ impl Request {
         let prefix = value_len.min(8);
         for (offset, state) in self.value_offsets.iter().zip(states) {
             if let Some(offset) = offset {
-                version_prefix(state.version + 1, &mut self.bytes[*offset..*offset + prefix]);
+                version_prefix(
+                    state.version + 1,
+                    &mut self.bytes[*offset..*offset + prefix],
+                );
             }
         }
     }
