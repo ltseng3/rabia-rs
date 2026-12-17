@@ -3069,7 +3069,7 @@ terminal adapter error policy unchanged. Replay leaves descriptors
 owned until adapter cleanup. Existing request validation before
 installation is not bypassed.
 
-The intermediate 5c control `bfc10420f71ef3684cbf4b08c80f25b9c68af1a2` on
+The intermediate 5c control `d41e6f002cec37b79e921ff7029fdb9addc66247` on
 dev/v16b-move-values preserves the
 two-vector architecture: drain the reused descriptor Vec into an
 owned operation Vec (one fresh vector per nonempty batch), moving
