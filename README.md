@@ -4457,3 +4457,77 @@ Do not infer distributed throughput from the point adapter, which
 does not serve canonical responses. Next design must bound verified
 execution construction and per-replica workspace without expanding
 the trust boundary or changing ordered error priority.
+
+### V16b.3b.2a — exact CI and CloudLab qualification (2026-12-17)
+
+Tested executable bbe6595f99ae6b6f346b21d76731400670a81f03.
+Exact Rust workflow 50058593924 and formal workflow 50058593835
+both completed successfully. Rust job 154323215482: 125 library
+tests passed, zero failed, one ignored in each of debug/release;
+all four new adapter tests passed in both profiles; 89 Python harness
+tests, TCP smoke, rustfmt and Clippy passed. etcd oracle job
+154323214968, SMT job 154323215028 and Coq job 154323215587 passed.
+Raw Verus log (job 154323215618) confirms 167 verified, 0 errors,
+source closure and reviewed exclusions, and 118 distinct
+REJECTED (proof error) mutation lines. No unexpected acceptance
+observed. Verus evidence artifact 17119586939:
+https://github.com/ltseng3/rabia-rs/actions/runs/50058593835/artifacts/17119586939
+SHA256 2c144ea1165f3b7eef38adb8de5c91bbd50178972734e0104a422d1743647ad2.
+Toolchain pins unchanged; no new theorem or trusted site.
+
+Owner-provided CloudLab archive:
+v16b3b2a-smoke-bbe6595f99ae-20261217T143700Z.tar.gz
+SHA256 df59d5db770a7a1b453be4efd52c44a1654b53c4f71b4a931b7b8a0771ea938e.
+Inspected environment, status and raw test outputs directly.
+Node4, Xeon E5-2650 v2 (16 physical cores, 32 threads, two NUMA
+nodes), Linux 6.8.0-149-generic, 62 GiB RAM, 52 GB available disk,
+rustc 1.99.1 (58cf8f9c3), cargo 1.99.1 (5f94df478), exact clean
+detached revision. All three commands above returned status 0:
+18/18 reply-budget tests (including diagnostic), 4/4 wire tests,
+separate charge diagnostic 1/1, nine shapes reported identically
+in both invocations. Harness elapsed 0.03 s for the 18 tests is
+not a per-operation latency or benchmark result.
+
+Measured type layout: MAX_BATCH=128, ReservedPositions=40 B,
+[Option<PositionCharge>; MAX_BATCH]=16384 B,
+[ReplyForm; MAX_BATCH]=2048 B. Combined array type sizes 18432 B
+(18 KiB), not measured actual stack frame or stack high-water.
+At 250/384 simultaneous attempts these array sizes alone would
+represent 4.395/6.750 MiB respectively if all arrays were live
+independently; these are hypothetical concurrency projections,
+not Tokio task memory measurements. Keep bounded ingress concurrency
+and inspect compiler stack usage before increasing batch size.
+
+| Shape | 5e5bae4 total B | bbe6595 total B |
+|---|---:|---:|
+| count-only | 5414 | 5454 |
+| exact | 18775 | 18815 |
+| range-limit-4 | 56554 | 56594 |
+| range-all | 1619366 | 1619406 |
+| keys-only | 592806 | 592846 |
+| put-no-prev | 23994 | 24034 |
+| put-prev | 36587 | 36627 |
+| delete-exact | 49717 | 49757 |
+| delete-all-prev | 3843493 | 3843533 |
+
+All five displayed components (response, changes, backing, scratch,
+frame) unchanged; precisely +40 B/position for the conservative
+owner charge, +2560 B per 64-op group, +0.610/+0.938 MiB for
+250/384 groups. The owner itself exists once per group. Do not
+optimize this small conservative overcharge before the larger
+execution/ownership obligations. Existing count-only input,
+keys-only backing and exact-delete scratch opportunities remain.
+
+No matched latency, allocator-count, RSS, or distributed throughput
+measurements in this archive. Byte-fill loop performance and actual
+stack usage remain open. No additional CloudLab run needed for this
+adapter smoke checkpoint. Next increment should focus on bounded
+verified application materialization, with independent reusable
+replica scratch as the subsequent integration goal. Preserve Range
+and Delete error priority, no partial mutation on deterministic
+failure, full logical outcomes and original proof contracts.
+Do not add an unreviewed capacity assumption to pinned Verus.
+V16b.3b.2a passes exact-source CI and local smoke; independent
+review, application construction, workspace, canonical installer,
+cross-domain ownership and live fail-stop integration still open.
+This evidence-only README commit does not change executable source.
