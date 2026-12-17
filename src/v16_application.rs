@@ -2210,6 +2210,160 @@ pub(crate) fn reply_shape(form: ReplyForm, limits: Limits) -> (out: ReplyShape)
     }
 }
 
+// Logical field-size invariant for a future canonical application owner.
+// Its initial case follows from Application::new. It is preserved only by
+// steps whose Put fields have been checked against the same negotiated maxima.
+pub(crate) closed spec fn fields_bounded(app: &Application, key_max: usize, value_max: usize) -> bool {
+    forall|key: Seq<u8>| #[trigger] app.model().entries.contains_key(key) ==>
+        key.len() <= key_max && app.model().entries[key].value.len() <= value_max
+}
+
+pub(crate) closed spec fn put_fields_bounded(operation: &Operation<'_>, key_max: usize, value_max: usize) -> bool {
+    match operation {
+        Operation::Put { key, value, .. } => key@.len() <= key_max && value.view().len() <= value_max,
+        _ => true,
+    }
+}
+
+pub(crate) proof fn initial_fields_bounded(app: &Application, key_max: usize, value_max: usize)
+    requires app.model() == crate::v16_application_model::initial(),
+    ensures fields_bounded(app, key_max, value_max),
+{
+}
+
+pub(crate) proof fn step_fields_bounded(before: &Application, after: &Application,
+    operation: &Operation<'_>, result: Result<Applied, Error>, key_max: usize, value_max: usize)
+    requires application_step(before, after, operation, result),
+        fields_bounded(before, key_max, value_max), put_fields_bounded(operation, key_max, value_max),
+    ensures fields_bounded(after, key_max, value_max),
+{
+    let old = before.model();
+    let new = after.model();
+    match result {
+        Err(_) => assert(old == new),
+        Ok(applied) => match operation {
+            Operation::Range { .. } => assert(old == new),
+            Operation::Put { key, value, prev_kv } => {
+                assert(put_success(before, after, key@, value.view(), *prev_kv, applied));
+                let expected = crate::v16_application_model::put(old, key@, value.view());
+                assert(expected.status is Ok);
+                assert(new == expected.next);
+                assert forall|k: Seq<u8>| #[trigger] after.model().entries.contains_key(k)
+                    implies k.len() <= key_max && after.model().entries[k].value.len() <= value_max by {
+                    if k == key@ {
+                        assert(new.entries[k].value == value.view());
+                    } else {
+                        assert(old.entries.contains_key(k));
+                        assert(new.entries[k] == old.entries[k]);
+                    }
+                };
+            },
+            Operation::DeleteRange { span, prev_kv } => {
+                assert(delete_range_success(before, after, span, *prev_kv, applied));
+                let expected = crate::v16_application_model::delete(old, span.model());
+                assert(expected.status is Ok);
+                assert(new == expected.next);
+                assert forall|k: Seq<u8>| #[trigger] after.model().entries.contains_key(k)
+                    implies k.len() <= key_max && after.model().entries[k].value.len() <= value_max by {
+                    assert(old.entries.contains_key(k));
+                    assert(new.entries[k] == old.entries[k]);
+                };
+            },
+        },
+    }
+}
+
+proof fn exact_scan_bound(before: &Application, span: &Span<'_>)
+    requires span is Exact,
+    ensures crate::v16_application_model::range_count(before.model(), span.model()) <= 1,
+{
+    match span {
+        Span::Exact(key) => {
+            let matches = crate::v16_application_model::matching(before.model(), span.model());
+            if before.model().entries.contains_key(key@) {
+                assert(matches =~= set![key@]);
+                assert(matches.len() == 1);
+            } else {
+                assert(matches =~= Set::<Seq<u8>>::empty());
+                assert(matches.len() == 0);
+            }
+        },
+        _ => {},
+    }
+}
+
+pub(crate) closed spec fn result_counts(result: Result<Applied, Error>) -> (nat, nat) {
+    match result {
+        Err(_) => (0, 0),
+        Ok(applied) => (
+            match applied.response {
+                Response::Range { entries, .. } => entries@.len(),
+                Response::Put { previous } => if previous.is_some() { 1nat } else { 0nat },
+                Response::DeleteRange { previous, .. } => previous@.len(),
+            },
+            applied.changes@.len(),
+        ),
+    }
+}
+
+/// Relate the pre-admission shape formula to a successful or failed
+/// full application step; no keyspace-size assumption for cardinality.
+pub(crate) proof fn step_reply_counts(before: &Application, after: &Application,
+    operation: &Operation<'_>, result: Result<Applied, Error>)
+    requires application_step(before, after, operation, result),
+    ensures result_counts(result).0 <= shape_of(form_of(operation), before.policy()).responses,
+        result_counts(result).1 <= shape_of(form_of(operation), before.policy()).changes,
+{
+    let shape = shape_of(form_of(operation), before.policy());
+    if let Ok(applied) = result {
+        match operation {
+            Operation::Range { span, limit, keys_only, count_only } => {
+                assert(range_success(before, span, *limit, *keys_only, *count_only, applied));
+                if span is Exact { exact_scan_bound(before, span); }
+                match applied.response {
+                    Response::Range { entries, count, .. } => {
+                        assert(count <= before.limits.scan_entries);
+                        if !*count_only {
+                            assert(crate::v16_application_model::range_keys(
+                                before.model(), span.model(), *limit as int, response_keys(entries@)));
+                            assert(response_keys(entries@).len() == entries@.len());
+                        }
+                        assert(entries@.len() <= count);
+                        assert(entries@.len() <= shape.responses);
+                    },
+                    _ => {},
+                }
+            },
+            Operation::Put { key, value, prev_kv } => {
+                assert(put_success(before, after, key@, value.view(), *prev_kv, applied));
+                match applied.response {
+                    Response::Put { previous } => {
+                        assert(put_previous(previous, crate::v16_application_model::put(
+                            before.model(), key@, value.view()).previous, key@, *prev_kv));
+                    },
+                    _ => {},
+                }
+            },
+            Operation::DeleteRange { span, prev_kv } => {
+                assert(delete_range_success(before, after, span, *prev_kv, applied));
+                if span is Exact {
+                    exact_scan_bound(before, span);
+                    let expected = crate::v16_application_model::delete(before.model(), span.model());
+                    let keys = applied.changes@.map_values(|c: Change| match c.before {
+                        Some(entry) => entry.key_view(), None => Seq::empty(),
+                    });
+                    assert(expected.removed.dom() =~= crate::v16_application_model::matching(before.model(), span.model()));
+                    assert(keys.to_set() == expected.removed.dom());
+                    keys.unique_seq_to_set();
+                    assert(keys.len() == keys.to_set().len());
+                    assert(applied.changes@.len() <= 1);
+                }
+                assert(applied.changes@.len() <= shape.changes);
+            },
+        }
+    }
+}
+
 spec fn image_bytes(entry: Entry) -> nat {
     entry.key_view().len() + entry.logical().value.len() + 24
 }
