@@ -3868,3 +3868,32 @@ controller-side preflight/cleanup around unmodified pinned runners,
 so their measured source commits remain unchanged. No resume
 mechanism is required for the owner's decision to defer the remainder;
 do not rerun the entire sweep merely to exercise cleanup.
+
+#### Restricted Linux process metadata during cleanup
+
+CloudLab returned EACCES on /proc/2029213/cwd during the initial
+preview. Same-UID ownership does not guarantee ptrace/readlink
+permission (dumpability and security settings can restrict it).
+Preview now records restricted_processes (PID and denied field
+names), retaining all readable command, cwd, exe and descriptor
+references. Visible deployment references still refuse deletion.
+No target was removed by the failed preview.
+
+Review the reported PIDs on the relevant host with
+`ps -p PID -o pid,user,stat,comm,args` (replace PID). After
+confirming no benchmark/build is running and the hosts are
+exclusively idle, manual recovery may use
+`python3 experiments/deployment_cleanup.py --apply --allow-restricted-proc`.
+Without this explicit acknowledgement, removal refuses restricted
+cwd/exe/fd inspection. Unreadable command lines or unknown ownership
+still prevent removal even with the flag. All-host preview and
+per-target rechecks remain. This is a partial-visibility safeguard,
+not proof that hidden references do not exist; no concurrent use,
+sudo, or changes to process security settings are required.
+
+Automatic cleanup of an exact generated deployment after the
+successful process-stop/collection/archive barrier accepts restricted
+link fields with readable command lines, records them in the
+cleanup receipt, and still rejects visible references or unknown
+ownership/command visibility. It does not authorize cleaning other
+deployments. Original performance and proof claims unchanged.

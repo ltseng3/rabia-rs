@@ -47,8 +47,14 @@ def targets(root, name=None):
     return found
 
 
-def process_references():
-    """Conservatively inspect visible same-user processes on Linux."""
+def process_references(restricted=None, proc_root=Path("/proc")):
+    """Inspect visible same-user processes; report restricted fields separately.
+
+    Linux ptrace/dumpability rules can deny readlink even for the same UID.
+    Preserve every readable field, rather than discarding the entire PID.
+    """
+    if restricted is None:
+        restricted = []
     ancestors = {os.getpid()}
     pid = os.getppid()
     while pid > 1 and pid not in ancestors:
@@ -59,30 +65,58 @@ def process_references():
         except FileNotFoundError:
             break
     refs = []
-    for proc in Path("/proc").iterdir():
+    for proc in proc_root.iterdir():
         if not proc.name.isdecimal() or int(proc.name) in ancestors:
             continue
+        denied = set()
+        fields = []
         try:
-            if proc.stat().st_uid != os.getuid():
+            try:
+                if proc.stat().st_uid != os.getuid():
+                    continue
+            except PermissionError:
+                denied.add("ownership")
                 continue
-            fields = [(proc / "cmdline").read_bytes().replace(b"\0", b" ").decode(errors="replace")]
+            try:
+                fields.append((proc / "cmdline").read_bytes().replace(b"\0", b" ").decode(errors="replace"))
+            except PermissionError:
+                denied.add("cmdline")
             for link in ("cwd", "exe"):
                 try:
                     fields.append(os.readlink(proc / link))
                 except FileNotFoundError:
                     pass
+                except PermissionError:
+                    denied.add(link)
             try:
                 for fd in (proc / "fd").iterdir():
                     try:
                         fields.append(os.readlink(fd))
                     except FileNotFoundError:
                         pass
+                    except PermissionError:
+                        denied.add("fd")
             except FileNotFoundError:
                 pass
+            except PermissionError:
+                denied.add("fd")
             refs.append((proc.name, fields))
         except (FileNotFoundError, ProcessLookupError):
             continue
+        finally:
+            if denied:
+                restricted.append({"pid": proc.name, "fields": sorted(denied)})
     return refs
+
+
+def require_visible_commands(restricted, allow_restricted):
+    # Never waive inaccessible command lines or unknown process ownership.
+    # Other restricted links require an explicit manual acknowledgement, or
+    # the controller's successful exact-deployment collection barrier.
+    if any(set(p["fields"]) & {"cmdline", "ownership"} for p in restricted):
+        raise RuntimeError(f"cannot inspect process command/ownership: {restricted}")
+    if restricted and not allow_restricted:
+        raise RuntimeError(f"restricted process links: {restricted}; review preview before --allow-restricted-proc")
 
 
 def mount_paths():
@@ -101,14 +135,16 @@ def check_inactive(target, refs, mounts):
         raise RuntimeError(f"mount at or below target: {target}")
 
 
-def reclaim(root, name=None, apply=False):
+def reclaim(root, name=None, apply=False, allow_restricted=False):
     selected = targets(root, name)
-    refs, mounts = process_references(), mount_paths()
+    restricted = []
+    refs, mounts = process_references(restricted), mount_paths()
     for target in selected:
         check_inactive(target, refs, mounts)
     before = shutil.disk_usage(root).free
     removed = []
-    if apply:
+    if apply and selected:
+        require_visible_commands(restricted, allow_restricted)
         if not shutil.rmtree.avoids_symlink_attacks:
             raise RuntimeError("safe fd-based rmtree unavailable")
         for target in selected:
@@ -116,27 +152,35 @@ def reclaim(root, name=None, apply=False):
             # before removal. Exclusive hosts remain an operator prerequisite.
             if target not in targets(root, target.parent.name):
                 raise RuntimeError(f"target changed: {target}")
-            check_inactive(target, process_references(), mount_paths())
+            current_restricted = []
+            check_inactive(target, process_references(current_restricted), mount_paths())
+            require_visible_commands(current_restricted, allow_restricted)
+            for item in current_restricted:
+                if item not in restricted:
+                    restricted.append(item)
             shutil.rmtree(target)
             removed.append(str(target))
     return dict(candidates=[str(t) for t in selected], removed=removed,
-                free_before=before, free_after=shutil.disk_usage(root).free)
+                free_before=before, free_after=shutil.disk_usage(root).free,
+                restricted_processes=restricted)
 
 
-def worker(action, name):
+def worker(action, name, allow_restricted=False):
     root = Path("/tmp")
     if action == "space":
         return {"free_bytes": shutil.disk_usage(root).free}
     if os.getuid() == 0:
         raise RuntimeError("refusing root cleanup")
-    return reclaim(root, name, action == "remove")
+    return reclaim(root, name, action == "remove", allow_restricted)
 
 
-def call_worker(remote, node, action, name=None):
+def call_worker(remote, node, action, name=None, allow_restricted=False):
     source = Path(__file__).read_text()
     argv = ["python3", "-c", source, "--worker", action]
     if name is not None:
         argv += ["--name", name]
+    if allow_restricted:
+        argv += ["--allow-restricted-proc"]
     return json.loads(remote.command(node, shlex.join(argv), timeout=900))
 
 
@@ -184,8 +228,15 @@ def cleanup_collected(remote, nodes, output, expected_commit, expected_trials):
         for node in nodes:
             records["preview"][str(node.id)] = call_worker(remote, node, "preview", remote_dir.name)
         save()
+        for result in records["preview"].values():
+            if result.get("candidates"):
+                require_visible_commands(result.get("restricted_processes", []), True)
         for node in nodes:
-            records["removed"][str(node.id)] = call_worker(remote, node, "remove", remote_dir.name)
+            # Exact successful archive and process-stop barrier, not general
+            # permission to remove other deployments. Retain partial visibility
+            # evidence in the receipt; command/ownership denials still fail.
+            records["removed"][str(node.id)] = call_worker(
+                remote, node, "remove", remote_dir.name, allow_restricted=True)
             save()
         records["complete"] = True
     finally:
@@ -213,11 +264,13 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--topology", type=Path, default=Path("experiments/topologies/apt5_three.json"))
     p.add_argument("--apply", action="store_true", help="remove targets; only on exclusively quiescent hosts")
+    p.add_argument("--allow-restricted-proc", action="store_true",
+                   help="after preview and confirming idle hosts, allow denied cwd/exe/fd links (not command or ownership)")
     p.add_argument("--worker", choices=("space", "preview", "remove"), help=argparse.SUPPRESS)
     p.add_argument("--name", help=argparse.SUPPRESS)
     args = p.parse_args()
     if args.worker:
-        print(json.dumps(worker(args.worker, args.name)))
+        print(json.dumps(worker(args.worker, args.name, args.allow_restricted_proc)))
         return
     from cluster import Remote, Topology
     topo = Topology.load(args.topology)
@@ -225,12 +278,17 @@ def main():
     nodes = topo.active()
     # Manual recovery includes abandoned/incomplete builds; raw runs and
     # source remain intact. The explicit apply authorizes rebuildable targets.
+    previews = []
     for node in nodes:
         result = call_worker(remote, node, "preview")
+        previews.append(result)
         print(node.ssh_host, json.dumps(result), flush=True)
     if args.apply:
+        for result in previews:
+            if result["candidates"]:
+                require_visible_commands(result["restricted_processes"], args.allow_restricted_proc)
         for node in nodes:
-            result = call_worker(remote, node, "remove")
+            result = call_worker(remote, node, "remove", allow_restricted=args.allow_restricted_proc)
             print(node.ssh_host, json.dumps(result), flush=True)
     else:
         print("Preview only. Stop all experiment controllers before --apply.", flush=True)

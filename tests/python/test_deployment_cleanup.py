@@ -9,7 +9,8 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "experiments"))
 
 from deployment_cleanup import (
-    MIN_FREE, check_inactive, cleanup_collected, reclaim, require_space, targets,
+    MIN_FREE, check_inactive, cleanup_collected, process_references, reclaim,
+    require_space, require_visible_commands, targets,
 )
 
 SHA = "a" * 40
@@ -79,6 +80,51 @@ class DeploymentCleanupTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 targets(root, "../unsafe")
             self.assertTrue((external / "binary").exists())
+
+    def test_restricted_proc_links_preserve_visible_command_and_other_links(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            proc = root / "987654321"
+            proc.mkdir()
+            (proc / "cmdline").write_bytes(b"cargo\0build\0")
+            (proc / "fd").mkdir()
+            def readlink(path):
+                if path.name == "cwd":
+                    raise PermissionError("ptrace denied")
+                if path.name == "exe":
+                    return "/tmp/" + NAME + "/target/release/rabia-server"
+                raise FileNotFoundError(path)
+            restricted = []
+            with mock.patch("deployment_cleanup.os.readlink", side_effect=readlink):
+                refs = process_references(restricted, proc_root=root)
+            self.assertEqual(restricted, [{"pid": proc.name, "fields": ["cwd"]}])
+            self.assertEqual(refs[0][1][0], "cargo build ")
+            with self.assertRaisesRegex(RuntimeError, "live process"):
+                check_inactive(Path("/tmp") / NAME / "target", refs, [])
+            with self.assertRaisesRegex(RuntimeError, "restricted process links"):
+                require_visible_commands(restricted, False)
+            require_visible_commands(restricted, True)
+            with self.assertRaisesRegex(RuntimeError, "cannot inspect"):
+                require_visible_commands([{"pid": proc.name, "fields": ["cmdline"]}], True)
+
+    def test_restricted_preview_is_read_only_and_apply_requires_acknowledgement(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            deployment = self.make_deployment(root)
+            def scan(restricted):
+                restricted.append({"pid": "123", "fields": ["cwd", "fd"]})
+                return [("123", ["unrelated"])]
+            with mock.patch("deployment_cleanup.process_references", side_effect=scan), \
+                 mock.patch("deployment_cleanup.mount_paths", return_value=[]):
+                preview = reclaim(root)
+                self.assertTrue(preview["restricted_processes"])
+                self.assertFalse(preview["removed"])
+                with self.assertRaisesRegex(RuntimeError, "restricted process links"):
+                    reclaim(root, apply=True)
+                self.assertTrue((deployment / "target").is_dir())
+                removed = reclaim(root, apply=True, allow_restricted=True)
+                self.assertTrue(removed["restricted_processes"])
+                self.assertFalse((deployment / "target").exists())
 
     def test_archive_and_manifest_barrier(self):
         with tempfile.TemporaryDirectory() as directory:
