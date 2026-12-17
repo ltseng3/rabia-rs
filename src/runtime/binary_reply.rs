@@ -269,6 +269,7 @@ mod tests {
     // each stored value before delivery; replies must own their old bytes.
     #[tokio::test]
     async fn owned_point_replies_survive_overwrite_and_short_writes() {
+        use crate::PeerId;
         use crate::application_reply::pair_replies;
         use crate::batch::BatchId;
         use crate::request::RequestId;
@@ -276,7 +277,6 @@ mod tests {
             Limits, OrderedApplication, OwnedPoint, PointAction, PointInstalled, PointKey,
             PointValue,
         };
-        use crate::PeerId;
 
         let mut application = OrderedApplication::new(Limits {
             scan_entries: 1,
@@ -322,9 +322,12 @@ mod tests {
             );
             let reply = AppliedValue::from_point(response);
             if size == 8 {
-                assert_eq!(reply.scalar(), Some(crate::kv::Response::Value(Some(
-                    u64::from_be_bytes(bytes.as_slice().try_into().unwrap())
-                ))));
+                assert_eq!(
+                    reply.scalar(),
+                    Some(crate::kv::Response::Value(Some(u64::from_be_bytes(
+                        bytes.as_slice().try_into().unwrap()
+                    ))))
+                );
             } else {
                 assert!(reply.scalar().is_none());
             }
@@ -373,21 +376,32 @@ mod tests {
 
         // Exercise the short vectored-write sink with all inline lengths,
         // presence, and a heap value larger than the write target.
-        let values = [None, Some(vec![]), Some(vec![0, 255, 1]),
-            Some(vec![8; 8]), Some(vec![9; TARGET_BYTES + 1])];
-        let results = values.iter().map(|value| {
-            let response = value.as_ref().map(|bytes| {
-                match PointAction::put_bytes(bytes, TARGET_BYTES + 1).unwrap() {
-                    PointAction::PutInline(value) => PointValue::Inline(value),
-                    PointAction::Put(value) => PointValue::Heap(value),
-                    _ => panic!("expected a Put"),
-                }
-            });
-            let (tx, rx) = oneshot::channel();
-            tx.send(AppliedValue::from_point(response)).unwrap();
-            rx
-        }).collect();
-        let mut sink = Sink { limit: 7, ..Sink::default() };
+        let values = [
+            None,
+            Some(vec![]),
+            Some(vec![0, 255, 1]),
+            Some(vec![8; 8]),
+            Some(vec![9; TARGET_BYTES + 1]),
+        ];
+        let results = values
+            .iter()
+            .map(|value| {
+                let response = value.as_ref().map(|bytes| {
+                    match PointAction::put_bytes(bytes, TARGET_BYTES + 1).unwrap() {
+                        PointAction::PutInline(value) => PointValue::Inline(value),
+                        PointAction::Put(value) => PointValue::Heap(value),
+                        _ => panic!("expected a Put"),
+                    }
+                });
+                let (tx, rx) = oneshot::channel();
+                tx.send(AppliedValue::from_point(response)).unwrap();
+                rx
+            })
+            .collect();
+        let mut sink = Sink {
+            limit: 7,
+            ..Sink::default()
+        };
         write_group(&mut sink, results).await.unwrap();
         assert_eq!(sink.bytes, expected(&values));
         assert!(sink.calls > 1);

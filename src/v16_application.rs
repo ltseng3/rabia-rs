@@ -231,7 +231,7 @@ impl InlineValue {
         vstd::slice::slice_subrange(self.bytes.as_slice(), 0, self.len.len())
     }
 
-    fn to_shared(&self) -> (out: SharedPayload)
+    fn materialize_shared(&self) -> (out: SharedPayload)
         ensures out.view() == self.view(),
     {
         let slice = self.as_slice();
@@ -304,7 +304,7 @@ impl StoredValue {
         ensures out.view() == self.view(),
     {
         match self {
-            Self::Inline(value) => value.to_shared(),
+            Self::Inline(value) => value.materialize_shared(),
             Self::Heap(value) => value.share(),
         }
     }
@@ -1260,6 +1260,15 @@ spec fn heap_point_value(value: Option<SharedPayload>) -> Option<PointValue> {
     }
 }
 
+fn own_heap_point(value: Option<SharedPayload>) -> (out: Option<PointValue>)
+    ensures out == heap_point_value(value),
+{
+    if let Some(value) = value {
+        return Some(PointValue::Heap(value));
+    }
+    None
+}
+
 spec fn compact_view(result: Result<PointResult, Error>)
     -> Result<(Option<Seq<u8>>, nat, nat), Error>
 {
@@ -1657,10 +1666,7 @@ fn compact_point(full: Result<Applied, Error>, keep_value: bool)
             {
                 let _ = changes.pop();
             }
-            let value = match value {
-                Some(value) => Some(PointValue::Heap(value)),
-                None => None,
-            };
+            let value = own_heap_point(value);
             (Ok(PointResult { value, change_count, entry_count }), changes)
         },
     }
@@ -3407,7 +3413,7 @@ mod tests {
                     PointAction::PutInline(value) => {
                         assert!(size <= INLINE_VALUE_CAPACITY);
                         assert_eq!(value.as_slice(), bytes.as_slice());
-                        assert_eq!(value.to_shared().as_slice(), bytes.as_slice());
+                        assert_eq!(value.materialize_shared().as_slice(), bytes.as_slice());
                     }
                     PointAction::Put(value) => {
                         assert!(size > INLINE_VALUE_CAPACITY);

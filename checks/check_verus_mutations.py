@@ -241,7 +241,7 @@ CASES=[
     ("v16_inline_reply_drops_bytes", "v16_application.rs",
      "Self::Inline(value) => PointValue::Inline(*value),", "Self::Inline(value) => PointValue::Inline(InlineValue::new(&[])),"),
     ("v16_inline_reply_materializes_heap", "v16_application.rs",
-     "Self::Inline(value) => PointValue::Inline(*value),", "Self::Inline(value) => PointValue::Heap(value.to_shared()),"),
+     "Self::Inline(value) => PointValue::Inline(*value),", "Self::Inline(value) => PointValue::Heap(value.materialize_shared()),"),
     ("v16_install_executes_empty_slot", "v16_application.rs",
      "Ok(Install::Empty) => Ok(Installed::Empty),", "Ok(Install::Empty) => Ok(Installed::Replay),"),
     ("v16_install_rejects_valid_slots", "v16_application.rs",
