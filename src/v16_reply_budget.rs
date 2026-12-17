@@ -8,10 +8,16 @@
 //! encoding scratch are outside this accounting. Position reservations use
 //! the V16 wire codec's frame bound. Live transport and queue integration
 //! remain separate from this module.
+//!
+//! The canonical command-position interface additionally charges bounded
+//! per-image backing and scratch allowances; completion checks actual retained
+//! vector/backing capacities. This is explicit accounting, not a heap theorem.
 
 use crate::batch::BatchId;
 use crate::v16_application::{Applied, Change, Entry, Error, InstallError, Installed, Limits};
-use crate::v16_application::{Operation, OrderedApplication};
+use crate::v16_application::{Operation, OrderedApplication, ReplyShape, Response, reply_shape};
+use crate::v16_policy::Policy;
+use crate::v16_wire::{CommandBatch, WireError};
 use crate::{MAX_BATCH, Slot};
 use std::sync::Arc;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
@@ -25,6 +31,7 @@ pub struct ReplyBudget {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ReserveError {
     InvalidOperationCount,
+    InvalidCommand,
     TooLarge,
     Busy,
 }
@@ -66,6 +73,7 @@ pub struct EncodedReply {
 pub struct UnboundReplyPosition {
     credit: ReplyCredit,
     transport_bytes: usize,
+    charge: Option<PositionCharge>,
 }
 
 /// The reservation for one immutable batch position after routing.
@@ -75,7 +83,14 @@ pub struct ReservedReplyPosition {
     pending: UnboundReplyPosition,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PositionFailure {
+    Identity,
+    ResourceBound,
+}
+
 pub struct PositionMismatch {
+    pub reason: PositionFailure,
     pub position: ReservedReplyPosition,
     pub result: Result<Applied, Error>,
 }
@@ -94,6 +109,7 @@ pub struct PositionedEncodeFailure {
 pub enum EncodeError<E> {
     Encoder(E),
     LengthExceedsBound { reported: usize, bound: usize },
+    LengthMismatch { reported: usize, expected: usize },
 }
 
 /// A transport encoding failure with the original applied result and credit.
@@ -168,8 +184,170 @@ impl ReplyBudget {
             .map(|_| UnboundReplyPosition {
                 credit: reservation.credit(),
                 transport_bytes,
+                charge: None,
             })
             .collect())
+    }
+}
+
+/// Explicit charged units for one validated command position. Backing is
+/// counted pessimistically per reference, without relying on sharing or
+/// admission-time key presence. These are requested storage/credit units,
+/// not allocator or channel resident memory.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PositionCharge {
+    shape: ReplyShape,
+    key_bytes: usize,
+    value_bytes: usize,
+    response_bytes: usize,
+    change_bytes: usize,
+    frame_bytes: usize,
+    backing_bytes: usize,
+    scratch_bytes: usize,
+    total: usize,
+}
+
+impl PositionCharge {
+    pub fn total_bytes(&self) -> usize {
+        self.total
+    }
+
+    pub fn frame_bytes(&self) -> usize {
+        self.frame_bytes
+    }
+
+    fn new(policy: Policy, operation: &Operation<'_>) -> Option<Self> {
+        let limits = policy.application();
+        let fields = policy.commands();
+        let shape = reply_shape(operation, limits);
+        let backing = fields.key_bytes.checked_add(fields.value_bytes)?;
+        let full_image = backing.checked_add(24)?;
+        let response_image = if shape.keys_only {
+            fields.key_bytes.checked_add(24)?
+        } else {
+            full_image
+        };
+        // Overflow is conservative rejection, never a truncated reservation.
+        let response_bytes = shape.responses.checked_mul(response_image)?.min(limits.response_bytes);
+        let change_bytes = shape.images.checked_mul(full_image)?.min(limits.change_bytes);
+        let frame_bytes = shape.fixed.checked_add(response_bytes)?
+            .checked_add(shape.responses.checked_mul(if shape.keys_only { 5 } else { 9 })?)?;
+        u32::try_from(frame_bytes - 4).ok()?;
+
+        // Charge backing separately from logical images. Two machine words
+        // per Arc header plus Payload and fixed key/value owner records are
+        // accounting units, not a guarantee of allocator overhead.
+        let owner_bytes = size_of::<crate::payload::Payload>()
+            .checked_add(4 * size_of::<usize>())?;
+        let backing_per_image = backing.checked_add(owner_bytes)?;
+        let backing_bytes = shape.responses.checked_add(shape.images)?
+            .checked_mul(backing_per_image)?;
+        // Delete preflight stages full images. Range has an output Vec;
+        // count one additional item buffer for growth/handoff. Also charge
+        // one independent decoded input per position (including read bounds).
+        let scratch_bytes = shape.scratch_entries
+            .checked_mul(size_of::<Entry>().checked_add(backing_per_image)?)?
+            .checked_add(shape.responses.checked_mul(size_of::<Entry>())?)?
+            .checked_add(shape.changes.checked_mul(size_of::<Change>())?)?
+            .checked_add(fields.key_bytes.checked_mul(2)?)?
+            .checked_add(fields.value_bytes)?
+            .checked_add(size_of::<Operation<'_>>())?
+            .checked_add(owner_bytes)?;
+        let total = size_of::<UnboundReplyPosition>()
+            .checked_add(size_of::<ReservedReplyPosition>())?
+            .checked_add(size_of::<PositionedReply>())?
+            .checked_add(size_of::<EncodedReply>())?
+            .checked_add(size_of::<Result<Applied, Error>>())?
+            .checked_add(shape.responses.checked_mul(size_of::<Entry>())?)?
+            .checked_add(shape.changes.checked_mul(size_of::<Change>())?)?
+            .checked_add(response_bytes)?.checked_add(change_bytes)?
+            .checked_add(backing_bytes)?.checked_add(scratch_bytes)?
+            .checked_add(frame_bytes)?;
+        Some(Self { shape, key_bytes: fields.key_bytes, value_bytes: fields.value_bytes,
+            response_bytes, change_bytes, frame_bytes, backing_bytes, scratch_bytes, total })
+    }
+
+    fn entry_bytes(&self, entry: &Entry) -> Option<usize> {
+        if entry.key.len() > self.key_bytes || entry.value.as_ref().is_some_and(|v|
+            v.as_slice().len() > self.value_bytes || v.capacity() > self.value_bytes) {
+            return None;
+        }
+        entry.key.len().checked_add(entry.value.as_ref().map_or(0, |v| v.as_slice().len()))?.checked_add(24)
+    }
+
+    fn entries_bytes<'a>(&self, mut entries: impl Iterator<Item = &'a Entry>) -> Option<usize> {
+        entries.try_fold(0usize, |n, entry| n.checked_add(self.entry_bytes(entry)?))
+    }
+
+    // Guard the bridge, not a deterministic application error. The full
+    // result and credit are returned to the caller on failure.
+    fn accepts(&self, result: &Result<Applied, Error>) -> bool {
+        let Ok(applied) = result else { return true; };
+        if applied.changes.capacity() > self.shape.changes {
+            return false;
+        }
+        let (responses, capacity, response_bytes) = match &applied.response {
+            Response::Range { entries, .. } if self.shape.fixed == 30 => {
+                if entries.iter().any(|e| e.value.is_none() != self.shape.keys_only) {
+                    return false;
+                }
+                (entries.len(), entries.capacity(), self.entries_bytes(entries.iter()))
+            }
+            Response::Put { previous } if self.shape.fixed == 18 => {
+                (usize::from(previous.is_some()), 0, self.entries_bytes(previous.iter()))
+            }
+            Response::DeleteRange { previous, .. } if self.shape.fixed == 29 => {
+                (previous.len(), previous.capacity(), self.entries_bytes(previous.iter()))
+            }
+            _ => return false,
+        };
+        let images = applied.changes.iter().flat_map(|c| c.before.iter().chain(c.after.iter()));
+        let image_count = images.clone().count();
+        responses <= self.shape.responses && capacity <= self.shape.responses
+            && response_bytes.is_some_and(|n| n <= self.response_bytes)
+            && image_count <= self.shape.images
+            && self.entries_bytes(images).is_some_and(|n| n <= self.change_bytes)
+            && crate::v16_wire::encoded_reply_len(result).is_ok_and(|n| n <= self.frame_bytes)
+    }
+}
+
+/// Calculate all charges before acquiring one group permit. The decoded
+/// command is validated again against the negotiated policy, including total
+/// and field lengths. No map, revision or current hit/miss is consulted.
+pub fn command_position_charges(policy: Policy, command: &CommandBatch) -> Result<Vec<PositionCharge>, ReserveError> {
+    if !policy.is_canonical() {
+        return Err(ReserveError::InvalidCommand);
+    }
+    let count = policy.validate_binary(command.payload().as_slice()).map_err(|_| ReserveError::InvalidCommand)?;
+    if command.operations().len() != count {
+        return Err(ReserveError::InvalidCommand);
+    }
+    command.operations().map(|op| {
+        if let Operation::Put { value, .. } = &op {
+            if value.capacity() > policy.commands().value_bytes {
+                return Err(ReserveError::TooLarge);
+            }
+        }
+        PositionCharge::new(policy, &op).ok_or(ReserveError::TooLarge)
+    }).collect()
+}
+
+impl ReplyBudget {
+    /// Canonical-only admission. Group credit stays live until the last
+    /// position/encoded owner is released, even after split or coalescing.
+    pub fn try_reserve_command_positions(&self, policy: Policy, command: &CommandBatch)
+        -> Result<Vec<UnboundReplyPosition>, ReserveError>
+    {
+        let charges = command_position_charges(policy, command)?;
+        let total = charges.iter().try_fold(0usize, |n, c| n.checked_add(c.total))
+            .filter(|&n| n <= self.capacity)
+            .and_then(|n| u32::try_from(n).ok()).ok_or(ReserveError::TooLarge)?;
+        let permit = Arc::clone(&self.permits).try_acquire_many_owned(total)
+            .map_err(|_| ReserveError::Busy)?;
+        let credit = ReplyCredit { _permit: Arc::new(permit) };
+        Ok(charges.into_iter().map(|charge| UnboundReplyPosition {
+            credit: credit.clone(), transport_bytes: charge.frame_bytes, charge: Some(charge),
+        }).collect())
     }
 }
 
@@ -194,8 +372,16 @@ impl ReservedReplyPosition {
         offset: usize,
         result: Result<Applied, Error>,
     ) -> Result<PositionedReply, Box<PositionMismatch>> {
-        if (self.batch, self.offset) != (batch, offset) {
+        let reason = if (self.batch, self.offset) != (batch, offset) {
+            Some(PositionFailure::Identity)
+        } else if self.pending.charge.is_some_and(|charge| !charge.accepts(&result)) {
+            Some(PositionFailure::ResourceBound)
+        } else {
+            None
+        };
+        if let Some(reason) = reason {
             return Err(Box::new(PositionMismatch {
+                reason,
                 position: self,
                 result,
             }));
@@ -210,9 +396,7 @@ impl ReservedReplyPosition {
 impl PositionedReply {
     /// Encoding failure returns the same applied result and reserved position.
     pub fn encode(self) -> Result<EncodedReply, Box<PositionedEncodeFailure>> {
-        match encode_fixed(self.position.pending.transport_bytes, |out| {
-            crate::v16_wire::encode_reply(&self.result, out)
-        }) {
+        match encode_exact(&self.result, self.position.pending.transport_bytes) {
             Ok((buffer, len)) => Ok(EncodedReply {
                 buffer,
                 len,
@@ -287,6 +471,20 @@ impl BudgetedReply {
             Err(error) => Err(EncodeFailure { error, reply: self }),
         }
     }
+}
+
+fn encode_exact(result: &Result<Applied, Error>, bound: usize)
+    -> Result<(Box<[u8]>, usize), EncodeError<WireError>>
+{
+    let expected = crate::v16_wire::encoded_reply_len(result).map_err(EncodeError::Encoder)?;
+    if expected > bound {
+        return Err(EncodeError::LengthExceedsBound { reported: expected, bound });
+    }
+    let (buffer, len) = encode_fixed(expected, |out| crate::v16_wire::encode_reply(result, out))?;
+    if len != expected {
+        return Err(EncodeError::LengthMismatch { reported: len, expected });
+    }
+    Ok((buffer, len))
 }
 
 fn encode_fixed<E>(

@@ -453,6 +453,11 @@ pub fn reply_max_bytes(limits: Limits) -> Option<usize> {
     Some(size)
 }
 
+/// Exact framed length, computed by the executable verified sizing kernel.
+pub fn encoded_reply_len(result: &Result<Applied, Error>) -> Result<usize, WireError> {
+    crate::v16_application::reply_encoded_len(result).ok_or(WireError::SizeLimit)
+}
+
 /// Encode one positional result into caller-owned bounded storage. The
 /// success length includes its u32 length prefix, which counts just the body.
 /// Changes stay with the application. On error the output is scratch and

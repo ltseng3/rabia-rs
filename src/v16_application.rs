@@ -2124,7 +2124,7 @@ spec fn span_cap(span: &Span<'_>, count: nat) -> nat {
     if span is Exact { min_count(1, count) } else { count }
 }
 
-spec fn shape_of(operation: &Operation<'_>, limits: Limits) -> ReplyShape {
+pub(crate) closed spec fn shape_of(operation: &Operation<'_>, limits: Limits) -> ReplyShape {
     match operation {
         Operation::Range { span, limit, keys_only, count_only } => {
             let scan = span_cap(span, limits.scan_entries as nat);
