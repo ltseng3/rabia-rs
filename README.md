@@ -3069,7 +3069,8 @@ terminal adapter error policy unchanged. Replay leaves descriptors
 owned until adapter cleanup. Existing request validation before
 installation is not bypassed.
 
-The intermediate 5c control on dev/v16b-move-values preserves the
+The intermediate 5c control `bfc10420f71ef3684cbf4b08c80f25b9c68af1a2` on
+dev/v16b-move-values preserves the
 two-vector architecture: drain the reused descriptor Vec into an
 owned operation Vec (one fresh vector per nonempty batch), moving
 values, then consume that slice. This changes descriptor representation
@@ -3146,7 +3147,7 @@ and lifetimes, not measured atomic instruction counts.
   partial writes; no weakening of resource reservations.
 - 2c.6: repeat/rotate matched trials, read/write/mixed/large-keyspace
   controls, D-repeat regression, independent review and freeze.
-  Then 2b.3 (V16b.3) op-specific reservations/exact-size encoding
+  Then V16b.3 op-specific reservations/exact-size encoding
   and full transport, not new consensus/trust or unsafe reclamation.
 
 Benchmark separately the 5b, 5c and 5d.1 exact CI-green commits in

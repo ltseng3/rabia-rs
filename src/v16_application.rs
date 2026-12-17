@@ -743,14 +743,47 @@ impl OrderedApplication {
         if max_batch < operations.len() {
             return Err(InstallError::BatchTooLarge);
         }
-        match self.order.install(slot, batch, operations.is_empty()) {
-            Err(error) => Err(InstallError::Slot(error)),
-            Ok(Install::Empty) => Ok(PointInstalled::Empty /* owned input */),
-            Ok(Install::Replay) => Ok(PointInstalled::Replay),
-            Ok(Install::Execute(batch)) => Ok(PointInstalled::Applied {
-                batch,
-                results: self.application.execute_owned_point_batch(operations, body, keep_value),
-            }),
+        let ghost before = *self;
+        let ghost original = operations@;
+        let empty = operations.is_empty();
+        assert(empty == (original.len() == 0));
+        match self.order.install(slot, batch, empty) {
+            Err(error) => {
+                let outcome: Result<PointInstalled, InstallError> = Err(InstallError::Slot(error));
+                proof {
+                    assert(owned_point_installation(&before, self, slot, batch,
+                        original, body@, max_batch, keep_value, outcome));
+                }
+                outcome
+            },
+            Ok(Install::Empty) => {
+                let outcome: Result<PointInstalled, InstallError> = Ok(PointInstalled::Empty);
+                proof {
+                    assert(owned_point_installation(&before, self, slot, batch,
+                        original, body@, max_batch, keep_value, outcome));
+                }
+                outcome
+            },
+            Ok(Install::Replay) => {
+                let outcome: Result<PointInstalled, InstallError> = Ok(PointInstalled::Replay);
+                proof {
+                    assert(owned_point_installation(&before, self, slot, batch,
+                        original, body@, max_batch, keep_value, outcome));
+                }
+                outcome
+            },
+            Ok(Install::Execute(id)) => {
+                let results = self.application.execute_owned_point_batch(operations, body, keep_value);
+                let outcome: Result<PointInstalled, InstallError> = Ok(PointInstalled::Applied {
+                    batch: id,
+                    results,
+                });
+                proof {
+                    assert(owned_point_installation(&before, self, slot, batch,
+                        original, body@, max_batch, keep_value, outcome));
+                }
+                outcome
+            },
         }
     }
 }
@@ -2828,7 +2861,14 @@ mod tests {
                 let mut points = make();
                 let first = batch(0, 1);
                 assert_eq!(
-                    owned.install_owned_point_slot(1, Some(first), &mut points, &body, MAX_BATCH, keep),
+                    owned.install_owned_point_slot(
+                        1,
+                        Some(first),
+                        &mut points,
+                        &body,
+                        MAX_BATCH,
+                        keep
+                    ),
                     Err(InstallError::Slot(SlotError::OutOfOrder))
                 );
                 assert!(points.iter().all(Option::is_some));
@@ -2848,26 +2888,56 @@ mod tests {
                         .install_fast_point_slot(slot, Some(id), &ops, MAX_BATCH, keep)
                         .unwrap();
                     let actual = owned
-                        .install_owned_point_slot(slot, Some(id), &mut points, &body, MAX_BATCH, keep)
+                        .install_owned_point_slot(
+                            slot,
+                            Some(id),
+                            &mut points,
+                            &body,
+                            MAX_BATCH,
+                            keep,
+                        )
                         .unwrap();
                     assert_eq!(actual, expected);
                     assert_eq!(points.len(), ops.len());
                     assert!(points.iter().all(Option::is_none));
-                    assert_eq!(snapshot(&reference.application), snapshot(&owned.application));
+                    assert_eq!(
+                        snapshot(&reference.application),
+                        snapshot(&owned.application)
+                    );
                     points.clear();
                     points.extend(make());
                     assert_eq!(
-                        owned.install_owned_point_slot(slot + 1, Some(id), &mut points, &body, MAX_BATCH, keep),
+                        owned.install_owned_point_slot(
+                            slot + 1,
+                            Some(id),
+                            &mut points,
+                            &body,
+                            MAX_BATCH,
+                            keep
+                        ),
                         Ok(PointInstalled::Replay)
                     );
                     assert!(points.iter().all(Option::is_some));
                     assert_eq!(
-                        reference.install_fast_point_slot(slot + 1, Some(id), &ops, MAX_BATCH, keep),
+                        reference.install_fast_point_slot(
+                            slot + 1,
+                            Some(id),
+                            &ops,
+                            MAX_BATCH,
+                            keep
+                        ),
                         Ok(PointInstalled::Replay)
                     );
                     let mut vacant = Vec::new();
                     assert_eq!(
-                        owned.install_owned_point_slot(slot + 2, None, &mut vacant, &body, MAX_BATCH, keep),
+                        owned.install_owned_point_slot(
+                            slot + 2,
+                            None,
+                            &mut vacant,
+                            &body,
+                            MAX_BATCH,
+                            keep
+                        ),
                         Ok(PointInstalled::Empty)
                     );
                     assert_eq!(
@@ -2875,7 +2945,10 @@ mod tests {
                         Ok(PointInstalled::Empty)
                     );
                     assert_eq!(owned.next_slot(), reference.next_slot());
-                    assert_eq!(snapshot(&reference.application), snapshot(&owned.application));
+                    assert_eq!(
+                        snapshot(&reference.application),
+                        snapshot(&owned.application)
+                    );
                 }
             }
         }
@@ -2921,14 +2994,23 @@ mod tests {
         app.install_owned_point_slot(2, Some(batch(2, 1)), &mut points, &[], MAX_BATCH, false)
             .unwrap();
         assert_eq!(
-            results[0].as_ref().unwrap().value.as_ref().unwrap().as_slice(),
+            results[0]
+                .as_ref()
+                .unwrap()
+                .value
+                .as_ref()
+                .unwrap()
+                .as_slice(),
             &[0, 255, 9]
         );
         drop(results);
         assert_eq!(weak.strong_count(), 0);
 
         // A failed operation consumes its temporary owner without changing state.
-        let mut app = OrderedApplication::new(Limits { change_bytes: 0, ..limits });
+        let mut app = OrderedApplication::new(Limits {
+            change_bytes: 0,
+            ..limits
+        });
         let value = SharedPayload::from_vec(vec![1], 1).unwrap();
         let weak = value.weak();
         let mut points = vec![Some(OwnedPoint {
