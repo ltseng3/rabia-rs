@@ -258,11 +258,16 @@ impl PositionCharge {
             .checked_add(fields.key_bytes.checked_mul(2)?)?
             .checked_add(fields.value_bytes)?
             .checked_add(size_of::<Operation<'_>>())?
+            .checked_add(crate::v16_wire::command_position_scratch_bytes())?
+            .checked_add(size_of::<PositionCharge>())?
             .checked_add(owner_bytes)?;
         let total = size_of::<UnboundReplyPosition>()
             .checked_add(size_of::<ReservedReplyPosition>())?
             .checked_add(size_of::<PositionedReply>())?
             .checked_add(size_of::<EncodedReply>())?
+            .checked_add(size_of::<BudgetedCommand>())?
+            .checked_add(size_of::<OwnedSemaphorePermit>())?
+            .checked_add(2 * size_of::<usize>())?
             .checked_add(size_of::<Result<Applied, Error>>())?
             .checked_add(response_capacity.checked_mul(size_of::<Entry>())?)?
             .checked_add(change_capacity.checked_mul(size_of::<Change>())?)?
@@ -340,15 +345,6 @@ pub fn command_position_charges(policy: Policy, command: &CommandBatch) -> Resul
 }
 
 impl ReplyBudget {
-    /// Canonical-only admission. Group credit stays live until the last
-    /// position/encoded owner is released, even after split or coalescing.
-    pub fn try_reserve_command_positions(&self, policy: Policy, command: &CommandBatch)
-        -> Result<Vec<UnboundReplyPosition>, ReserveError>
-    {
-        let charges = command_position_charges(policy, command)?;
-        self.reserve_charges(charges)
-    }
-
     fn reserve_charges(&self, charges: Vec<PositionCharge>) -> Result<Vec<UnboundReplyPosition>, ReserveError> {
         let total = charges.iter().try_fold(0usize, |n, c| n.checked_add(c.total))
             .filter(|&n| n <= self.capacity)
@@ -366,12 +362,26 @@ impl ReplyBudget {
 /// admission is exposed. The router must preserve this pairing through
 /// subsequent splitting/coalescing and immutable BatchId assignment.
 pub struct AdmittedCommand {
-    command: CommandBatch,
+    command: BudgetedCommand,
     positions: Vec<UnboundReplyPosition>,
 }
 
+/// The decoder's independent temporary value owners remain credited even
+/// if every position is cancelled first. Permanent application state and
+/// the separately retained command body have their own accounting.
+pub struct BudgetedCommand {
+    command: CommandBatch,
+    _credit: ReplyCredit,
+}
+
+impl BudgetedCommand {
+    pub fn command(&self) -> &CommandBatch {
+        &self.command
+    }
+}
+
 impl AdmittedCommand {
-    pub fn into_parts(self) -> (CommandBatch, Vec<UnboundReplyPosition>) {
+    pub fn into_parts(self) -> (BudgetedCommand, Vec<UnboundReplyPosition>) {
         (self.command, self.positions)
     }
 }
@@ -405,7 +415,13 @@ impl ReplyBudget {
                 return Err(ReserveError::TooLarge);
             }
         }
-        Ok(AdmittedCommand { command, positions })
+        // Nonempty validated command. Pin the group for decoded inputs
+        // independently of the lifetime of its pending/output positions.
+        let credit = positions[0].credit.clone();
+        Ok(AdmittedCommand {
+            command: BudgetedCommand { command, _credit: credit },
+            positions,
+        })
     }
 }
 
@@ -664,13 +680,12 @@ mod tests {
         assert!(charges[5].total_bytes() < charges[6].total_bytes());
         let total = charges.iter().map(PositionCharge::total_bytes).sum();
         assert!(matches!(
-            ReplyBudget::new(total - 1).unwrap().try_reserve_command_positions(policy, &command),
+            ReplyBudget::new(total - 1).unwrap().try_admit_command(policy, command.payload().share()),
             Err(ReserveError::TooLarge)
         ));
         let budget = ReplyBudget::new(total).unwrap();
         let (admitted, positions) = budget.try_admit_command(policy, command.payload().share()).ok().unwrap().into_parts();
-        assert!(admitted.payload().exact_eq(command.payload()));
-        assert!(matches!(budget.try_reserve_command_positions(policy, &command), Err(ReserveError::Busy)));
+        assert!(admitted.command().payload().exact_eq(command.payload()));
         assert!(matches!(budget.try_admit_command(policy, command.payload().share()), Err(ReserveError::Busy)));
         // Admission was on an empty map. Populate after reserving to ensure
         // execution-time state, not admission-time presence, drives results.
@@ -679,7 +694,7 @@ mod tests {
             app.apply(Operation::Put { key, value: &value, prev_kv: false }).unwrap();
         }
         let mut encoded = Vec::new();
-        for (index, (pos, op)) in positions.into_iter().zip(admitted.operations()).enumerate() {
+        for (index, (pos, op)) in positions.into_iter().zip(admitted.command().operations()).enumerate() {
             let result = app.apply(op);
             let expected = crate::v16_wire::encoded_reply_len(&result).unwrap();
             let mut old = vec![0; charges[index].frame_bytes()];
@@ -695,10 +710,13 @@ mod tests {
         }
         while encoded.len() > 1 {
             encoded.pop();
-            assert!(matches!(budget.try_reserve_command_positions(policy, &command), Err(ReserveError::Busy)));
+            assert!(matches!(budget.try_admit_command(policy, command.payload().share()), Err(ReserveError::Busy)));
         }
         drop(encoded);
-        assert!(budget.try_reserve_command_positions(policy, &command).is_ok());
+        // Input values still live, so the group is not yet reclaimable.
+        assert!(matches!(budget.try_admit_command(policy, command.payload().share()), Err(ReserveError::Busy)));
+        drop(admitted);
+        assert!(budget.try_admit_command(policy, command.payload().share()).is_ok());
     }
 
     #[test]
@@ -708,7 +726,9 @@ mod tests {
         let command = CommandBatch::encode(&[op], policy.commands()).unwrap();
         let total = command_position_charges(policy, &command).unwrap()[0].total_bytes();
         let budget = ReplyBudget::new(total).unwrap();
-        let pos = budget.try_reserve_command_positions(policy, &command).unwrap().pop().unwrap();
+        let (admitted, mut positions) = budget.try_admit_command(policy, command.payload().share()).ok().unwrap().into_parts();
+        let pos = positions.pop().unwrap();
+        drop(admitted);
         let pos = pos.bind(batch(1), 0).ok().unwrap();
         let failure = pos.complete(batch(2), 0, Err(Error::EmptyKey)).err().unwrap();
         assert_eq!(failure.reason, PositionFailure::Identity);
@@ -721,9 +741,95 @@ mod tests {
         let failure = failure.position.complete(batch(1), 0, result).err().unwrap();
         assert_eq!(failure.reason, PositionFailure::ResourceBound);
         assert!(failure.result.is_ok());
-        assert!(matches!(budget.try_reserve_command_positions(policy, &command), Err(ReserveError::Busy)));
+        assert!(matches!(budget.try_admit_command(policy, command.payload().share()), Err(ReserveError::Busy)));
         drop(failure);
-        assert!(budget.try_reserve_command_positions(policy, &command).is_ok());
+        assert!(budget.try_admit_command(policy, command.payload().share()).is_ok());
+    }
+
+    #[test]
+    fn admission_failure_and_cancellation_are_atomic() {
+        let policy = canonical_policy();
+        let value = SharedPayload::from_vec(vec![5; 32], 32).unwrap();
+        let command = CommandBatch::encode(&[
+            Operation::Put { key: b"a", value: &value, prev_kv: true },
+            Operation::DeleteRange { span: Span::From(b"a"), prev_kv: true },
+        ], policy.commands()).unwrap();
+        let total = command_position_charges(policy, &command).unwrap().iter().map(PositionCharge::total_bytes).sum();
+        let budget = ReplyBudget::new(total).unwrap();
+        let raw = command.payload().as_slice();
+        for n in 0..raw.len() {
+            let body = SharedPayload::from_vec(raw[..n].to_vec(), n).unwrap();
+            assert!(matches!(budget.try_admit_command(policy, body), Err(ReserveError::InvalidCommand)));
+            assert_eq!(budget.permits.available_permits(), total);
+        }
+        let mut trailing = raw.to_vec();
+        trailing.push(0);
+        let body = SharedPayload::from_vec(trailing, policy.commands().batch_bytes).unwrap();
+        assert!(matches!(budget.try_admit_command(policy, body), Err(ReserveError::InvalidCommand)));
+        assert_eq!(budget.permits.available_permits(), total);
+        let (decoded, mut positions) = budget.try_admit_command(policy, command.payload().share()).ok().unwrap().into_parts();
+        let unbound = positions.pop().unwrap().bind(batch(1), MAX_BATCH).err().unwrap();
+        drop(decoded);
+        drop(positions);
+        assert_eq!(budget.permits.available_permits(), 0);
+        drop(unbound);
+        assert_eq!(budget.permits.available_permits(), total);
+    }
+
+    #[test]
+    fn shaped_results_fit_across_limits_spans_and_previous_flags() {
+        let fields = canonical_policy().commands();
+        let empty = SharedPayload::from_vec(Vec::new(), 0).unwrap();
+        let value = SharedPayload::from_vec(vec![255; 32], 32).unwrap();
+        for scan in [0, 1, 3, 32] {
+            for delete in [0, 1, 3] {
+                for response in [0, 24, 25, 57, 114, 4096] {
+                    for change in [0, 25, 57, 114, 8192] {
+                        let limits = Limits {
+                            scan_entries: scan, delete_entries: delete,
+                            response_bytes: response, change_bytes: change,
+                        };
+                        let policy = Policy::new(limits, fields).unwrap();
+                        let mut app = Application::new(limits);
+                        let budget = ReplyBudget::new(8 * 1024 * 1024).unwrap();
+                        let mut sequence = 0;
+                        let mut run = |op: Operation<'_>| {
+                            let command = CommandBatch::encode(&[op], fields).unwrap();
+                            let (admitted, mut positions) = budget.try_admit_command(policy, command.payload().share())
+                                .ok().unwrap().into_parts();
+                            let result = app.apply(admitted.command().operations().next().unwrap());
+                            let n = crate::v16_wire::encoded_reply_len(&result).unwrap();
+                            let mut direct = vec![0; n];
+                            assert_eq!(crate::v16_wire::encode_reply(&result, &mut direct), Ok(n));
+                            let mut short = vec![0; n - 1];
+                            assert_eq!(crate::v16_wire::encode_reply(&result, &mut short), Err(WireError::OutputTooSmall));
+                            let id = batch(sequence);
+                            sequence += 1;
+                            let pos = positions.pop().unwrap().bind(id, 0).ok().unwrap();
+                            let reply = pos.complete(id, 0, result)
+                                .unwrap_or_else(|failure| panic!("unexpected resource failure: {:?} {:?}", limits, failure.reason));
+                            let encoded = reply.encode().ok().unwrap();
+                            assert_eq!(encoded.as_bytes(), direct);
+                        };
+                        for previous in [false, true] {
+                            run(Operation::Put { key: b"a", value: &empty, prev_kv: previous });
+                            run(Operation::Put { key: b"a", value: &value, prev_kv: previous });
+                            run(Operation::Put { key: b"b", value: &empty, prev_kv: previous });
+                            for limit in [0, 1, 2] {
+                                for (keys_only, count_only) in [(false, false), (true, false), (false, true), (true, true)] {
+                                    for span in [Span::Exact(b"a"), Span::From(b"a")] {
+                                        run(Operation::Range { span, limit, keys_only, count_only });
+                                    }
+                                }
+                            }
+                            run(Operation::DeleteRange { span: Span::Exact(b"a"), prev_kv: previous });
+                            run(Operation::DeleteRange { span: Span::From(b"a"), prev_kv: previous });
+                        }
+                        assert_eq!(budget.permits.available_permits(), budget.capacity);
+                    }
+                }
+            }
+        }
     }
 
     #[test]

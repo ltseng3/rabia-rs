@@ -222,6 +222,12 @@ pub fn validate_command(bytes: &[u8], limits: CommandLimits) -> Result<usize, Wi
     Ok(usize::from(count))
 }
 
+// Charged per decoded position. The two descriptor vectors may coexist
+// during decoding, and raw shape descriptors may still be live.
+pub(crate) const fn command_position_scratch_bytes() -> usize {
+    size_of::<Fields<Range<usize>>>() + size_of::<Fields<SharedPayload>>() + size_of::<ReplyForm>()
+}
+
 /// Complete validation precedes exposing the bounded vector of shape
 /// descriptors. No value bytes are copied and no map is consulted.
 pub(crate) fn command_reply_forms(bytes: &[u8], limits: CommandLimits) -> Result<Vec<ReplyForm>, WireError> {
