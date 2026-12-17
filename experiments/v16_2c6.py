@@ -221,6 +221,8 @@ def main():
     (repo / "results").mkdir(exist_ok=True)
     root = (args.out or Path(tempfile.mkdtemp(prefix="v16b-2c6-", dir=repo / "results"))).resolve()
     if args.out:
+        if root.with_name(root.name + ".tar.gz").exists():
+            raise ValueError("output archive already exists")
         root.mkdir(parents=True, exist_ok=False)
     dump(root / "plan.json", {"driver_commit": git(repo, "rev-parse", "HEAD"),
          "stages": stages, "reps": args.reps, "headline_reps": args.headline_reps,
