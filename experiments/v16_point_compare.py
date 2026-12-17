@@ -13,6 +13,7 @@ import tarfile
 from pathlib import Path
 from statistics import fmean
 from tempfile import mkdtemp
+from deployment_cleanup import controller_for, require_space, cleanup_pinned
 
 BASELINE = "b0b058dc8ae3227ba235836b41edb1a4f4905053"
 SUITE = "experiments/suites/no-idle-proposals.json"
@@ -218,6 +219,8 @@ def main(d_repeat=False):
             subprocess.run(cmd + ["--dry-run"], cwd=checkout, check=True)
             if args.dry_run:
                 return True
+            remote, nodes = controller_for(topo)
+            require_space(remote, nodes, arm)
             status = subprocess.run(cmd, cwd=checkout).returncode
             summary = output / "summary.csv"
             if not summary.is_file():
@@ -292,8 +295,11 @@ def main(d_repeat=False):
                             "outbound_drops", "future_consensus_dropped",
                             "catchup_decisions", "retained_peer_charged_bytes",
                         )), flush=True)
-            return (status == 0 and source_ok and backend_ok and hashes_ok and diagnostic_ok
-                    and len(data) == 1 and data[0]["status"] == "OK")
+            ok = (status == 0 and source_ok and backend_ok and hashes_ok and diagnostic_ok
+                  and len(data) == 1 and data[0]["status"] == "OK")
+            if ok:
+                cleanup_pinned(output, sha, 1)
+            return ok
         finally:
             git("worktree", "remove", str(checkout), cwd=repo)
 

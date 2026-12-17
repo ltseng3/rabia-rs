@@ -3737,3 +3737,134 @@ matched 1.3M V15b.6 throughput/p99/aggregate CPU gates and 2M C
 diagnostic targets; report all repetitions, medians/spread and
 pressure, not only best result. Independent proof/runtime review
 and actual canonical reservations remain outstanding.
+
+### Overnight qualification results (partial matrix; sufficient to advance development)
+
+Raw consolidated archive SHA-256
+`4327ae5e778ce66a3bb4b22062d485846b8daa1da0dfe79d3a590e2cf9b8bf14`.
+The qualification controller was e8bc8b94dcaf9d5cf6aa374e699da1c3809b9d36;
+actual benchmark candidate remains 23e6471dc37209ef215609d268e6774e5b6439cd.
+108/249 distributed trials completed: headline 25/25, capacity 44/44,
+controls 39/60, historical remainder 0/120. All 180 paired kernel
+invocations (360 arm measurements) completed. The next control build
+failed on node0 with ENOSPC building libtokio; not an application failure.
+No claim of full 2c.6 qualification or sustained throughput.
+
+Headline 1.3M matched D-repeat, five repetitions, medians:
+
+| Revision | Completed/s | p99 ms | Aggregate CPU us/op | Busiest apply ns/op |
+|---|---:|---:|---:|---:|
+| V15b.6 | 1,299,018 | 4.36 | 12.066 | 155.5 |
+| Initial ordered parent | 1,298,331 | 4.87 | 13.084 | 560.3 |
+| V16b.1 | 1,299,432 | 4.85 | 13.283 | 554.2 |
+| 5d.3 sampling off | 1,299,359 | 4.50 | 12.582 | 243.4 |
+| 5d.3 sampling on | 1,299,451 | 4.60 | 12.565 | 243.2 |
+
+Original numerical gates pass: >=1.287M completions, p99 +3.2%
+(median ratio; worst paired +7.2%), aggregate CPU +4.3%, both
+within 15%; candidate busiest apply ~31.6%. Application CPU is
+per client completion, not synchronized replica execution count.
+
+Matched 5d.1 vs 5d.3 C/D, median busiest apply ns/op, three
+repetitions except five at 2.05M:
+
+| Setup | Offered | 5d.1 | 5d.3 | Reduction |
+|---|---:|---:|---:|---:|
+| C | 1.3M | 312.4 | 217.0 | 30.5% |
+| C | 1.7M | 314.3 | 206.0 | 34.5% |
+| C | 1.85M | 303.0 | 201.5 | 33.5% |
+| C | 2.05M | 302.2 | 199.3 | 34.1% |
+| D | 1.85M | 295.5 | 205.5 | 30.5% |
+| D | 2.05M | 289.4 | 200.2 | 30.8% |
+
+At 2.05M C/D candidate median completions/s 2,047,245 / 2,048,098;
+worst delivery 99.69/99.88%, median p99 8.22/6.90 ms,
+worst p99 8.78/7.12 ms, median apply 40.8/41.0%, CPU/op ranges
+197–232 / 194–218 ns. All candidate capacity trials meet numerical
+targets. C peak paired CPU/op baseline/candidate repeats:
+301.9/198.6, 305.7/199.3, 302.2/197.3, 301.0/232.4,
+303.0/205.5 ns. No tail improvement guarantee at every rate.
+
+Partial distributed controls (medians, two observations per arm
+except candidate write-only one): 1K/16K/131K 8B keyspaces
+823->618, 1173->920, 1408->1280 ns/op; empty 733->615,
+write-only 1033->755. Read misses 145->180 (+24.1%; aggregate CPU
+~+1%), 9B 815->885 (+8.6%), 32B 1118->1130 (+1.1%),
+256B 1611->1711 (+6.2%), 4096B 2107->2104 (-0.1%).
+Retain these regressions; do not infer statistical significance
+from two repetitions. Distributed read-only starts empty.
+
+Complete populated kernel: 5d.3 within-layout heap vs inline,
+mean of both orders. At 64/1K/16K/131K keys, 8B read-only elapsed
+reductions 2.5/4.4/10.4/23.0%; mixed 26.7/18.5/17.9/28.3%;
+write-only 34.4/23.4/22.7/32.5%. At 64 keys mixed, heap/inline
+ns/op by size: 0B 154/127.8, 1B 176.1/131.2, 4B 174.5/131.2,
+7B 175.3/131.9, 8B 176.6/129.4, 9B 178/179.9, 16B 176.2/177.8,
+32B 173.3/175.5, 64B 175.7/178.3, 256B 198.4/201,
+4096B 291.6/294.9. Above 8 bytes both arms are heap-backed;
+not evidence comparing actual alternative inline thresholds.
+Elapsed diagnostic, not exclusive CPU or allocation telemetry.
+
+All 108 collected manifests valid, intended commits, matching
+binary hashes within deployment, no omitted profiles, no
+collection/cleanup errors on completed trials, zero observed
+unexpected rejects/unknowns/outbound drops/retained refusals.
+Final replica applied/executed counts match (not state equivalence).
+Historical V16b.1 policy arm repetition 4 had 390 future-consensus
+count drops; do not report all historical counters zero. Candidate
+and matched 5d.1 comparisons showed no such drops. Maximum sampled
+retained peer charge 624,926,832 B (~596 MiB); no safe history
+reclamation or RSS claim. Existing 147 verified items and 112
+proof-rejected mutations remain tied to the exact benchmark code.
+
+Owner agreed to advance V16b.3 development without repeating the
+remaining 141 trials now. Remaining broader controls, independent
+proof/runtime review and final freeze are outstanding; defer the
+unfinished workloads to subsequent qualification. 5d.3 is the
+preferred experimental performance checkpoint, not a release claim.
+
+### Deployment disk recovery and cleanup
+
+Replica /tmp shares the 63G root filesystem. apt036/apt033/apt031
+reported only 22M/4.3M/0 available after the overnight sweep.
+Unique deployment directories each retained a roughly 185–199 MiB
+Cargo target. The controller never removed these build artifacts.
+No change to application code, source lock, trial durations, resource
+limits or benchmarked commits in this infrastructure fix.
+
+Stop all benchmark controllers and verify their remote jobs are
+finished (exclusive hosts required). From node4 on this branch:
+
+```sh
+python3 experiments/deployment_cleanup.py
+python3 experiments/deployment_cleanup.py --apply
+```
+
+Preview first; apply is explicit and destructive only to rebuildable
+`target` directories matching the strict generated deployment name,
+owned by the SSH user, with Cargo.toml/runs markers. Refuses root,
+symlinks, mounts and visible same-user process references to the
+deployment (cwd/exe/argv/open descriptors). It is not a process
+isolation or concurrent-deployment lock; do not run alongside another
+controller. No sudo, broad /tmp deletion or deletion of source,
+raw runs, logs, manifests or archives. Old incomplete build targets
+can be reclaimed manually after confirming inactivity; exact old
+executable bytes are not retained by this cleanup, hashes remain in
+existing evidence. Actual reclaimed bytes reported per host.
+
+New run.py requires 2 GiB available on controller output and each
+active host /tmp before deployment; this is an operational margin,
+not a performance gate or disk usage bound. After successful complete
+execution, cleanup, collection and atomic archive publication, it
+checks all expected manifests and removes only the exact generated
+deployment's Cargo target. Custom named deployments, failed builds,
+failed trials, uncertain cleanup and incomplete evidence are preserved
+for manual inspection. Cleanup receipts are sibling *.cleanup.json
+files (not modifications to the archived evidence). A cleanup
+failure returns an error and retains the evidence; partial removal
+of targets across hosts is possible and safe to retry on idle hosts.
+The pinned historical and qualification drivers invoke the same
+controller-side preflight/cleanup around unmodified pinned runners,
+so their measured source commits remain unchanged. No resume
+mechanism is required for the owner's decision to defer the remainder;
+do not rerun the entire sweep merely to exercise cleanup.

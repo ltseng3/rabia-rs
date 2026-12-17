@@ -14,6 +14,7 @@ import sys
 import tarfile
 import tempfile
 from pathlib import Path
+from deployment_cleanup import controller_for, require_space, cleanup_pinned
 
 BASE = "5a8fcd1f9abde547f950bd29aca1e3e85e396f02"
 STORAGE = "46d45c78b95399f703f94efc0e360d76cd6498b3"
@@ -269,6 +270,9 @@ def main():
                    "--replicas", "3", "--suite", str(dest / "suite.json"),
                    "--out", str(dest / "run")]
             run_logged(cmd + ["--dry-run"], path, dest / "dry-run.log")
+            topology = json.loads((path / "experiments/topologies/apt5_three.json").read_text())
+            remote, nodes = controller_for(topology)
+            require_space(remote, nodes, dest)
             run_logged(cmd, path, dest / "run.log")
             for row in audit(dest / "run", sha, suite):
                 row.update(stage=stage, workload=label, outer_repeat=rep+1,
@@ -280,6 +284,7 @@ def main():
                       row["p99_ms"], row["busiest_apply_ns_per_op"], row["evidence_flags"], flush=True)
             # Persist progress after each successful deployment.
             write_rows()
+            cleanup_pinned(dest / "run", sha, len(suite["offered_ops_s"]))
     def write_rows():
         if rows:
             with (root / "combined.csv").open("w", newline="") as f:

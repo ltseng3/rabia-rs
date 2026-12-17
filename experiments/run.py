@@ -26,6 +26,7 @@ from metrics import (BYTE_DIAGNOSTICS, CLIENT_BYTE_FIELDS, host_offer_rate, summ
                      protocol_samples, queue_drops, replica_summary)
 from reporting import archive_path, archive_results, case_label, print_summary
 from profile_summary import collect_profile
+from deployment_cleanup import require_space, cleanup_collected
 from client import BINARY_MAX_BODY, FMT, frame
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -696,6 +697,7 @@ def main():
         return 0
     # Deploy a committed source snapshot, never rsync credentials or
     # untracked data from the checkout. No --delete and no remote git auth.
+    require_space(remote,nodes,output)
     print("DEPLOY",flush=True)
     parallel(nodes,lambda n:remote.command(n,"mkdir "+Q(remote_dir)+" && mkdir "+Q(remote_dir+"/runs")))
     with tempfile.TemporaryDirectory() as tmp:
@@ -739,6 +741,8 @@ def main():
     print("OUTPUT",output,flush=True)
     if (output/"summary.csv").is_file():
         archive_results(output,remote,topo.by_id(topo.controller_node_id))
+        if failures == 0:
+            cleanup_collected(remote,nodes,output,commit,len(plan))
     else:
         print("No archive: collection barrier not reached; remote logs retained",flush=True)
     return int(failures>0)
