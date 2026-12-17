@@ -54,6 +54,18 @@ pub struct ReplyCredit {
     _permit: Arc<OwnedSemaphorePermit>,
 }
 
+// A single-threaded test observation point immediately before the final
+// permit owner is dropped. No production hook, layout change or atomic
+// operation is introduced. The test does not infer ordering from polling.
+#[cfg(test)]
+impl Drop for ReplyCredit {
+    fn drop(&mut self) {
+        if Arc::strong_count(&self._permit) == 1 {
+            tests::observe_last_credit_drop();
+        }
+    }
+}
+
 /// Owns the ordered result and keeps its reservation until the last owner
 /// drops it. Encoding transfers ownership of the credit to the encoded
 /// reply. A borrow of the logical result permits inspecting its entries;
@@ -92,15 +104,30 @@ pub enum PositionFailure {
     ResourceBound,
 }
 
+/// Owns a rejected result and its reservation. Do not expose independent
+/// consuming access to the result and credit: cancellation must drop the
+/// result first, including its backing owners.
 pub struct PositionMismatch {
     pub reason: PositionFailure,
-    pub position: ReservedReplyPosition,
-    pub result: Result<Applied, Error>,
+    result: Result<Applied, Error>,
+    position: ReservedReplyPosition,
 }
 
+impl PositionMismatch {
+    pub fn result(&self) -> &Result<Applied, Error> {
+        &self.result
+    }
+
+    pub fn position(&self) -> &ReservedReplyPosition {
+        &self.position
+    }
+}
+
+/// Field declaration order is intentional: Rust drops the result (including
+/// its vectors and backing owners) before the last possible group credit.
 pub struct PositionedReply {
-    position: ReservedReplyPosition,
     result: Result<Applied, Error>,
+    position: ReservedReplyPosition,
 }
 
 pub struct PositionedEncodeFailure {
@@ -434,8 +461,9 @@ impl ReplyBudget {
 /// admission is exposed. The router must preserve this pairing through
 /// subsequent splitting/coalescing and immutable BatchId assignment.
 pub struct AdmittedCommand {
-    command: BudgetedCommand,
+    // Drop the whole position array while the command still pins the group.
     positions: Vec<UnboundReplyPosition>,
+    command: BudgetedCommand,
 }
 
 /// The decoder's independent temporary value owners remain credited even
@@ -453,6 +481,10 @@ impl BudgetedCommand {
 }
 
 impl AdmittedCommand {
+    /// The router must retain a group pin while destroying the returned
+    /// position array, or transfer that array to separately charged storage.
+    /// Individual positions keep their own credits, but cannot by themselves
+    /// account for the Vec allocation after its final element is destroyed.
     pub fn into_parts(self) -> (BudgetedCommand, Vec<UnboundReplyPosition>) {
         (self.command, self.positions)
     }
@@ -555,11 +587,16 @@ impl PositionedReply {
     /// Encoding failure returns the same applied result and reserved position.
     pub fn encode(self) -> Result<EncodedReply, Box<PositionedEncodeFailure>> {
         match encode_exact(&self.result, self.position.pending.transport_bytes) {
-            Ok((buffer, len)) => Ok(EncodedReply {
-                buffer,
-                len,
-                _credit: self.position.pending.credit,
-            }),
+            Ok((buffer, len)) => {
+                // Consume all logical output before transferring its credit
+                // to the encoded buffer. Never reacquire or release a permit.
+                drop(self.result);
+                Ok(EncodedReply {
+                    buffer,
+                    len,
+                    _credit: self.position.pending.credit,
+                })
+            }
             Err(error) => Err(Box::new(PositionedEncodeFailure { error, reply: self })),
         }
     }
@@ -621,11 +658,14 @@ impl BudgetedReply {
         encoder: impl FnOnce(&Installed, &mut [u8]) -> Result<usize, E>,
     ) -> Result<EncodedReply, EncodeFailure<E>> {
         match encode_fixed(self.transport_bytes, |out| encoder(&self.result, out)) {
-            Ok((buffer, len)) => Ok(EncodedReply {
-                buffer,
-                len,
-                _credit: self.credit,
-            }),
+            Ok((buffer, len)) => {
+                drop(self.result);
+                Ok(EncodedReply {
+                    buffer,
+                    len,
+                    _credit: self.credit,
+                })
+            }
             Err(error) => Err(EncodeFailure { error, reply: self }),
         }
     }
@@ -700,7 +740,20 @@ mod tests {
     use crate::payload::SharedPayload;
     use crate::v16_application::{Application, Span};
     use crate::v16_wire::CommandLimits;
+    use std::cell::RefCell;
     use tokio::sync::oneshot;
+
+    std::thread_local! {
+        static LAST_CREDIT_OBSERVER: RefCell<Option<Box<dyn FnOnce()>>> =
+            const { RefCell::new(None) };
+    }
+
+    pub(super) fn observe_last_credit_drop() {
+        let observer = LAST_CREDIT_OBSERVER.with(|slot| slot.borrow_mut().take());
+        if let Some(observer) = observer {
+            observer();
+        }
+    }
 
     const LIMITS: Limits = Limits {
         scan_entries: 3,
@@ -744,6 +797,129 @@ mod tests {
             },
         )
         .unwrap()
+    }
+
+    // A heap-backed value held only by a real application result. The
+    // weak reference observes destruction of the Payload and its Vec, not
+    // release of the Arc header (which the test itself keeps alive).
+    fn isolated_result() -> (Result<Applied, Error>, std::sync::Weak<crate::payload::Payload>) {
+        let value = SharedPayload::from_vec(vec![7; 32], 32).unwrap();
+        let weak = value.weak();
+        let mut app = Application::new(LIMITS);
+        let result = app.apply(put(&value));
+        assert!(result.is_ok());
+        drop(app);
+        drop(value);
+        assert!(weak.upgrade().is_some());
+        (result, weak)
+    }
+
+    fn observe_result_before_release(
+        budget: &ReplyBudget,
+        weak: std::sync::Weak<crate::payload::Payload>,
+    ) {
+        let permits = Arc::clone(&budget.permits);
+        assert_eq!(permits.available_permits(), 0);
+        LAST_CREDIT_OBSERVER.with(|slot| {
+            assert!(
+                slot.borrow_mut()
+                    .replace(Box::new(move || {
+                        assert!(weak.upgrade().is_none(), "result outlived its credit");
+                        assert_eq!(permits.available_permits(), 0);
+                    }))
+                    .is_none()
+            );
+        });
+    }
+
+    fn assert_release_observed(budget: &ReplyBudget) {
+        LAST_CREDIT_OBSERVER.with(|slot| assert!(slot.borrow().is_none()));
+        assert_eq!(budget.permits.available_permits(), budget.capacity);
+    }
+
+    #[test]
+    fn positioned_lifetime_destroys_result_before_last_credit() {
+        let bound = crate::v16_wire::reply_max_bytes(LIMITS).unwrap();
+        let capacity = group_charge(LIMITS, 1, position_bytes(bound, 1).unwrap()).unwrap();
+        let budget = ReplyBudget::new(capacity).unwrap();
+        for scenario in 0..5 {
+            let mut pending = budget.try_reserve_positions(LIMITS, 1).unwrap();
+            let mut position = pending.pop().unwrap().bind(batch(1), 0).ok().unwrap();
+            drop(pending);
+            let (result, weak) = isolated_result();
+            observe_result_before_release(&budget, weak.clone());
+            match scenario {
+                0 => {
+                    // Closed receiver returns the original owner.
+                    let reply = position.complete(batch(1), 0, result).ok().unwrap();
+                    let (sender, receiver) = oneshot::channel();
+                    drop(receiver);
+                    drop(sender.send(reply).err().unwrap());
+                }
+                1 => {
+                    let failure = position.complete(batch(2), 0, result).err().unwrap();
+                    assert_eq!(failure.reason, PositionFailure::Identity);
+                    drop(failure);
+                }
+                2 => {
+                    // A real completion guard failure; Put output cannot
+                    // satisfy this Range shape.
+                    position.pending.charge = PositionCharge::new(
+                        canonical_policy(),
+                        ReplyForm::Range {
+                            exact: true,
+                            limit: 0,
+                            keys_only: false,
+                            count_only: false,
+                        },
+                    );
+                    assert!(position.pending.charge.is_some());
+                    let failure = position.complete(batch(1), 0, result).err().unwrap();
+                    assert_eq!(failure.reason, PositionFailure::ResourceBound);
+                    drop(failure);
+                }
+                3 => {
+                    position.pending.transport_bytes = 0;
+                    let reply = position.complete(batch(1), 0, result).ok().unwrap();
+                    let failure = reply.encode().err().unwrap();
+                    assert!(matches!(failure.error, EncodeError::LengthExceedsBound { .. }));
+                    assert!(weak.upgrade().is_some());
+                    drop(failure);
+                }
+                _ => {
+                    let reply = position.complete(batch(1), 0, result).ok().unwrap();
+                    let encoded = reply.encode().ok().unwrap();
+                    assert!(weak.upgrade().is_none());
+                    assert_eq!(budget.permits.available_permits(), 0);
+                    assert!(!encoded.as_bytes().is_empty());
+                    // Simulate writer cancellation with only a prefix consumed.
+                    let _prefix = &encoded.as_bytes()[..1];
+                    drop(encoded);
+                }
+            }
+            assert_release_observed(&budget);
+        }
+    }
+
+    #[test]
+    fn admitted_command_lifetime_retains_decoded_values_until_credit_release() {
+        let policy = canonical_policy();
+        let value = SharedPayload::from_vec(vec![7; 32], 32).unwrap();
+        let command = CommandBatch::encode(&[put(&value)], policy.commands()).unwrap();
+        let total = command_position_charges(policy, &command).unwrap()[0].total_bytes();
+        let budget = ReplyBudget::new(total).unwrap();
+        let admitted = budget
+            .try_admit_command(policy, command.payload().share())
+            .ok()
+            .unwrap();
+        let Operation::Put { value, .. } = admitted.command.command().operations().next().unwrap()
+        else {
+            panic!("expected put");
+        };
+        let weak = value.weak();
+        observe_result_before_release(&budget, weak);
+        drop(admitted);
+        assert_release_observed(&budget);
     }
 
     #[test]
