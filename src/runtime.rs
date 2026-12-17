@@ -2090,9 +2090,11 @@ async fn serve_mode(
             ))
         })?;
         worker("rabia-client", fault_tx.clone(), move || {
-            io_runtime("rabia-client-io", client_workers)?.block_on(
-                v16_canonical::client_service(node.client, ingress, connections),
-            )
+            io_runtime("rabia-client-io", client_workers)?.block_on(v16_canonical::client_service(
+                node.client,
+                ingress,
+                connections,
+            ))
         })?;
     } else {
         let router = Router {
