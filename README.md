@@ -4630,3 +4630,18 @@ history/watch event requirement. Next: actual reported capacity
 enforcement, workspace reuse, canonical policy/field invariant at the
 real installer, and ownership transfer into authoritative state/history.
 No measured performance claim or new benchmark threshold.
+
+#### Non-origin proof visibility correction
+
+Candidate 8ffd32fa91748db2af780771821b2a090ba35fc7 passed debug
+Rust tests and the etcd oracle; Verus rejected the public contract
+before SMT checking: `disallowed: field expression for an opaque
+datatype` at final(self).application.policy(), because OrderedApplication
+has private fields. Source closure passed. Full mutation suite was
+skipped on this failed positive proof (not a mutation rejection).
+Preserved failed log: formal run 50079849487, job 154397311254,
+artifact 17127858671, trust.jsonl. Factor the identical logical
+relation into closed spec discard_installation, following the existing
+point_installation pattern; no condition removed, no trust added.
+The Rust-only implementation is unchanged. Re-run the positive
+proof and all 122 mutations on the corrected revision.

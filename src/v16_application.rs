@@ -750,44 +750,7 @@ impl OrderedApplication {
         &mut self, slot: u64, batch: Option<BatchId>,
         operations: &[Operation<'_>], max_batch: usize,
     ) -> (out: Result<Discarded, InstallError>)
-        ensures
-            final(self).application.policy() == old(self).application.policy(),
-            match out {
-                Err(error) => final(self).model() == old(self).model()
-                    && final(self).order.cursor() == old(self).order.cursor()
-                    && final(self).order.seen() == old(self).order.seen()
-                    && match error {
-                        InstallError::BatchTooLarge => operations@.len() > max_batch,
-                        InstallError::Slot(SlotError::OutOfOrder) => operations@.len() <= max_batch
-                            && (slot != old(self).order.cursor() || slot >= crate::application_slot::GLOBAL_LOG_LIMIT),
-                        InstallError::Slot(SlotError::BatchKind) => operations@.len() <= max_batch
-                            && slot == old(self).order.cursor() && slot < crate::application_slot::GLOBAL_LOG_LIMIT
-                            && batch.is_some() == (operations@.len() == 0),
-                    },
-                Ok(installed) => {
-                    &&& slot == old(self).order.cursor()
-                    &&& slot < crate::application_slot::GLOBAL_LOG_LIMIT
-                    &&& final(self).order.cursor() as int == slot as int + 1
-                    &&& operations@.len() <= max_batch
-                    &&& batch.is_none() == (operations@.len() == 0)
-                    &&& match (installed, batch) {
-                        (Discarded::Empty, None) => final(self).model() == old(self).model()
-                            && final(self).order.seen() == old(self).order.seen(),
-                        (Discarded::Replay, Some(id)) => final(self).model() == old(self).model()
-                            && old(self).order.seen().contains(id.replay_key())
-                            && final(self).order.seen() == old(self).order.seen(),
-                        (Discarded::Applied(applied), Some(id)) => {
-                            &&& applied == id
-                            &&& !old(self).order.seen().contains(id.replay_key())
-                            &&& final(self).order.seen() == old(self).order.seen().insert(id.replay_key())
-                            &&& exists|trace: Seq<Application>, full: Seq<Result<Applied, Error>>|
-                                #[trigger] batch_steps(operations@, full, trace)
-                                && trace[0] == old(self).application && trace.last() == final(self).application
-                        },
-                        _ => false,
-                    }
-                },
-            },
+        ensures discard_installation(old(self), final(self), slot, batch, operations@, max_batch, out),
     {
         if max_batch < operations.len() { return Err(InstallError::BatchTooLarge); }
         match self.order.install(slot, batch, operations.is_empty()) {
@@ -799,6 +762,56 @@ impl OrderedApplication {
                 Ok(Discarded::Applied(id))
             },
         }
+    }
+}
+
+// Closed for the same reason as point_installation: private application
+// and order fields must not appear directly in a crate-visible contract.
+pub(crate) closed spec fn discard_installation(
+    before: &OrderedApplication,
+    after: &OrderedApplication,
+    slot: u64,
+    batch: Option<BatchId>,
+    operations: Seq<Operation<'_>>,
+    max_batch: usize,
+    outcome: Result<Discarded, InstallError>,
+) -> bool {
+    &&& after.application.policy() == before.application.policy()
+    &&& match outcome {
+        Err(error) => after.model() == before.model()
+            && after.order.cursor() == before.order.cursor()
+            && after.order.seen() == before.order.seen()
+            && match error {
+                InstallError::BatchTooLarge => operations.len() > max_batch,
+                InstallError::Slot(SlotError::OutOfOrder) => operations.len() <= max_batch
+                    && (slot != before.order.cursor() || slot >= crate::application_slot::GLOBAL_LOG_LIMIT),
+                InstallError::Slot(SlotError::BatchKind) => operations.len() <= max_batch
+                    && slot == before.order.cursor() && slot < crate::application_slot::GLOBAL_LOG_LIMIT
+                    && batch.is_some() == (operations.len() == 0),
+            },
+        Ok(installed) => {
+            &&& slot == before.order.cursor()
+            &&& slot < crate::application_slot::GLOBAL_LOG_LIMIT
+            &&& after.order.cursor() as int == slot as int + 1
+            &&& operations.len() <= max_batch
+            &&& batch.is_none() == (operations.len() == 0)
+            &&& match (installed, batch) {
+                (Discarded::Empty, None) => after.model() == before.model()
+                    && after.order.seen() == before.order.seen(),
+                (Discarded::Replay, Some(id)) => after.model() == before.model()
+                    && before.order.seen().contains(id.replay_key())
+                    && after.order.seen() == before.order.seen(),
+                (Discarded::Applied(applied), Some(id)) => {
+                    &&& applied == id
+                    &&& !before.order.seen().contains(id.replay_key())
+                    &&& after.order.seen() == before.order.seen().insert(id.replay_key())
+                    &&& exists|trace: Seq<Application>, full: Seq<Result<Applied, Error>>|
+                        #[trigger] batch_steps(operations, full, trace)
+                        && trace[0] == before.application && trace.last() == after.application
+                },
+                _ => false,
+            }
+        },
     }
 }
 
