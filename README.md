@@ -5910,3 +5910,5 @@ separate body credit, including overlap with input ownership. Plan metadata
 uses bounded stack space; revalidation/copy cost may offset batching gains.
 No throughput or end-to-end formal correspondence claim. Keep production
 canonical activation disabled and existing consensus/recovery unchanged.
+
+The initial repack candidate `afa5707` passed the executable tests and etcd oracle, but Rust CI 50151488102 rejected formatting. This follow-up applies only the exact pinned-rustfmt diff and records the failure; no semantics change.

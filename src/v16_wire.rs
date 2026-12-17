@@ -507,12 +507,14 @@ impl<'a> RepackPlan<'a> {
     }
 
     pub(crate) fn chunks(&self) -> impl ExactSizeIterator<Item = RepackChunk<'_>> {
-        self.chunks[..self.chunk_count].iter().map(|bounds| RepackChunk {
-            operations: &self.operations[bounds.start..bounds.end],
-            positions: &self.positions[bounds.start..bounds.end],
-            bytes: bounds.bytes,
-            policy: self.policy,
-        })
+        self.chunks[..self.chunk_count]
+            .iter()
+            .map(|bounds| RepackChunk {
+                operations: &self.operations[bounds.start..bounds.end],
+                positions: &self.positions[bounds.start..bounds.end],
+                bytes: bounds.bytes,
+                policy: self.policy,
+            })
     }
 }
 
@@ -539,7 +541,8 @@ impl RepackChunk<'_> {
         }
         out[..COMMAND_MAGIC.len()].copy_from_slice(&COMMAND_MAGIC);
         out[COMMAND_MAGIC.len()] = VERSION;
-        out[COMMAND_MAGIC.len() + 1] = checked_count(self.operations.len(), self.policy.operations)?;
+        out[COMMAND_MAGIC.len() + 1] =
+            checked_count(self.operations.len(), self.policy.operations)?;
         let mut cursor = COMMAND_HEADER;
         for operation in self.operations {
             let end = cursor + operation.len();
@@ -952,8 +955,8 @@ mod tests {
             assert_eq!(chunk.positions(), &expected_positions[index]);
             let mut bytes = vec![0; chunk.required_bytes()];
             chunk.write_into(&mut bytes).unwrap();
-            let expected = CommandBatch::encode(&operations[index * 2..index * 2 + 2], LIMITS)
-                .unwrap();
+            let expected =
+                CommandBatch::encode(&operations[index * 2..index * 2 + 2], LIMITS).unwrap();
             assert_eq!(bytes, expected.payload().as_slice());
         }
 
@@ -977,10 +980,23 @@ mod tests {
             .payload()
             .as_slice()
             .len();
-        let byte_cap = single_bytes.max(second_bytes).max(read_bytes).max(delete_bytes);
+        let byte_cap = single_bytes
+            .max(second_bytes)
+            .max(read_bytes)
+            .max(delete_bytes);
         let by_bytes = RepackPlan::build(&sources, LIMITS, 4, byte_cap).unwrap();
-        assert_eq!(by_bytes.chunks().map(|chunk| chunk.positions().len()).sum::<usize>(), 4);
-        assert!(by_bytes.chunks().all(|chunk| chunk.required_bytes() <= byte_cap));
+        assert_eq!(
+            by_bytes
+                .chunks()
+                .map(|chunk| chunk.positions().len())
+                .sum::<usize>(),
+            4
+        );
+        assert!(
+            by_bytes
+                .chunks()
+                .all(|chunk| chunk.required_bytes() <= byte_cap)
+        );
         assert!(matches!(
             RepackPlan::build(&sources, LIMITS, 4, MIN_COMMAND_BYTES),
             Err(WireError::SizeLimit)
