@@ -187,11 +187,11 @@ impl CommandBatch {
         })?;
         let mut fields = exact_vec(count_usize)?;
         for field in checked.into_iter().take(count_usize) {
-            fields.push(
-                field
-                    .expect("validated command position")
-                    .retain_value(bytes, limits.value_bytes, pool)?,
-            );
+            fields.push(field.expect("validated command position").retain_value(
+                bytes,
+                limits.value_bytes,
+                pool,
+            )?);
         }
         Ok(Self { payload, fields })
     }
@@ -899,10 +899,7 @@ mod tests {
         fail_exact_vec_after(1);
         let decoded = CommandBatch::decode(command.payload().share(), limits).unwrap();
         assert_eq!(decoded.operations().len(), MAX_BATCH);
-        assert!(matches!(
-            exact_vec::<u8>(1),
-            Err(WireError::Allocation)
-        ));
+        assert!(matches!(exact_vec::<u8>(1), Err(WireError::Allocation)));
         assert!(decoded.operations().all(|op| matches!(
             op,
             Operation::Range {

@@ -5779,3 +5779,54 @@ design review, and canonical distributed qualification. Canonical
 production activation remains disabled. Future Txn/MVCC/watch
 work must continue to retain actual output/change/history owners
 explicitly rather than retaining unrelated input commands.
+
+## V16b.4d.3 — bounded decoder scratch (candidate)
+
+Base 279a5e46122a34b328fd6d1099a864f8bb7de1db, whose executable
+7f177cfb38ff11fc519b106e8ee07c9fd9226d5d passed Rust quality
+50142949202 and formal CI 50142949307. Documented base formal CI
+50143351403 also passed. New branch dev/v16b-decoder-scratch.
+
+The canonical decoder formerly allocated an exact Vec of raw parsed
+Fields<Range<usize>>, then a second exact Vec of retained fields.
+The parser already validates the advertised count against MAX_BATCH
+(128). Use a fixed local array of Option<Fields<Range<usize>>> for
+the first pass; read_commands visits each parsed position once and
+checks complete body consumption. No retained field or value backing
+is allocated until that pass succeeds. Visit exactly the validated
+prefix, preserving original order, and allocate only the retained
+descriptor Vec and independent Put backing. No unsafe initialization,
+new parser, changed wire format, semantic limit, or proof assumption.
+The raw scratch array does not survive the synchronous decode call.
+Keep the prior conservative per-position accounting allowance;
+fixed stack storage is not a proof of aggregate thread-stack or RSS
+bounds.
+
+Tests add a valid Put prefix with trailing garbage, with the next
+exact allocation deliberately disabled: rejection must be Trailing,
+the backing pool must be untouched, and the next valid decode must
+still encounter the injected allocation failure. A full 128-position
+count-only Range batch succeeds with one retained descriptor
+allocation; the second allocation control remains armed. Existing
+admission fault injection now covers all three remaining allocations
+(position array, retained layout and Put value) instead of four.
+The original decoder would fail the new full-batch allocation and
+malformed-input controls. Existing exact body equality, value
+lifetime and structural validation tests remain.
+
+Tradeoff: one fewer heap allocation/deallocation per decoded
+batch and no raw-descriptor heap footprint; fixed stack scratch
+is initialized on each call, including small batches. Stack size,
+cache behavior and copying of descriptors may offset the gain,
+particularly for group=1. Measure group=1/16/64/128, mixed and
+count-only operations, 8B and 256B values, with inline/dedicated
+encoding. Report CPU/op and tail latency separately for origin
+and non-origin decoding. No measured speedup or RSS claim yet.
+
+Intermediate 3e0179810f03639a14d0560622937d47f65dcc08 failed
+the old four-allocation test and rustfmt (50146242780); both new
+decoder tests passed in debug and release. e89e869505b4cb514679ba8e6b4bd3909de4fe0c
+retargets the allocation injection (50146302286 / 50146306012).
+Apply exact pinned rustfmt corrections from 50146242780, with no
+semantic change. Exact final revision CI is required; proof,
+source-lock, toolchain and mutation sources unchanged.
