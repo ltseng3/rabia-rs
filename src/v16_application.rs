@@ -171,6 +171,12 @@ struct Stored {
     version: i64,
 }
 
+// Private preparation record; no independent mutable state or allocation.
+struct PreparedPut<'a> {
+    previous: Option<(&'a Arc<[u8]>, &'a Stored)>,
+    stored: Stored,
+}
+
 impl Stored {
     spec fn logical(&self) -> crate::v16_application_model::Entry {
         crate::v16_application_model::Entry {
@@ -1890,10 +1896,10 @@ impl Application {
     // the previous image and create only the new authoritative Stored.
     // No change/response object is required until the caller selects it.
     fn prepare_put<'a>(&'a self, key: &[u8], value: &SharedPayload, prev_kv: bool)
-        -> (out: Result<(Option<(&'a Arc<[u8]>, &'a Stored)>, Stored), Error>)
+        -> (out: Result<PreparedPut<'a>, Error>)
         ensures match out {
             Err(error) => put_error(self.model(), self.limits, key@, value.view(), prev_kv) == Some(error),
-            Ok((previous, stored)) => {
+            Ok(PreparedPut { previous, stored }) => {
                 let expected = crate::v16_application_model::put(self.model(), key@, value.view());
                 &&& expected.status is Ok
                 &&& put_error(self.model(), self.limits, key@, value.view(), prev_kv).is_none()
@@ -1948,7 +1954,7 @@ impl Application {
             assert(expected.status is Ok);
             assert(project(self.entries@.insert(key@, stored)) =~= expected.next.entries);
         }
-        Ok((old, stored))
+        Ok(PreparedPut { previous: old, stored })
     }
 
     fn commit_prepared_put(&mut self, owned_key: Arc<[u8]>, stored: Stored)
@@ -1967,7 +1973,7 @@ impl Application {
             final(self).model() == put_point_model(old(self), key@, value.view(), prev_kv),
             compact_view(out) == put_point_view(old(self), key@, value.view(), prev_kv, keep_value),
     {
-        let (previous, stored) = self.prepare_put(key, value, prev_kv)?;
+        let PreparedPut { previous, stored } = self.prepare_put(key, value, prev_kv)?;
         let (owned_key, response_value, entry_count) = match previous {
             Some((owned, old)) => {
                 let previous_value = if keep_value && prev_kv { Some(old.value.share()) } else { None };
@@ -2006,7 +2012,7 @@ impl Application {
     {
         let ghost before_state = self.model();
         let ghost before_entries = self.entries@;
-        let (old, stored) = self.prepare_put(key, value, prev_kv)?;
+        let PreparedPut { previous: old, stored } = self.prepare_put(key, value, prev_kv)?;
         let revision = stored.mod_revision;
         let (owned_key, before) = match old {
             Some((key, stored)) => (share_key(key), Some(stored.entry(key, false))),

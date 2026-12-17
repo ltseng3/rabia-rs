@@ -217,7 +217,7 @@ CASES=[
     ("v16_fast_put_loses_previous", "v16_application.rs",
      "let previous_value = if keep_value && prev_kv { Some(old.value.share()) } else { None };", "let previous_value = None;"),
     ("v16_fast_put_inverts_prev_kv", "v16_application.rs",
-     "let (previous, stored) = self.prepare_put(key, value, prev_kv)?;", "let (previous, stored) = self.prepare_put(key, value, !prev_kv)?;"),
+     "let PreparedPut { previous, stored } = self.prepare_put(key, value, prev_kv)?;", "let PreparedPut { previous, stored } = self.prepare_put(key, value, !prev_kv)?;"),
     ("v16_install_executes_empty_slot", "v16_application.rs",
      "Ok(Install::Empty) => Ok(Installed::Empty),", "Ok(Install::Empty) => Ok(Installed::Replay),"),
     ("v16_install_rejects_valid_slots", "v16_application.rs",
