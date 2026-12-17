@@ -745,7 +745,7 @@ impl OrderedApplication {
         }
         match self.order.install(slot, batch, operations.is_empty()) {
             Err(error) => Err(InstallError::Slot(error)),
-            Ok(Install::Empty) => { return Ok(PointInstalled::Empty); },
+            Ok(Install::Empty) => Ok(PointInstalled::Empty /* owned input */),
             Ok(Install::Replay) => Ok(PointInstalled::Replay),
             Ok(Install::Execute(batch)) => Ok(PointInstalled::Applied {
                 batch,
@@ -2724,6 +2724,228 @@ mod tests {
                 }
             }
         }
+    }
+
+    // Test the consuming executable against the original full/compact
+    // contract, not just another consuming execution. The two key forms
+    // deliberately alias the same bytes; exercise empty and large values,
+    // error positions, replays, and both reply ownership modes.
+    #[test]
+    fn owned_points_match_borrowed_histories_and_clear_only_executed_cells() {
+        let body = [0, 255, 0, 0, 0, 7, 9, 0];
+        let key = &body[2..6];
+        let empty = SharedPayload::from_vec(vec![], 0).unwrap();
+        let large = SharedPayload::from_vec(vec![255; 4096], 4096).unwrap();
+        let malformed = &body[0..0];
+        let make = || {
+            vec![
+                Some(OwnedPoint {
+                    key: PointKey::Binary { start: 2, end: 6 },
+                    action: PointAction::Put(empty.share()),
+                }),
+                Some(OwnedPoint {
+                    key: PointKey::Scalar([0, 0, 0, 7]),
+                    action: PointAction::Get,
+                }),
+                Some(OwnedPoint {
+                    key: PointKey::Binary { start: 0, end: 0 },
+                    action: PointAction::Put(large.share()),
+                }),
+                Some(OwnedPoint {
+                    key: PointKey::Scalar([0, 0, 0, 7]),
+                    action: PointAction::Put(large.share()),
+                }),
+                Some(OwnedPoint {
+                    key: PointKey::Binary { start: 2, end: 6 },
+                    action: PointAction::Get,
+                }),
+                Some(OwnedPoint {
+                    key: PointKey::Scalar([0, 0, 0, 7]),
+                    action: PointAction::Delete,
+                }),
+                Some(OwnedPoint {
+                    key: PointKey::Binary { start: 2, end: 6 },
+                    action: PointAction::Get,
+                }),
+            ]
+        };
+        let ops = [
+            Operation::Put {
+                key,
+                value: &empty,
+                prev_kv: true,
+            },
+            Operation::Range {
+                span: Span::Exact(key),
+                limit: 1,
+                keys_only: false,
+                count_only: false,
+            },
+            Operation::Put {
+                key: malformed,
+                value: &large,
+                prev_kv: true,
+            },
+            Operation::Put {
+                key,
+                value: &large,
+                prev_kv: true,
+            },
+            Operation::Range {
+                span: Span::Exact(key),
+                limit: 1,
+                keys_only: false,
+                count_only: false,
+            },
+            Operation::DeleteRange {
+                span: Span::Exact(key),
+                prev_kv: true,
+            },
+            Operation::Range {
+                span: Span::Exact(key),
+                limit: 1,
+                keys_only: false,
+                count_only: false,
+            },
+        ];
+        for keep in [false, true] {
+            for limits in [
+                Limits {
+                    scan_entries: 1,
+                    delete_entries: 1,
+                    response_bytes: 8192,
+                    change_bytes: 16384,
+                },
+                Limits {
+                    scan_entries: 0,
+                    delete_entries: 0,
+                    response_bytes: 0,
+                    change_bytes: 28,
+                },
+            ] {
+                let mut reference = OrderedApplication::new(limits);
+                let mut owned = OrderedApplication::new(limits);
+                let mut points = make();
+                let first = batch(0, 1);
+                assert_eq!(
+                    owned.install_owned_point_slot(1, Some(first), &mut points, &body, MAX_BATCH, keep),
+                    Err(InstallError::Slot(SlotError::OutOfOrder))
+                );
+                assert!(points.iter().all(Option::is_some));
+                assert_eq!(
+                    owned.install_owned_point_slot(0, None, &mut points, &body, MAX_BATCH, keep),
+                    Err(InstallError::Slot(SlotError::BatchKind))
+                );
+                assert_eq!(
+                    owned.install_owned_point_slot(0, Some(first), &mut points, &body, 1, keep),
+                    Err(InstallError::BatchTooLarge)
+                );
+                assert!(points.iter().all(Option::is_some));
+                for sequence in 0..16 {
+                    let slot = sequence * 3;
+                    let id = batch(sequence / 2, 1 + sequence % 2);
+                    let expected = reference
+                        .install_fast_point_slot(slot, Some(id), &ops, MAX_BATCH, keep)
+                        .unwrap();
+                    let actual = owned
+                        .install_owned_point_slot(slot, Some(id), &mut points, &body, MAX_BATCH, keep)
+                        .unwrap();
+                    assert_eq!(actual, expected);
+                    assert_eq!(points.len(), ops.len());
+                    assert!(points.iter().all(Option::is_none));
+                    assert_eq!(snapshot(&reference.application), snapshot(&owned.application));
+                    points.clear();
+                    points.extend(make());
+                    assert_eq!(
+                        owned.install_owned_point_slot(slot + 1, Some(id), &mut points, &body, MAX_BATCH, keep),
+                        Ok(PointInstalled::Replay)
+                    );
+                    assert!(points.iter().all(Option::is_some));
+                    assert_eq!(
+                        reference.install_fast_point_slot(slot + 1, Some(id), &ops, MAX_BATCH, keep),
+                        Ok(PointInstalled::Replay)
+                    );
+                    let mut vacant = Vec::new();
+                    assert_eq!(
+                        owned.install_owned_point_slot(slot + 2, None, &mut vacant, &body, MAX_BATCH, keep),
+                        Ok(PointInstalled::Empty)
+                    );
+                    assert_eq!(
+                        reference.install_fast_point_slot(slot + 2, None, &[], MAX_BATCH, keep),
+                        Ok(PointInstalled::Empty)
+                    );
+                    assert_eq!(owned.next_slot(), reference.next_slot());
+                    assert_eq!(snapshot(&reference.application), snapshot(&owned.application));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn owned_put_transfers_owner_and_delayed_reply_outlives_overwrite() {
+        let limits = Limits {
+            scan_entries: 1,
+            delete_entries: 1,
+            response_bytes: 8192,
+            change_bytes: 16384,
+        };
+        let mut app = OrderedApplication::new(limits);
+        let value = SharedPayload::from_vec(vec![0, 255, 9], 3).unwrap();
+        let weak = value.weak();
+        let mut points = vec![Some(OwnedPoint {
+            key: PointKey::Scalar([0, 0, 0, 7]),
+            action: PointAction::Put(value),
+        })];
+        assert_eq!(weak.strong_count(), 1);
+        app.install_owned_point_slot(0, Some(batch(0, 1)), &mut points, &[], MAX_BATCH, false)
+            .unwrap();
+        assert!(points[0].is_none());
+        assert_eq!(weak.strong_count(), 1);
+        points.clear();
+        points.push(Some(OwnedPoint {
+            key: PointKey::Scalar([0, 0, 0, 7]),
+            action: PointAction::Put(SharedPayload::from_vec(vec![], 0).unwrap()),
+        }));
+        let PointInstalled::Applied { results, .. } = app
+            .install_owned_point_slot(1, Some(batch(1, 1)), &mut points, &[], MAX_BATCH, true)
+            .unwrap()
+        else {
+            panic!("expected overwrite");
+        };
+        assert_eq!(weak.strong_count(), 1);
+        points.clear();
+        points.push(Some(OwnedPoint {
+            key: PointKey::Scalar([0, 0, 0, 7]),
+            action: PointAction::Delete,
+        }));
+        app.install_owned_point_slot(2, Some(batch(2, 1)), &mut points, &[], MAX_BATCH, false)
+            .unwrap();
+        assert_eq!(
+            results[0].as_ref().unwrap().value.as_ref().unwrap().as_slice(),
+            &[0, 255, 9]
+        );
+        drop(results);
+        assert_eq!(weak.strong_count(), 0);
+
+        // A failed operation consumes its temporary owner without changing state.
+        let mut app = OrderedApplication::new(Limits { change_bytes: 0, ..limits });
+        let value = SharedPayload::from_vec(vec![1], 1).unwrap();
+        let weak = value.weak();
+        let mut points = vec![Some(OwnedPoint {
+            key: PointKey::Scalar([0, 0, 0, 7]),
+            action: PointAction::Put(value),
+        })];
+        let before = snapshot(&app.application);
+        let PointInstalled::Applied { results, .. } = app
+            .install_owned_point_slot(0, Some(batch(0, 1)), &mut points, &[], MAX_BATCH, false)
+            .unwrap()
+        else {
+            panic!("expected positioned error");
+        };
+        assert_eq!(results, vec![Err(Error::ChangeLimit)]);
+        assert!(points[0].is_none());
+        assert_eq!(weak.strong_count(), 0);
+        assert_eq!(snapshot(&app.application), before);
     }
 
     #[test]
