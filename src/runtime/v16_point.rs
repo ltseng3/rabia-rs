@@ -4,6 +4,7 @@ use super::v16_profile::{Stages, unix_ns};
 use super::{AppWork, Handoff, Metrics, Origin, ReplyWork, invalid};
 use crate::batch::DecodedBatch;
 use crate::binary::{self, AppliedValue};
+#[cfg(test)]
 use crate::payload::SharedPayload;
 use crate::request::Operation as LegacyOperation;
 use crate::v16_application::{
@@ -93,13 +94,11 @@ impl Normalizer {
                     }
                     let action = match tag {
                         0 => PointAction::Get,
-                        1 => PointAction::Put(
-                            SharedPayload::from_vec(
-                                bytes[value.expect("validated put")].to_vec(),
-                                limits.value_bytes,
-                            )
-                            .expect("validated point value"),
-                        ),
+                        1 => PointAction::put_bytes(
+                            &bytes[value.expect("validated put")],
+                            limits.value_bytes,
+                        )
+                        .expect("validated point value"),
                         2 => PointAction::Delete,
                         _ => unreachable!("validated point tag"),
                     };
@@ -124,10 +123,7 @@ impl Normalizer {
                         LegacyOperation::Get { key } => (key, PointAction::Get),
                         LegacyOperation::Put { key, value } => (
                             key,
-                            PointAction::Put(
-                                SharedPayload::from_vec(value.to_be_bytes().to_vec(), MAX_VALUE)
-                                    .unwrap(),
-                            ),
+                            PointAction::put_bytes(&value.to_be_bytes(), MAX_VALUE).unwrap(),
                         ),
                         LegacyOperation::Delete { key } => (key, PointAction::Delete),
                     };
@@ -180,6 +176,10 @@ pub(super) fn run(
                 match &point.action {
                     PointAction::Get => shape[0] += 1,
                     PointAction::Put(value) => {
+                        shape[1] += 1;
+                        shape[4] += value.as_slice().len() as u64;
+                    }
+                    PointAction::PutInline(value) => {
                         shape[1] += 1;
                         shape[4] += value.as_slice().len() as u64;
                     }

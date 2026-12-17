@@ -123,10 +123,100 @@ pub enum Operation<'a> {
     },
 }
 
+// Application-only representation. Transport SharedPayload and its weak
+// backing-owner accounting are intentionally unchanged.
+pub(crate) const INLINE_VALUE_CAPACITY: usize = 8;
+
+pub(crate) struct InlineValue {
+    bytes: [u8; 8],
+    len: u8,
+}
+
+impl InlineValue {
+    #[verifier::type_invariant]
+    spec fn valid(&self) -> bool {
+        self.len <= INLINE_VALUE_CAPACITY
+    }
+
+    closed spec fn view(&self) -> Seq<u8> {
+        self.bytes@.take(self.len as int)
+    }
+
+    fn new(input: &[u8]) -> (out: Self)
+        requires input@.len() <= INLINE_VALUE_CAPACITY,
+        ensures out.view() == input@,
+    {
+        let mut bytes = [0u8; 8];
+        let mut i = 0usize;
+        while i < input.len()
+            invariant i <= input@.len(), input@.len() <= INLINE_VALUE_CAPACITY,
+                forall|j: int| 0 <= j < i ==> #[trigger] bytes@[j] == input@[j],
+            decreases input.len() - i,
+        {
+            bytes[i] = input[i];
+            i += 1;
+        }
+        proof {
+            assert(bytes@.take(input@.len() as int) =~= input@);
+        }
+        Self { bytes, len: input.len() as u8 }
+    }
+
+    pub(crate) fn as_slice(&self) -> (out: &[u8])
+        ensures out@ == self.view(),
+    {
+        proof { use_type_invariant(self); }
+        vstd::slice::slice_subrange(self.bytes.as_slice(), 0, self.len as usize)
+    }
+
+    fn to_shared(&self) -> (out: SharedPayload)
+        ensures out.view() == self.view(),
+    {
+        proof { use_type_invariant(self); }
+        let bytes = vstd::slice::slice_to_vec(self.as_slice());
+        SharedPayload::from_vec(bytes, INLINE_VALUE_CAPACITY).unwrap()
+    }
+}
+
+enum StoredValue {
+    Inline(InlineValue),
+    Heap(SharedPayload),
+}
+
+impl StoredValue {
+    spec fn view(&self) -> Seq<u8> {
+        match self {
+            Self::Inline(value) => value.view(),
+            Self::Heap(value) => value.view(),
+        }
+    }
+
+    fn as_slice(&self) -> (out: &[u8])
+        ensures out@ == self.view(),
+    {
+        match self {
+            Self::Inline(value) => value.as_slice(),
+            Self::Heap(value) => value.as_slice(),
+        }
+    }
+
+    // Existing full Entry and point reply interfaces remain shared owners.
+    // Inline bytes are copied only when an actual response/image needs them.
+    fn share(&self) -> (out: SharedPayload)
+        ensures out.view() == self.view(),
+    {
+        match self {
+            Self::Inline(value) => value.to_shared(),
+            Self::Heap(value) => value.share(),
+        }
+    }
+}
+
 // Private ownership choice for Put; neither representation changes bytes.
 enum PutInput<'a> {
     Borrowed(&'a SharedPayload),
     Owned(SharedPayload),
+    Inline(InlineValue),
 }
 
 impl PutInput<'_> {
@@ -134,6 +224,7 @@ impl PutInput<'_> {
         match self {
             Self::Borrowed(value) => value.view(),
             Self::Owned(value) => value.view(),
+            Self::Inline(value) => value.view(),
         }
     }
 
@@ -143,15 +234,17 @@ impl PutInput<'_> {
         match self {
             Self::Borrowed(value) => value.as_slice(),
             Self::Owned(value) => value.as_slice(),
+            Self::Inline(value) => value.as_slice(),
         }
     }
 
-    fn into_owned(self) -> (out: SharedPayload)
+    fn into_owned(self) -> (out: StoredValue)
         ensures out.view() == self.view(),
     {
         match self {
-            Self::Borrowed(value) => value.share(),
-            Self::Owned(value) => value,
+            Self::Borrowed(value) => StoredValue::Heap(value.share()),
+            Self::Owned(value) => StoredValue::Heap(value),
+            Self::Inline(value) => StoredValue::Inline(value),
         }
     }
 }
@@ -192,7 +285,38 @@ impl PointKey {
 pub(crate) enum PointAction {
     Get,
     Put(SharedPayload),
+    PutInline(InlineValue),
     Delete,
+}
+
+impl PointAction {
+    pub(crate) closed spec fn put_view(&self) -> Option<Seq<u8>> {
+        match self {
+            Self::Put(value) => Some(value.view()),
+            Self::PutInline(value) => Some(value.view()),
+            _ => None,
+        }
+    }
+
+    // The bound remains the caller's negotiated value-byte limit, not
+    // the physical inline capacity. A large value uses an independent owner.
+    pub(crate) fn put_bytes(bytes: &[u8], limit: usize) -> (out: Option<Self>)
+        ensures match out {
+            None => bytes@.len() > limit,
+            Some(action) => bytes@.len() <= limit
+                && action.put_view() == Some(bytes@)
+                && (action is PutInline) == (bytes@.len() <= INLINE_VALUE_CAPACITY),
+        },
+    {
+        if bytes.len() > limit { return None; }
+        if bytes.len() <= INLINE_VALUE_CAPACITY {
+            Some(Self::PutInline(InlineValue::new(bytes)))
+        } else {
+            Some(Self::Put(SharedPayload::from_vec(
+                vstd::slice::slice_to_vec(bytes), limit,
+            ).unwrap()))
+        }
+    }
 }
 
 pub(crate) struct OwnedPoint {
@@ -242,7 +366,7 @@ pub struct Applied {
 }
 
 struct Stored {
-    value: SharedPayload,
+    value: StoredValue,
     create_revision: i64,
     mod_revision: i64,
     version: i64,
@@ -823,6 +947,8 @@ spec fn point_matches(point: OwnedPoint, body: Seq<u8>, operation: Operation<'_>
         }) => k@ == key,
         (PointAction::Put(value), Operation::Put { key: k, value: v, prev_kv: true }) =>
             k@ == key && v.view() == value.view(),
+        (PointAction::PutInline(value), Operation::Put { key: k, value: v, prev_kv: true }) =>
+            k@ == key && v.view() == value.view(),
         (PointAction::Delete, Operation::DeleteRange { span: Span::Exact(k), prev_kv: true }) =>
             k@ == key,
         _ => false,
@@ -839,8 +965,23 @@ pub(crate) closed spec fn valid_owned_points(points: Seq<Option<OwnedPoint>>, bo
 spec fn owned_point_step(before: &Application, after: &Application, point: OwnedPoint,
     body: Seq<u8>, result: Result<PointResult, Error>, keep_value: bool) -> bool
 {
-    exists|op: Operation<'_>| #[trigger] point_matches(point, body, op)
-        && fast_point_step(before, after, &op, result, keep_value)
+    match point.action {
+        // No fictitious heap owner is needed as an existential witness for
+        // inline bytes. State and result are pinned independently, and
+        // agree with every matching full application outcome.
+        PointAction::PutInline(value) => {
+            let key = point.key.bytes(body);
+            &&& before.policy() == after.policy()
+            &&& after.model() == put_point_model(before, key, value.view(), true)
+            &&& compact_view(result) == put_point_view(before, key, value.view(), true, keep_value)
+            &&& forall|op: Operation<'_>, full: Result<Applied, Error>|
+                #[trigger] point_matches(point, body, op)
+                && #[trigger] application_step(before, after, &op, full) ==>
+                    full_point_view(full, keep_value) == compact_view(result)
+        },
+        _ => exists|op: Operation<'_>| #[trigger] point_matches(point, body, op)
+            && fast_point_step(before, after, &op, result, keep_value),
+    }
 }
 
 spec fn owned_point_steps(points: Seq<Option<OwnedPoint>>, body: Seq<u8>,
@@ -879,6 +1020,26 @@ impl Application {
                 let result = self.execute_fast_point(&op, keep_value);
                 proof {
                     assert(point_matches(original, body@, op));
+                    assert(owned_point_step(old(self), self, original, body@, result, keep_value));
+                }
+                result
+            },
+            PointAction::PutInline(value) => {
+                let ghost bytes = value.view();
+                let result = self.put_point_input(key, PutInput::Inline(value), true, keep_value);
+                proof {
+                    assert forall|op: Operation<'_>, full: Result<Applied, Error>|
+                        #[trigger] point_matches(original, body@, op)
+                        && #[trigger] application_step(old(self), self, &op, full) implies
+                        full_point_view(full, keep_value) == compact_view(result) by {
+                        match op {
+                            Operation::Put { key: k, value: v, prev_kv } => {
+                                assert(k@ == key@ && v.view() == bytes && prev_kv);
+                                put_point_agrees_with_full(old(self), self, k, v, prev_kv, keep_value, full);
+                            },
+                            _ => { assert(false); },
+                        }
+                    };
                     assert(owned_point_step(old(self), self, original, body@, result, keep_value));
                 }
                 result
