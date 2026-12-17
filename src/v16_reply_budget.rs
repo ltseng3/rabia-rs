@@ -15,7 +15,7 @@
 
 use crate::batch::BatchId;
 use crate::v16_application::{Applied, Change, Entry, Error, InstallError, Installed, Limits};
-use crate::v16_application::{Operation, OrderedApplication, ReplyForm, ReplyShape, Response, reply_form, reply_shape};
+use crate::v16_application::{Operation, OrderedApplication, ReplyForm, ReplyShape, Response, logical_reply_bound, reply_form};
 use crate::payload::SharedPayload;
 use crate::v16_policy::Policy;
 use crate::v16_wire::{CommandBatch, WireError};
@@ -229,34 +229,16 @@ impl PositionCharge {
     fn new(policy: Policy, form: ReplyForm) -> Option<Self> {
         let limits = policy.application();
         let fields = policy.commands();
-        let mut shape = reply_shape(form, limits);
-        // Every logical image costs at least its 24 metadata bytes.
-        shape.responses = shape.responses.min(limits.response_bytes / 24);
-        shape.images = shape.images.min(limits.change_bytes / 24);
-        // Put has one change even though it can have two images; zero
-        // budget still reserves a change item conservatively.
-        if shape.fixed == 29 {
-            shape.changes = shape.changes.min(shape.images);
-            shape.scratch_entries = shape.scratch_entries.min(shape.images);
-            shape.responses = shape.responses.min(shape.changes);
-        }
+        let logical = logical_reply_bound(form, limits, fields.key_bytes, fields.value_bytes)?;
+        let shape = logical.shape;
+        let response_bytes = logical.response_bytes;
+        let change_bytes = logical.change_bytes;
+        let frame_bytes = logical.frame_bytes;
         let response_capacity = if shape.fixed == 18 { 0 } else {
             item_capacity(shape.responses)?
         };
         let change_capacity = item_capacity(shape.changes)?;
         let backing = fields.key_bytes.checked_add(fields.value_bytes)?;
-        let full_image = backing.checked_add(24)?;
-        let response_image = if shape.keys_only {
-            fields.key_bytes.checked_add(24)?
-        } else {
-            full_image
-        };
-        // Overflow is conservative rejection, never a truncated reservation.
-        let response_bytes = shape.responses.checked_mul(response_image)?.min(limits.response_bytes);
-        let change_bytes = shape.images.checked_mul(full_image)?.min(limits.change_bytes);
-        let frame_bytes = shape.fixed.checked_add(response_bytes)?
-            .checked_add(shape.responses.checked_mul(if shape.keys_only { 5 } else { 9 })?)?;
-        u32::try_from(frame_bytes - 4).ok()?;
 
         // Charge backing separately from logical images. Two machine words
         // per Arc header plus Payload and fixed key/value owner records are

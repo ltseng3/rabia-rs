@@ -2210,6 +2210,74 @@ pub(crate) fn reply_shape(form: ReplyForm, limits: Limits) -> (out: ReplyShape)
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct LogicalReplyBound {
+    pub(crate) shape: ReplyShape,
+    pub(crate) response_bytes: usize,
+    pub(crate) change_bytes: usize,
+    pub(crate) frame_bytes: usize,
+}
+
+spec fn clipped_shape(form: ReplyForm, limits: Limits) -> ReplyShape {
+    let s = shape_of(form, limits);
+    let responses = min_count(s.responses as nat, (limits.response_bytes / 24) as nat);
+    let images = min_count(s.images as nat, (limits.change_bytes / 24) as nat);
+    let changes = if form is DeleteRange { min_count(s.changes as nat, images) } else { s.changes as nat };
+    ReplyShape {
+        responses: (if form is DeleteRange { min_count(responses, changes) } else { responses }) as usize,
+        changes: changes as usize, images: images as usize,
+        scratch_entries: (if form is DeleteRange { min_count(s.scratch_entries as nat, images) } else { s.scratch_entries as nat }) as usize,
+        fixed: s.fixed, keys_only: s.keys_only,
+    }
+}
+
+spec fn response_bound(shape: ReplyShape, limits: Limits, key_max: nat, value_max: nat) -> nat {
+    min_count(limits.response_bytes as nat, shape.responses as nat *
+        (key_max + if shape.keys_only { 24nat } else { value_max + 24 }))
+}
+
+spec fn change_bound(shape: ReplyShape, limits: Limits, key_max: nat, value_max: nat) -> nat {
+    min_count(limits.change_bytes as nat, shape.images as nat * (key_max + value_max + 24))
+}
+
+pub(crate) closed spec fn logical_bound_matches(bound: LogicalReplyBound, form: ReplyForm, limits: Limits,
+    key_max: usize, value_max: usize) -> bool
+{
+    let shape = clipped_shape(form, limits);
+    &&& bound.shape == shape
+    &&& bound.response_bytes as nat == response_bound(shape, limits, key_max as nat, value_max as nat)
+    &&& bound.change_bytes as nat == change_bound(shape, limits, key_max as nat, value_max as nat)
+    &&& bound.frame_bytes as nat == shape.fixed as nat + bound.response_bytes as nat
+        + shape.responses as nat * if shape.keys_only { 5nat } else { 9nat }
+    &&& bound.frame_bytes >= 4 && bound.frame_bytes as int - 4 <= u32::MAX
+}
+
+/// State-independent logical and encoded charge. Unrepresentable local
+/// arithmetic conservatively refuses admission; no ordered result changes.
+pub(crate) fn logical_reply_bound(form: ReplyForm, limits: Limits, key_max: usize, value_max: usize)
+    -> (out: Option<LogicalReplyBound>)
+    ensures out.is_some() ==> logical_bound_matches(out.unwrap(), form, limits, key_max, value_max),
+{
+    let mut shape = reply_shape(form, limits);
+    shape.responses = min_reply_count(shape.responses, limits.response_bytes / 24);
+    shape.images = min_reply_count(shape.images, limits.change_bytes / 24);
+    if matches!(form, ReplyForm::DeleteRange { .. }) {
+        shape.changes = min_reply_count(shape.changes, shape.images);
+        shape.scratch_entries = min_reply_count(shape.scratch_entries, shape.images);
+        shape.responses = min_reply_count(shape.responses, shape.changes);
+    }
+    assert(shape == clipped_shape(form, limits));
+    let full_image = key_max.checked_add(value_max)?.checked_add(24)?;
+    let response_image = if shape.keys_only { key_max.checked_add(24)? } else { full_image };
+    let response_bytes = min_reply_count(shape.responses.checked_mul(response_image)?, limits.response_bytes);
+    let change_bytes = min_reply_count(shape.images.checked_mul(full_image)?, limits.change_bytes);
+    let frame_bytes = shape.fixed.checked_add(response_bytes)?
+        .checked_add(shape.responses.checked_mul(if shape.keys_only { 5 } else { 9 })?)?;
+    assert(frame_bytes >= 4);
+    if frame_bytes - 4 > u32::MAX as usize { return None; }
+    Some(LogicalReplyBound { shape, response_bytes, change_bytes, frame_bytes })
+}
+
 // Logical field-size invariant for a future canonical application owner.
 // Its initial case follows from Application::new. It is preserved only by
 // steps whose Put fields have been checked against the same negotiated maxima.
