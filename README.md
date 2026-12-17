@@ -5917,3 +5917,5 @@ and exact formatting. Rust 50151046156 also recorded a private TCP fixture
 startup/router-stop failure unrelated to cursor activation (the cursor
 is not used by runtime); retain the failure evidence and re-run all gates,
 not just the new unit test. The pinned etcd differential oracle passed.
+
+Cursor follow-up `b964c75` passed Rust CI 50151663486 but Verus rejected the nested `Ghost(seq![...])` expression (run 50151663317, evidence 17161990558, source line 1000). Bind trace and outcomes as explicit ghost locals first. This is a syntax-level proof repair, not a proof acceptance or a change to runtime semantics. Re-run all gates; the cursor remains disconnected until acceptance.

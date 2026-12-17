@@ -994,11 +994,13 @@ impl CanonicalOrder {
                     assert(batch_steps(operations@.take(0), Seq::<Result<Applied, Error>>::empty(),
                         seq![before.inner.application]));
                 }
+                let ghost trace = seq![before.inner.application];
+                let ghost outcomes = Seq::<Result<Applied, Error>>::empty();
                 OriginStart::Ready(OriginCursor {
                     owner: self, operations, slot, batch, offset: 0,
                     before: Ghost(before),
-                    trace: Ghost(seq![before.inner.application]),
-                    outcomes: Ghost(Seq::empty()),
+                    trace: Ghost(trace),
+                    outcomes: Ghost(outcomes),
                 })
             },
         }
