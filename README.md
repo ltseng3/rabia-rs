@@ -5053,3 +5053,108 @@ release, lint, regression and full mutation checks must be green
 before treating this exact executable as accepted. README-only
 follow-ups do not change this executable. No multi-host execution
 or physical-resource acceptance is implied by these CI results.
+
+### V16b.4a — exact CI and CloudLab correctness qualification (2026-12-17)
+
+Qualified for finite private-fixture correctness experiments, not
+production canonical activation or physical-resource acceptance.
+Exact executable 904540059832baae085cfd7ffca99f8961c01831.
+Rust workflow 50095724098 and formal workflow 50095724017 both
+passed. Raw Rust job 154453830302: 136 library tests passed, zero
+failed, two ignored in each debug/release profile; both canonical
+3/5-replica TCP scenarios and writer lifetime tests passed in both.
+89 Python harness tests, existing TCP smoke, fmt/Clippy and pinned
+etcd oracle passed. Raw Verus job 154453830208: 186 verified,
+0 errors, source closure, 126 distinct REJECTED (proof error)
+mutations and no unexpected acceptance. Coq and SMT passed.
+Evidence artifact:
+https://github.com/ltseng3/rabia-rs/actions/runs/50095724017/artifacts/17137047591
+SHA256 de3a5b1b2a2aa1d4f75629ba30c8b98ad9b57923df940006f0545ed8c5996c74.
+
+Owner-provided CloudLab A archive v16b4a-20261217T161112Z.tar.gz,
+SHA256 e42ed5f33a6e4e97fa1796756f31754840be312bc6e1c4b56af1b4f005939409.
+Independent process / loopback TCP smoke results (not physical
+network throughput):
+
+| Replicas | Lanes | Groups | Confirmed frames | Final revision |
+|---:|---:|---:|---:|---:|
+| 3 | 1 | 14 | 156 | 138 |
+| 3 | 4 | 14 | 156 | 138 |
+| 5 | 4 | 16 | 160 | 138 |
+| 5 | 16 | 16 | 160 | 138 |
+| 3 (one crash-stopped) | 1 | 13 | 154 | 138 |
+
+All five PASS; 786 confirmed frames. The initial multi-host
+deployment archive v16b4b-20261217T162306Z.tar.gz contained
+successful build/deployment but no workload, replica logs or PASS.
+Do not count it as a test. Likely controller stdin consumption by
+SSH in a heredoc. Retry used regular script file, ssh -n, fresh
+cluster ID/ports, exact executable checksums, process-specific
+cleanup/watchdog and explicit JSON PASS validation, not exit code
+alone. /absolute/cluster.conf in the earlier instructions denotes
+a placeholder; generate and distribute an actual config first.
+
+Owner-provided physical B archive v16b4b-retry-20261217T163201Z.tar.gz,
+SHA256 a74aa9bf2ff411a686338c24ce9b5f4c082ac55f95b555bea94f9e92f85789df.
+Audited raw logs, revision, preflight, config, readiness, route
+and client/status files. Three distinct physical replicas on
+10.10.1.1/2/3, controller source 10.10.1.5, private Ethernet
+interfaces, peer/client ports 19370/19371, four lanes/four
+workers, majority mode, 64 MiB reply budget, identity sampling
+every event. Same binary SHA256
+73ae9720d23ffcaee15e823abaa20006ccc3c361abc9c60257bc1f72dad1417d
+checked successfully on all hosts. Client PASS, 14 groups,
+156 confirmed frames, final revision 138, pressure=true,
+crash_one=false, client-pass=1, experiment.exit=0.
+This makes six successful CloudLab smoke runs and 942 confirmed
+frames total. Only B exercised separate physical machines.
+
+All three last per-lane identity snapshots agree: lane 0/1/2/3
+known and installed=3/4/4/2 respectively, uninstalled=0,
+peak_uninstalled=1 each, no terminal/conflict/capacity failures.
+Each replica logged 230 sampled validations, 104 lookups;
+cumulative validation ns 309944/292467/296354 (replicas 0/1/2).
+These are tiny cumulative smoke samples, not throughput/latency
+benchmarks. No fatal/panic/error lines found. Replica 0 has no
+aggregate rabia_stats snapshot (sampling/cleanup boundary);
+do not infer its aggregate counters from other replicas.
+
+| Last aggregate counter | Replica 1 | Replica 2 |
+|---|---:|---:|
+| Installed/applied/merged slots | 31 | 31 |
+| Nonempty / empty | 13 / 18 | 13 / 18 |
+| Executed operations | 157 | 157 |
+| Local fast / slow | 31 / 0 | 31 / 0 |
+| Peak / final merge buffer | 4 / 0 | 4 / 0 |
+| Out-of-order arrivals | 13 | 14 |
+| Admitted / rejected ops | 141 / 128 | 10 / 0 |
+| Submitted batches | 6 | 5 |
+| Replay / outbound drops | 0 / 0 | 0 / 0 |
+| Live admission / outbound bytes | 0 / 0 | 0 / 0 |
+| Retained client charged B | 4733 | 1128 |
+| Retained peer charged B | 4445 | 4445 |
+| Catchup requests / decisions / pages | 21 / 0 / 0 | 21 / 31 / 4 |
+
+157 executed includes the unconfirmed second response in the
+deliberately disconnected group. Do not sum replicated execution
+counts. Catchup counters show traffic, not a controlled recovery
+qualification or proof of installed learned decisions (learned=0).
+13 successful writer group diagnostics across all origins:
+replica 0: 2 groups/300 B/2 calls; replica 1: 6/2960 B/6;
+replica 2: 5/428 B/5. Total 3688 framed result bytes, 13
+successful write_vectored invocations (one per group including
+2304 B 128-op result). These exclude refusal writes and do not
+prove client delivery of all frames or kernel syscall counts.
+Retained-body counters are modeled charges, not physical heap.
+No reply-budget occupancy, allocation count, RSS, sustained
+throughput, application latency or encoding CPU measurements.
+
+Next: complete bounded physical allocation and broad reusable
+scratch/current-state ownership gates in parallel with an
+instrumented, bounded Rust canonical workload generator and
+safe multi-host controller. Start with matched three-replica
+point/mixed baselines and small concurrency/group-size sweep,
+then broad/keys/count-only shapes and five replicas. Preserve
+independent state/ingress/history/delivery charges and exact
+semantics; no production activation or performance acceptance
+from these finite smoke results. README-only evidence update.
