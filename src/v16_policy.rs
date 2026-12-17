@@ -1,7 +1,9 @@
 //! Deterministic V16 policy to compare across peers before enabling a backend.
-use crate::v16_application::Limits;
-use crate::v16_wire::{CommandLimits, WireError, reply_max_bytes, validate_command};
-use crate::{MAX_BATCH, binary};
+use crate::batch::BatchId;
+use crate::payload::SharedPayload;
+use crate::v16_application::{CanonicalInstallError, CanonicalOrder, Discarded, Limits, Operation, Span};
+use crate::v16_wire::{CommandBatch, CommandLimits, WireError, reply_max_bytes, validate_command};
+use crate::{MAX_BATCH, Slot, binary};
 
 const POLICY_MAGIC: [u8; 4] = *b"RV16";
 const POLICY_FIELDS: usize = 8;
@@ -151,9 +153,239 @@ impl Policy {
     }
 }
 
+/// Result of an already-decided batch with no local reply recipient.
+#[derive(Debug, Eq, PartialEq)]
+pub enum NonOriginInstall {
+    Empty,
+    Replay,
+    Applied(BatchId),
+}
+
+#[derive(Debug, Eq, PartialEq)]
+enum CanonicalBoundaryError {
+    PolicyMismatch,
+    BodyKind,
+    Wire(WireError),
+    Install(CanonicalInstallError),
+}
+
+/// Inactive canonical non-origin integration boundary. The caller owns
+/// the independently bounded ingress body and must establish genuine
+/// decision provenance, immutable identity and absence of local recipients.
+/// This owner never acquires or waits on a reply budget.
+pub struct CanonicalNonOrigin {
+    policy: Policy,
+    order: CanonicalOrder,
+}
+
+impl CanonicalNonOrigin {
+    pub fn new(policy: Policy) -> Option<Self> {
+        if !policy.is_canonical() {
+            return None;
+        }
+        let fields = policy.commands();
+        Some(Self {
+            policy,
+            order: CanonicalOrder::new(
+                policy.application(),
+                fields.key_bytes,
+                fields.value_bytes,
+                fields.operations,
+            ),
+        })
+    }
+
+    pub fn next_slot(&self) -> Slot {
+        Slot(self.order.next_slot())
+    }
+
+    pub fn revision(&self) -> i64 {
+        self.order.revision()
+    }
+
+    /// Post-decision boundary faults are not deterministic application
+    /// errors. Terminate the replica process without retry or unwinding.
+    /// Ordinary Range/Put/Delete errors are executed and discarded normally.
+    pub fn install_decided(
+        &mut self,
+        slot: Slot,
+        batch: Option<BatchId>,
+        body: Option<SharedPayload>,
+        peer_descriptor: &[u8],
+    ) -> NonOriginInstall {
+        match self.try_install(slot, batch, body, peer_descriptor) {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                eprintln!("fatal canonical non-origin install at slot {}: {error:?}", slot.0);
+                std::process::exit(70);
+            }
+        }
+    }
+
+    fn try_install(
+        &mut self,
+        slot: Slot,
+        batch: Option<BatchId>,
+        body: Option<SharedPayload>,
+        peer_descriptor: &[u8],
+    ) -> Result<NonOriginInstall, CanonicalBoundaryError> {
+        if !self.policy.accepts_peer(peer_descriptor) {
+            return Err(CanonicalBoundaryError::PolicyMismatch);
+        }
+        if batch.is_some() != body.is_some() {
+            return Err(CanonicalBoundaryError::BodyKind);
+        }
+        let outcome = if let Some(body) = body {
+            let command = CommandBatch::decode(body, self.policy.commands())
+                .map_err(CanonicalBoundaryError::Wire)?;
+            let count = command.operations().len();
+            // MAX_BATCH is checked by the shared canonical parser. Borrow
+            // keys/values from the immutable decoded command. No heap
+            // operation descriptor array or origin reservation is needed.
+            let mut operations: [Operation<'_>; MAX_BATCH] =
+                std::array::from_fn(|_| Operation::Range {
+                    span: Span::Exact(b""),
+                    limit: 0,
+                    keys_only: false,
+                    count_only: true,
+                });
+            for (target, operation) in operations.iter_mut().zip(command.operations()) {
+                *target = operation;
+            }
+            self.order
+                .install_discard(slot.0, batch, &operations[..count])
+        } else {
+            self.order.install_discard(slot.0, None, &[])
+        }
+        .map_err(CanonicalBoundaryError::Install)?;
+        Ok(match outcome {
+            Discarded::Empty => NonOriginInstall::Empty,
+            Discarded::Replay => NonOriginInstall::Replay,
+            Discarded::Applied(id) => NonOriginInstall::Applied(id),
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn canonical_policy() -> Policy {
+        Policy::new(
+            Limits {
+                scan_entries: 8,
+                delete_entries: 1,
+                response_bytes: 4096,
+                change_bytes: 4096,
+            },
+            CommandLimits {
+                batch_bytes: 4096,
+                operations: MAX_BATCH,
+                key_bytes: 4,
+                value_bytes: 32,
+            },
+        )
+        .unwrap()
+    }
+
+    fn id() -> BatchId {
+        BatchId::new(
+            crate::PeerId(0),
+            crate::kv::RequestId {
+                client: 1,
+                sequence: 0,
+            },
+            1,
+        )
+    }
+
+    #[test]
+    fn non_origin_policy_boundary_validates_and_executes_without_reply_credit() {
+        let policy = canonical_policy();
+        let mut owner = CanonicalNonOrigin::new(policy).unwrap();
+        let value = SharedPayload::from_vec(vec![1; 32], 32).unwrap();
+        let ops = [
+            Operation::Put {
+                key: b"a",
+                value: &value,
+                prev_kv: false,
+            },
+            Operation::Put {
+                key: b"b",
+                value: &value,
+                prev_kv: false,
+            },
+            // Deterministically fails DeleteLimit; not a local fatal error.
+            Operation::DeleteRange {
+                span: Span::From(b"a"),
+                prev_kv: true,
+            },
+        ];
+        let command = CommandBatch::encode(&ops, policy.commands()).unwrap();
+        let body = || Some(command.payload().share());
+        assert_eq!(
+            owner.try_install(Slot(0), Some(id()), body(), b"wrong"),
+            Err(CanonicalBoundaryError::PolicyMismatch)
+        );
+        assert_eq!(
+            owner.try_install(Slot(0), None, body(), policy.peer_descriptor()),
+            Err(CanonicalBoundaryError::BodyKind)
+        );
+        let malformed = SharedPayload::from_vec(vec![0], 1).unwrap();
+        assert!(matches!(
+            owner.try_install(
+                Slot(0),
+                Some(id()),
+                Some(malformed),
+                policy.peer_descriptor()
+            ),
+            Err(CanonicalBoundaryError::Wire(_))
+        ));
+        assert!(matches!(
+            owner.try_install(Slot(1), Some(id()), body(), policy.peer_descriptor()),
+            Err(CanonicalBoundaryError::Install(_))
+        ));
+        assert_eq!(owner.next_slot(), Slot(0));
+        assert_eq!(owner.revision(), 1);
+        assert_eq!(
+            owner.install_decided(Slot(0), None, None, policy.peer_descriptor()),
+            NonOriginInstall::Empty
+        );
+        assert_eq!(
+            owner.install_decided(Slot(1), Some(id()), body(), policy.peer_descriptor()),
+            NonOriginInstall::Applied(id())
+        );
+        assert_eq!(owner.revision(), 3);
+        assert_eq!(
+            owner.install_decided(Slot(2), Some(id()), body(), policy.peer_descriptor()),
+            NonOriginInstall::Replay
+        );
+        assert_eq!(owner.next_slot(), Slot(3));
+        assert_eq!(owner.revision(), 3);
+    }
+
+    #[test]
+    fn non_origin_fatal_boundary_exits_process() {
+        const CHILD: &str = "RABIA_CANONICAL_FATAL_TEST_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            let mut owner = CanonicalNonOrigin::new(canonical_policy()).unwrap();
+            owner.install_decided(Slot(0), None, None, b"wrong");
+            panic!("fatal boundary returned");
+        }
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "v16_policy::tests::non_origin_fatal_boundary_exits_process",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        assert_eq!(result.status.code(), Some(70));
+        assert!(
+            String::from_utf8_lossy(&result.stderr).contains("PolicyMismatch")
+        );
+    }
 
     #[test]
     fn policy_pins_deterministic_limits_without_defaults() {

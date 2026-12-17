@@ -4728,3 +4728,64 @@ step_fields_bounded and assert the matching bounded Put premise.
 No changed theorem premise or trust, and keep the induction mutant
 anchored to the actual call. Candidate still requires exact-source
 qualification and full mutation evidence.
+
+### V16b.3b.4b — policy-pinned canonical non-origin owner and fail-stop boundary
+
+The corrected logical induction candidate 5f9415ff5c0322e2ab5c6c629bc0c5fe691da1c7
+passed the positive reviewed-index proof and entire Rust workflow
+50082021927 at initial inspection; formal mutations still running.
+The preceding ec994d7 non-origin checkpoint passed 173 verified,
+zero errors, source closure, all 122 proof mutations, and both CI
+workflows. Artifact 17128542812 (SHA256
+15ff4402697391fce17f601c2406ef546ff00328cbf68b902d143ff8cb4f892f).
+The standalone bounded-growth 6ab3297 checkpoint passed 169 verified,
+zero errors and all 120 proof mutations (artifact 17128004602,
+SHA256 0aaaa5e9bffeec32d768836019faf3724fd5cdb59cee1cef41f13b67d9cc020d).
+
+This follow-up moves the logical field induction to an actual local
+canonical non-origin boundary, without network activation. Inside
+the existing audited verus! block, CanonicalOrder encapsulates
+OrderedApplication and immutable key/value/count maxima. Its new
+constructor proves the field invariant from the empty state; its
+only mutating entry install_discard rechecks actual Put operand
+lengths with verified put_batch_fields_fit, invokes the existing
+discard installer and proves the invariant again. Its verified
+prestate premise is supplied by construction/previous mutation of
+this private owner; no arbitrary prestate/recovery constructor.
+One new proof mutation skips the value-size check (124 total).
+Existing full installer proof unchanged, but full origin adapter
+and actual router composition still open.
+
+src/v16_policy.rs adds CanonicalNonOrigin, an ordinary Rust adapter
+with exact immutable canonical Policy. It compares the provided
+peer descriptor byte-for-byte, checks slot/body kind, decodes the
+same immutable command body with checked allocation and pinned
+CommandLimits, collects actual borrowed operations in a bounded
+MAX_BATCH stack array, and calls CanonicalOrder. No origin reply
+credit, no heap operation descriptor array, no credit wait. Caller
+must still establish genuine decision provenance, exact BatchId/body
+binding, authentic negotiated descriptor, independent ingress credit
+and no local recipients; no end-to-end theorem. Empty/replay/new
+outcomes preserved. Existing deterministic application errors are
+executed and discarded as normal, not fatal.
+
+After order, unexpected local boundary error logs slot and reason
+and exits the replica process with status 70, without unwinding
+or reapplying an operation. This is fail-stop as approved, not
+a new replicated error/recovery policy. Infallible allocator OOM
+may abort independently. CanonicalNonOrigin is not wired into
+network serving. Test checks actual Put bounds without slot
+consumption, policy mismatch, malformed/kind/out-of-order refusal,
+empty/new/replay and deterministic DeleteLimit. Child-process
+test observes real fatal process exit on policy mismatch (no
+core dump or panic catch). Exact CI and 124 proof controls required.
+
+Cost: duplicate logical Put length check is intentional to close
+the verifier caller premise independently of parser refinement;
+bounded stack normalization costs up to MAX_BATCH*sizeof(Operation)
+per active owner call; raw decoder and per-op materialization still
+allocate independently. No throughput prediction. This closes the
+local logical empty-state/checked-step composition for this
+non-origin route, not parser refinement, recovery, actual physical
+workspace reuse, cross-domain backing or origin delivery. These
+remain pre-activation gates.

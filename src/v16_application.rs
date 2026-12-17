@@ -766,6 +766,93 @@ impl OrderedApplication {
     }
 }
 
+// Encapsulate the empty-state induction and immutable negotiated maxima
+// in the owner used by the canonical non-origin adapter. No snapshot
+// or arbitrary Application constructor is exposed.
+pub(crate) struct CanonicalOrder {
+    inner: OrderedApplication,
+    key_max: usize,
+    value_max: usize,
+    max_batch: usize,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum CanonicalInstallError {
+    InputBounds,
+    Install(InstallError),
+}
+
+impl CanonicalOrder {
+    pub(crate) closed spec fn valid(&self) -> bool {
+        fields_bounded(&self.inner.application, self.key_max, self.value_max)
+    }
+
+    pub(crate) fn new(limits: Limits, key_max: usize, value_max: usize, max_batch: usize)
+        -> (out: Self)
+        ensures out.valid(),
+    {
+        let inner = OrderedApplication::new(limits);
+        proof { initial_fields_bounded(&inner.application, key_max, value_max); }
+        Self { inner, key_max, value_max, max_batch }
+    }
+
+    pub(crate) fn revision(&self) -> i64 {
+        self.inner.revision()
+    }
+
+    pub(crate) fn next_slot(&self) -> u64 {
+        self.inner.order.next()
+    }
+
+    // The prestate premise is established by new and every mutation of
+    // this private owner. Recheck the actual executable Put operands,
+    // even though the raw decoder has already validated their lengths.
+    pub(crate) fn install_discard(&mut self, slot: u64, batch: Option<BatchId>,
+        operations: &[Operation<'_>]) -> (out: Result<Discarded, CanonicalInstallError>)
+        requires old(self).valid(),
+        ensures final(self).valid(),
+    {
+        if !put_batch_fields_fit(operations, self.key_max, self.value_max) {
+            return Err(CanonicalInstallError::InputBounds);
+        }
+        let ghost before = self.inner.application;
+        let result = self.inner.install_discard_slot(slot, batch, operations, self.max_batch);
+        proof {
+            assert(preserves_batch_fields(&before, &self.inner.application, operations@));
+            assert(fields_bounded(&before, self.key_max, self.value_max));
+            assert(input_fields_bounded(operations@, self.key_max, self.value_max));
+            assert(fields_bounded(&self.inner.application, self.key_max, self.value_max));
+        }
+        match result {
+            Ok(value) => Ok(value),
+            Err(error) => Err(CanonicalInstallError::Install(error)),
+        }
+    }
+}
+
+fn put_batch_fields_fit(operations: &[Operation<'_>], key_max: usize, value_max: usize)
+    -> (out: bool)
+    ensures out == input_fields_bounded(operations@, key_max, value_max),
+{
+    let mut i = 0;
+    while i < operations.len()
+        invariant i <= operations.len(),
+            forall|j: int| 0 <= j < i ==>
+                #[trigger] put_fields_bounded(&operations@[j], key_max, value_max),
+        decreases operations.len() - i,
+    {
+        if let Operation::Put { key, value, .. } = &operations[i] {
+            if key.len() > key_max || value.as_slice().len() > value_max {
+                assert(!put_fields_bounded(&operations@[i as int], key_max, value_max));
+                return false;
+            }
+        }
+        assert(put_fields_bounded(&operations@[i as int], key_max, value_max));
+        i += 1;
+    }
+    true
+}
+
 // Closed for the same reason as point_installation: private application
 // and order fields must not appear directly in a crate-visible contract.
 pub(crate) closed spec fn discard_installation(
@@ -3795,6 +3882,43 @@ mod tests {
             assert_eq!(requested, maximum);
             assert!(entries.iter().all(|e| e == &entry));
         }
+    }
+
+    #[test]
+    fn canonical_order_checks_actual_put_fields_before_consuming_slot() {
+        let mut owner = CanonicalOrder::new(LIMITS, 1, 8, MAX_BATCH);
+        let value = SharedPayload::from_vec(vec![7; 9], 9).unwrap();
+        let small = SharedPayload::from_vec(vec![7; 8], 8).unwrap();
+        let id = batch(1, 1);
+        for (key, payload) in [(&b"ab"[..], &small), (&b"a"[..], &value)] {
+            let ops = [Operation::Put {
+                key,
+                value: payload,
+                prev_kv: false,
+            }];
+            assert_eq!(
+                owner.install_discard(0, Some(id), &ops),
+                Err(CanonicalInstallError::InputBounds)
+            );
+            assert_eq!(owner.next_slot(), 0);
+            assert_eq!(owner.revision(), 1);
+        }
+        let ops = [Operation::Put {
+            key: b"a",
+            value: &small,
+            prev_kv: false,
+        }];
+        assert_eq!(
+            owner.install_discard(0, Some(id), &ops),
+            Ok(Discarded::Applied(id))
+        );
+        assert_eq!(owner.revision(), 2);
+        assert_eq!(
+            owner.install_discard(1, Some(id), &ops),
+            Ok(Discarded::Replay)
+        );
+        assert_eq!(owner.revision(), 2);
+        assert_eq!(owner.next_slot(), 2);
     }
 
     #[test]
