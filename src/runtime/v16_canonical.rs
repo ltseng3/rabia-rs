@@ -367,7 +367,6 @@ async fn write_group(
     Ok(calls)
 }
 
-#[allow(clippy::same_item_push)] // bounded push, not undocumented bulk growth
 async fn client_connection(s: TcpStream, admission: Ingress) -> io::Result<()> {
     s.set_nodelay(true)?;
     let mut stream = BufReader::with_capacity(8192, s);
@@ -386,7 +385,7 @@ async fn client_connection(s: TcpStream, admission: Ingress) -> io::Result<()> {
         if !valid_frame_length(len, admission.policy.commands().batch_bytes) {
             return Err(invalid("canonical client frame length"));
         }
-        let Some(reservation) = admission.retained.reserve(len) else {
+        let Some(mut bytes) = admission.retained.reserve(len).and_then(|r| r.zeroed()) else {
             timeout(IO_TIMEOUT, async {
                 let mut reader = (&mut stream).take(len as u64);
                 if tokio::io::copy(&mut reader, &mut tokio::io::sink()).await? != len as u64 {
@@ -402,16 +401,11 @@ async fn client_connection(s: TcpStream, admission: Ingress) -> io::Result<()> {
                 .fetch_add(1, Ordering::Relaxed);
             continue;
         };
-        let mut bytes =
-            crate::v16_wire::exact_vec(len).map_err(|_| invalid("canonical input allocation"))?;
-        for _ in 0..len {
-            bytes.push(0);
-        }
-        timeout(IO_TIMEOUT, stream.read_exact(&mut bytes))
+        timeout(IO_TIMEOUT, stream.read_exact(bytes.as_mut_slice()))
             .await
             .map_err(io::Error::other)??;
-        let body = reservation
-            .publish(bytes)
+        let body = bytes
+            .publish()
             .ok_or(invalid("canonical retained body reservation"))?;
         let receiver = match admission.try_submit(body)? {
             Ok(receiver) => receiver,

@@ -183,12 +183,21 @@ impl BytePool {
     }
 
     pub(crate) fn copy(self: &Arc<Self>, bytes: &[u8]) -> Option<SharedPayload> {
+        if self.unique {
+            return None;
+        }
         let hash = self.hash.hash_one(bytes);
         if let Some(owner) = self.state.lock().unwrap().matching(hash, bytes) {
             return Some(owner);
         }
-        self.reserve(bytes.len())?
-            .publish_hashed(bytes.to_vec().into_boxed_slice().into_vec(), hash)
+        let reservation = self.reserve(bytes.len())?;
+        let mut owned = reservation.allocate()?;
+        // Only push into an already checked capacity. No implicit growth
+        // or post-copy shrink allocation is required.
+        for &byte in bytes {
+            owned.push(byte);
+        }
+        reservation.publish_hashed(owned, hash)
     }
 }
 
@@ -197,11 +206,51 @@ pub(crate) struct Reservation {
     charge: usize,
 }
 
+/// Mutable, exactly requested input storage. Drop the bytes before the
+/// reservation on cancellation, read failure, or any other early return.
+pub(crate) struct ReservedBuffer {
+    bytes: Vec<u8>,
+    reservation: Reservation,
+}
+
+impl ReservedBuffer {
+    pub(crate) fn as_mut_slice(&mut self) -> &mut [u8] {
+        &mut self.bytes
+    }
+
+    pub(crate) fn publish(self) -> Option<SharedPayload> {
+        let Self { bytes, reservation } = self;
+        reservation.publish(bytes)
+    }
+}
+
 impl Reservation {
+    // A fallible bounded allocation request, with observed capacity checked
+    // before writing data. Allocator overhead and RSS are not modeled.
+    fn allocate(&self) -> Option<Vec<u8>> {
+        let capacity = self.charge.checked_sub(BODY_OVERHEAD)?;
+        let mut bytes = Vec::new();
+        bytes.try_reserve_exact(capacity).ok()?;
+        (bytes.capacity() == capacity).then_some(bytes)
+    }
+
+    #[allow(clippy::same_item_push)] // push within checked capacity
+    pub(crate) fn zeroed(self) -> Option<ReservedBuffer> {
+        let mut bytes = self.allocate()?;
+        for _ in 0..self.charge - BODY_OVERHEAD {
+            bytes.push(0);
+        }
+        Some(ReservedBuffer {
+            bytes,
+            reservation: self,
+        })
+    }
+
     // Value backing is independent of the content-deduplicating body pools.
     // Each allocation is tracked once, even when equal bytes recur.
     pub(crate) fn publish_unique(mut self, bytes: Vec<u8>) -> Option<SharedPayload> {
         if bytes.capacity() > self.charge - BODY_OVERHEAD {
+            drop(bytes);
             return None;
         }
         let owner = SharedPayload::from_vec(bytes, self.charge - BODY_OVERHEAD)?;
@@ -227,16 +276,17 @@ impl Reservation {
     }
 
     fn publish_hashed(mut self, bytes: Vec<u8>, hash: u64) -> Option<SharedPayload> {
-        if self.pool.unique {
-            return None;
-        }
-        if bytes.capacity() > self.charge - BODY_OVERHEAD {
+        if self.pool.unique || bytes.capacity() > self.charge - BODY_OVERHEAD {
+            drop(bytes);
             return None;
         }
         let mut state = self.pool.state.lock().unwrap();
         if let Some(owner) = state.matching(hash, &bytes) {
-            state.charged -= self.charge;
-            self.charge = 0;
+            // The matching owner is independently pinned. Keep the
+            // duplicate's reservation until its allocation is destroyed,
+            // without running the allocator under the pool lock.
+            drop(state);
+            drop(bytes);
             return Some(owner);
         }
         let owner = SharedPayload::from_vec(bytes, self.charge - BODY_OVERHEAD)?;
@@ -260,6 +310,52 @@ impl Drop for Reservation {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reserved_input_buffer_cancels_or_transfers_exact_charge() {
+        let pool = BytePool::new(BODY_OVERHEAD + 16);
+        let mut input = pool.reserve(16).unwrap().zeroed().unwrap();
+        assert_eq!(input.as_mut_slice(), &[0; 16]);
+        input.as_mut_slice().copy_from_slice(&[9; 16]);
+        assert!(pool.reserve(0).is_none());
+        drop(input);
+        assert_eq!(pool.charged(), 0);
+
+        let mut input = pool.reserve(16).unwrap().zeroed().unwrap();
+        input.as_mut_slice().copy_from_slice(&[7; 16]);
+        let owner = input.publish().unwrap();
+        assert_eq!(owner.capacity(), 16);
+        assert_eq!(owner.as_slice(), &[7; 16]);
+        assert!(pool.reserve(0).is_none());
+        drop(owner);
+        assert!(pool.reserve(16).is_some());
+    }
+
+    #[test]
+    fn unrepresentable_input_allocation_rolls_back_reservation() {
+        let pool = BytePool::new(usize::MAX);
+        let reservation = pool.reserve(usize::MAX - BODY_OVERHEAD).unwrap();
+        assert!(reservation.zeroed().is_none());
+        assert_eq!(pool.charged(), 0);
+    }
+
+    #[test]
+    fn duplicate_publication_preserves_existing_backing_charge() {
+        let unit = BODY_OVERHEAD + 8;
+        let pool = BytePool::new(2 * unit);
+        let original = pool.copy(&[7; 8]).unwrap();
+        let mut pending = pool.reserve(8).unwrap().zeroed().unwrap();
+        pending.as_mut_slice().copy_from_slice(&[7; 8]);
+        assert_eq!(pool.charged(), 2 * unit);
+        let duplicate = pending.publish().unwrap();
+        assert!(original.weak().ptr_eq(&duplicate.weak()));
+        assert_eq!(pool.charged(), unit);
+        assert_eq!(duplicate.capacity(), 8);
+        drop(original);
+        assert_eq!(pool.charged(), unit);
+        drop(duplicate);
+        assert!(pool.reserve(8).is_some());
+    }
 
     #[test]
     fn snapshot_distinguishes_live_expired_and_reserved_without_collecting() {

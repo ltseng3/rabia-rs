@@ -5830,3 +5830,56 @@ retargets the allocation injection (50146302286 / 50146306012).
 Apply exact pinned rustfmt corrections from 50146242780, with no
 semantic change. Exact final revision CI is required; proof,
 source-lock, toolchain and mutation sources unchanged.
+
+## V16b.3b — reservation-owned canonical input buffers (candidate)
+
+Base d76a6d5695a9100113f51609a7471404169d1751, bounded decoder scratch; branch
+dev/v16b-reserved-buffers. Changes src/byte_pool.rs and
+src/runtime/v16_canonical.rs. No consensus, application, codec
+format, proof source, mutation, or toolchain change.
+
+Reserve the complete requested byte capacity plus the existing
+ownership allowance before allocating. Reservation::allocate
+uses fallible try_reserve_exact and checks the reported capacity
+before any bytes are initialized. ReservedBuffer binds the
+mutable Vec to its reservation, declaring bytes before credit:
+cancellation or failed reads destroy storage before returning
+the reservation. The canonical socket reader uses the wrapper
+from pre-admission through publication; allocation refusal takes
+the existing drain-and-overload path rather than attempting an
+unaccounted allocation or entering consensus. Exact peer-body
+copies now use the same bounded allocation request and pushes
+within the checked capacity, eliminating the to_vec/boxed-slice
+shrink path. The fast existing-owner lookup remains.
+
+Fix a dedup publication race's accounting order: if another
+thread published matching bytes after reservation, pin that
+existing owner, release the mutex, destroy the redundant
+allocation, and only then let Reservation::drop return its
+charge. The duplicate path requires one additional mutex
+acquisition (only the raced publication case), but avoids
+allocator work under the pool lock. Invalid publication drops
+the supplied bytes before returning its reservation as well.
+
+Tests cover cancellation, exact capacity and initialized bytes,
+publication and last-owner retention, an unrepresentable Vec
+capacity request with full credit rollback, and duplicate
+publication retaining only the original backing charge. Existing
+dedup and rotating unique-pool tests remain.
+
+Tradeoffs: one fallible allocation and capacity check per new
+body, no shrink allocation, and explicit bounded initialization
+may compile differently from bulk copies; benchmark CPU/op,
+allocation rate, lock contention and pressure under real
+canonical 8B/256B/1KiB/4KiB traffic. Shared peer copy affects
+legacy modes too; preserve and measure historical point
+regression. No change to legacy client split/merge allocation
+paths in this increment. The guard bounds requested capacity
+and refuses unexpected reported capacity before use; it cannot
+bound allocator-internal overhead, transient allocator slack,
+RSS, BTreeMap nodes, or Arc destruction internals. Weak-owner
+sweeping is still a modeled charge with lazy reclamation, not
+a proof that concurrent last-owner destruction has completed.
+The application Vec capacity contract and key/index/history
+allocation enforcement remain open. No new trusted assumption
+or claimed formal heap theorem. Exact Rust and proof CI required.
