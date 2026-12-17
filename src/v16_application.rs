@@ -773,7 +773,32 @@ impl OrderedApplication {
                 outcome
             },
             Ok(Install::Execute(id)) => {
+                let ghost initial_app = self.application;
+                proof {
+                    assert(initial_app == before.application);
+                    assert(operations@ == original);
+                    assert(batch == Some(id));
+                    assert(!before.order.seen().contains(id.replay_key()));
+                    assert(self.order.seen() == before.order.seen().insert(id.replay_key()));
+                    assert(slot == before.order.cursor());
+                    assert(self.order.cursor() as int == slot as int + 1);
+                    assert(original.len() <= max_batch);
+                    assert(original.len() > 0);
+                }
                 let results = self.application.execute_owned_point_batch(operations, body, keep_value);
+                proof {
+                    let trace = choose|trace: Seq<Application>|
+                        #[trigger] owned_point_steps(original, body@, results@, trace, keep_value)
+                        && trace[0] == initial_app && trace.last() == self.application;
+                    assert(trace[0] == before.application);
+                    assert(trace.last() == self.application);
+                    assert(owned_point_steps(original, body@, results@, trace, keep_value));
+                    assert(exists|history: Seq<Application>|
+                        #[trigger] owned_point_steps(original, body@, results@, history, keep_value)
+                        && history[0] == before.application && history.last() == self.application);
+                    assert(results@.len() == original.len());
+                    assert(self.application.policy() == before.application.policy());
+                }
                 let outcome: Result<PointInstalled, InstallError> = Ok(PointInstalled::Applied {
                     batch: id,
                     results,
