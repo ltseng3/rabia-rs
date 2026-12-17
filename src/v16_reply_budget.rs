@@ -802,7 +802,10 @@ mod tests {
     // A heap-backed value held only by a real application result. The
     // weak reference observes destruction of the Payload and its Vec, not
     // release of the Arc header (which the test itself keeps alive).
-    fn isolated_result() -> (Result<Applied, Error>, std::sync::Weak<crate::payload::Payload>) {
+    fn isolated_result() -> (
+        Result<Applied, Error>,
+        std::sync::Weak<crate::payload::Payload>,
+    ) {
         let value = SharedPayload::from_vec(vec![7; 32], 32).unwrap();
         let weak = value.weak();
         let mut app = Application::new(LIMITS);
@@ -882,7 +885,10 @@ mod tests {
                     position.pending.transport_bytes = 0;
                     let reply = position.complete(batch(1), 0, result).ok().unwrap();
                     let failure = reply.encode().err().unwrap();
-                    assert!(matches!(failure.error, EncodeError::LengthExceedsBound { .. }));
+                    assert!(matches!(
+                        failure.error,
+                        EncodeError::LengthExceedsBound { .. }
+                    ));
                     assert!(weak.upgrade().is_some());
                     drop(failure);
                 }
