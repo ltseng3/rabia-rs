@@ -102,7 +102,11 @@ impl BytePool {
     /// allocation once; an incomplete prefix is not a representative sample.
     fn snapshot(&self, max_tracked: usize) -> Option<(bool, usize, usize, usize, usize)> {
         let state = self.state.try_lock().ok()?;
-        let mut entries = state.live.values().flatten().chain(state.unique_live.iter());
+        let mut entries = state
+            .live
+            .values()
+            .flatten()
+            .chain(state.unique_live.iter());
         let mut live = 0;
         let mut expired = 0;
         let mut visited = 0;
@@ -133,14 +137,17 @@ impl BytePool {
             u8::from(complete),
             charged - live - expired
         );
-        if self.unique && let Ok(state) = self.state.try_lock() {
+        if self.unique
+            && let Ok(state) = self.state.try_lock()
+        {
+            let tracked = state.unique_live.len();
+            let visits = state.sweep_visits;
+            let released = state.sweep_released;
+            let pressure = state.pressure_sweeps;
+            let ns = state.pressure_ns;
+            drop(state);
             eprintln!(
-                "rabia_canonical_value_sweep unix_ns={unix_ns} tracked={} visits={} released_bytes={} pressure_sweeps={} pressure_ns={}",
-                state.unique_live.len(),
-                state.sweep_visits,
-                state.sweep_released,
-                state.pressure_sweeps,
-                state.pressure_ns
+                "rabia_canonical_value_sweep unix_ns={unix_ns} tracked={tracked} visits={visits} released_bytes={released} pressure_sweeps={pressure} pressure_ns={ns}"
             );
         }
     }
@@ -158,9 +165,9 @@ impl BytePool {
                 let count = state.unique_live.len();
                 state.sweep_unique(count);
                 state.pressure_sweeps = state.pressure_sweeps.saturating_add(1);
-                state.pressure_ns = state.pressure_ns.saturating_add(
-                    started.elapsed().as_nanos().min(u64::MAX as u128) as u64,
-                );
+                state.pressure_ns = state
+                    .pressure_ns
+                    .saturating_add(started.elapsed().as_nanos().min(u64::MAX as u128) as u64);
             }
         } else if !fits_bytes(state.charged, charge, self.limit) {
             state.collect();
@@ -324,7 +331,15 @@ mod tests {
             .map(|_| pool.reserve(8).unwrap().publish_unique(vec![1; 8]).unwrap())
             .collect();
         // Select an actual tail record (normal rotation order varies).
-        let tail = pool.state.lock().unwrap().unique_live.back().unwrap().owner.clone();
+        let tail = pool
+            .state
+            .lock()
+            .unwrap()
+            .unique_live
+            .back()
+            .unwrap()
+            .owner
+            .clone();
         let index = live.iter().position(|v| v.weak().ptr_eq(&tail)).unwrap();
         drop(tail);
         drop(live.swap_remove(index));

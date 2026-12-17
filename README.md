@@ -5634,3 +5634,16 @@ remain pinned, and checks delayed encoding against the original
 exact frame in a fixed test buffer. After encoding the backing
 value is reclaimable even while encoded reply credit remains
 held. No new trusted assumption or proof claim.
+
+Verification evidence so far: 940680debb69e42e759933240a6c0ae9e6121db2
+and b665fc043bc03230cc154abec6e5278dcd545a90 each passed 144 Rust
+library tests (zero failures, three ignored) in debug and release,
+strict Clippy, TCP regression and etcd oracle. Their quality
+workflows 50137385354 / 50137752269 failed rustfmt only; apply
+exact reported formatting changes. The latter completed the
+positive application verification and entered the negative-control
+gate (50137752168). Also copy sweep diagnostic counters and drop
+the mutex guard before logging; avoids holding the pool lock
+across stderr I/O. Added targeted tests in 0f7199f5; final
+exact-revision qualification still required. No solver/resource
+threshold, proof source or trust changes.

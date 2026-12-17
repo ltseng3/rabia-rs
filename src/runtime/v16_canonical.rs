@@ -39,7 +39,10 @@ pub(super) struct EncodeWork {
 pub(super) fn run_encoder(mut rx: mpsc::Receiver<EncodeWork>) -> io::Result<()> {
     while let Some(item) = rx.blocking_recv() {
         if let Some(queued) = item.queued {
-            eprintln!("rabia_canonical_encoder queue_ns={}", queued.elapsed().as_nanos());
+            eprintln!(
+                "rabia_canonical_encoder queue_ns={}",
+                queued.elapsed().as_nanos()
+            );
         }
         let OriginInstall::Applied { replies, .. } = item.work.encode() else {
             return Err(invalid("encoder received replay"));

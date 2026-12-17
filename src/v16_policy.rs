@@ -284,7 +284,8 @@ impl PendingOriginResults {
         let mut descriptor_bytes = 0usize;
         if apply_ns.is_some() {
             descriptor_bytes = results.capacity()
-                * size_of::<Result<crate::v16_application::Applied, crate::v16_application::Error>>();
+                * size_of::<Result<crate::v16_application::Applied, crate::v16_application::Error>>(
+                );
             for applied in results.iter().flatten() {
                 descriptor_bytes +=
                     applied.changes.capacity() * size_of::<crate::v16_application::Change>();
