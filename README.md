@@ -4583,3 +4583,50 @@ transfers and integrated qualification. Preserve the full application
 outcomes for future transactions/MVCC; no consensus or wire change.
 CI must verify the exact revision, existing 118 and two new mutations,
 source closure and Rust/etcd gates. This candidate is not qualified.
+
+### V16b.3b.3a — single-result non-origin installation (candidate)
+
+First V16b.3b.2b executable candidate 6ab3297626a5d20c0c01c03df08cdfe4ebec300a:
+Rust debug tests and the reviewed-index application proof passed at
+initial inspection (Rust 50079245910, formal 50079245854); full
+qualification pending. This follow-up adds a separate non-origin
+installation route and two runtime tests; it is not active serving.
+
+OrderedApplication::install_discard_slot uses the same verified
+ApplicationOrder cursor/replay admission as install_slot. It returns
+Discarded::{Empty,Replay,Applied(BatchId)} rather than a full results
+vector. Application::execute_discarded_batch calls the very same
+execute operation dispatcher once at each original offset. The full
+trace and outcomes are ghost sequences only; each actual result is
+destroyed at the end of its loop iteration, including deterministic
+errors. The internal proof relates the exact same batch_steps trace,
+cursor and replay-key behavior to its result, without a reply-budget
+precondition or a new trusted assumption. The original full installer
+and its public contract are unchanged; this separate route is intended
+for batches with no local recipients, not mixed origin routing and
+not future watch/history suppression. It has no batch-length vector
+of Applied results. It does not yet reuse transient Range/Delete
+staging arrays, remove decoded input storage, or enforce an independent
+fixed execution workspace/physical backing bound. No runtime activation,
+new protocol, recovery rule, or claim that replay decisions are genuine.
+
+Add bounded_entry_growth_tracks_requested_capacity (11 caps, including
+nonpowers of two and 128; order/content and observed Vec capacity on the
+test allocator) and discarded_install_matches_full_state_and_replay
+(mixed Put/Range/Delete, deterministic DeleteLimit, empty/replay,
+out-of-order and wrong-kind/size refusals; later full read, revision
+and cursor compared). Add two negative proof mutations for wrong
+non-origin operation offset and loss of replay outcome. Acceptance
+requires all 122 mutations including the original 118 to be rejected
+as proof errors. Existing application and source-closure gates intact.
+
+Tradeoff: avoids accumulating up to MAX_BATCH full result owners
+on a non-origin replica, without additional synchronization or
+per-operation admission waits; full output still materialized and
+destroyed per operation. It can improve peak live ownership and cache
+locality but may not improve CPU time; later compact/reusable execution
+must preserve the full logical outcome witness and any future MVCC
+history/watch event requirement. Next: actual reported capacity
+enforcement, workspace reuse, canonical policy/field invariant at the
+real installer, and ownership transfer into authoritative state/history.
+No measured performance claim or new benchmark threshold.

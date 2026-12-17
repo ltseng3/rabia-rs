@@ -619,6 +619,16 @@ pub enum Installed {
     },
 }
 
+/// A non-origin installation has no local reply recipient. Its full
+/// ordered outcomes are proof witnesses, not retained runtime output.
+#[allow(dead_code)] // Canonical runtime integration is not active.
+#[derive(Debug, Eq, PartialEq)]
+pub(crate) enum Discarded {
+    Empty,
+    Replay,
+    Applied(BatchId),
+}
+
 /// Compact projection for the experimental legacy point adapter. Full
 /// application outcomes remain the witness of the verified transition.
 #[derive(Debug, Eq, PartialEq)]
@@ -728,6 +738,66 @@ impl OrderedApplication {
                 batch,
                 results: self.application.execute_batch(operations),
             }),
+        }
+    }
+}
+
+impl OrderedApplication {
+    /// Non-origin application still executes every ordered operation,
+    /// including deterministic failures. No local reply credit is needed.
+    #[allow(dead_code)] // Canonical runtime integration is not active.
+    pub(crate) fn install_discard_slot(
+        &mut self, slot: u64, batch: Option<BatchId>,
+        operations: &[Operation<'_>], max_batch: usize,
+    ) -> (out: Result<Discarded, InstallError>)
+        ensures
+            final(self).application.policy() == old(self).application.policy(),
+            match out {
+                Err(error) => final(self).model() == old(self).model()
+                    && final(self).order.cursor() == old(self).order.cursor()
+                    && final(self).order.seen() == old(self).order.seen()
+                    && match error {
+                        InstallError::BatchTooLarge => operations@.len() > max_batch,
+                        InstallError::Slot(SlotError::OutOfOrder) => operations@.len() <= max_batch
+                            && (slot != old(self).order.cursor() || slot >= crate::application_slot::GLOBAL_LOG_LIMIT),
+                        InstallError::Slot(SlotError::BatchKind) => operations@.len() <= max_batch
+                            && slot == old(self).order.cursor() && slot < crate::application_slot::GLOBAL_LOG_LIMIT
+                            && batch.is_some() == (operations@.len() == 0),
+                    },
+                Ok(installed) => {
+                    &&& slot == old(self).order.cursor()
+                    &&& slot < crate::application_slot::GLOBAL_LOG_LIMIT
+                    &&& final(self).order.cursor() as int == slot as int + 1
+                    &&& operations@.len() <= max_batch
+                    &&& batch.is_none() == (operations@.len() == 0)
+                    &&& match (installed, batch) {
+                        (Discarded::Empty, None) => final(self).model() == old(self).model()
+                            && final(self).order.seen() == old(self).order.seen(),
+                        (Discarded::Replay, Some(id)) => final(self).model() == old(self).model()
+                            && old(self).order.seen().contains(id.replay_key())
+                            && final(self).order.seen() == old(self).order.seen(),
+                        (Discarded::Applied(applied), Some(id)) => {
+                            &&& applied == id
+                            &&& !old(self).order.seen().contains(id.replay_key())
+                            &&& final(self).order.seen() == old(self).order.seen().insert(id.replay_key())
+                            &&& exists|trace: Seq<Application>, full: Seq<Result<Applied, Error>>|
+                                #[trigger] batch_steps(operations@, full, trace)
+                                && trace[0] == old(self).application && trace.last() == final(self).application
+                        },
+                        _ => false,
+                    }
+                },
+            },
+    {
+        if max_batch < operations.len() { return Err(InstallError::BatchTooLarge); }
+        match self.order.install(slot, batch, operations.is_empty()) {
+            Err(error) => Err(InstallError::Slot(error)),
+            Ok(Install::Empty) => Ok(Discarded::Empty),
+            Ok(Install::Replay) => Ok(Discarded::Replay),
+            Ok(Install::Execute(id)) => {
+                self.application.execute_discarded_batch(operations);
+                Ok(Discarded::Applied(id))
+            },
         }
     }
 }
@@ -1798,6 +1868,59 @@ impl Application {
         }
     }
 
+
+    // The ghost sequence witnesses every full outcome, while execution
+    // retains only one result at a time. This is not a second apply engine.
+    fn execute_discarded_batch(&mut self, operations: &[Operation<'_>])
+        ensures
+            final(self).policy() == old(self).policy(),
+            exists|trace: Seq<Application>, full: Seq<Result<Applied, Error>>|
+                #[trigger] batch_steps(operations@, full, trace)
+                && trace[0] == *old(self) && trace.last() == *final(self),
+    {
+        let mut offset = 0;
+        let ghost initial = *self;
+        let ghost mut trace = seq![initial];
+        let ghost mut outcomes = Seq::<Result<Applied, Error>>::empty();
+        while offset < operations.len()
+            invariant
+                offset <= operations.len(),
+                self.policy() == initial.policy(),
+                trace[0] == initial, trace.last() == *self,
+                batch_steps(operations@.take(offset as int), outcomes, trace),
+            decreases operations.len() - offset,
+        {
+            let ghost past = trace;
+            let ghost prior = outcomes;
+            let discarded = self.execute(&operations[offset]);
+            proof {
+                trace = past.push(*self);
+                outcomes = prior.push(discarded);
+                let next_ops = operations@.take(offset as int + 1);
+                let prior_ops = operations@.take(offset as int);
+                assert forall|j: int| 0 <= j <= offset implies
+                    #[trigger] application_step(&trace[j], &trace[j + 1], &next_ops[j], outcomes[j]) by {
+                    if j < offset {
+                        assert(trace[j] == past[j] && trace[j + 1] == past[j + 1]);
+                        assert(next_ops[j] == prior_ops[j] && outcomes[j] == prior[j]);
+                    } else {
+                        assert(j == offset && next_ops[j] == operations@[j] && outcomes[j] == discarded);
+                        assert(trace[j] == past.last() && trace[j + 1] == *self);
+                    }
+                };
+                assert(batch_steps(next_ops, outcomes, trace));
+            }
+            // Explicit lifetime: no full results vector survives the loop.
+            let _discarded = discarded;
+            offset += 1;
+        }
+        proof {
+            assert(operations@.take(offset as int) =~= operations@);
+            assert(exists|history: Seq<Application>, full: Seq<Result<Applied, Error>>|
+                #[trigger] batch_steps(operations@, full, history)
+                && history[0] == initial && history.last() == *self);
+        }
+    }
 
     fn execute_batch(&mut self, operations: &[Operation<'_>]) -> (out: Vec<Result<Applied, Error>>)
         ensures
@@ -3554,6 +3677,118 @@ mod tests {
             },
             sequence,
         )
+    }
+
+    #[test]
+    fn bounded_entry_growth_tracks_requested_capacity() {
+        let value = SharedPayload::from_vec(vec![5; 16], 16).unwrap();
+        let entry = Entry {
+            key: Arc::from(&b"k"[..]),
+            value: Some(value),
+            create_revision: 2,
+            mod_revision: 2,
+            version: 1,
+        };
+        for maximum in [1, 2, 3, 4, 5, 7, 8, 9, 16, 127, 128] {
+            let mut entries = Vec::new();
+            let mut requested = 0;
+            for i in 0..maximum {
+                let previous = requested;
+                (entries, requested) =
+                    bounded_entry_push(entries, requested, maximum, entry.clone());
+                assert_eq!(entries.len(), i + 1);
+                assert!(entries.len() <= requested && requested <= maximum);
+                assert_eq!(entries.capacity(), requested);
+                if i < previous {
+                    assert_eq!(requested, previous);
+                }
+            }
+            assert_eq!(requested, maximum);
+            assert!(entries.iter().all(|e| e == &entry));
+        }
+    }
+
+    #[test]
+    fn discarded_install_matches_full_state_and_replay() {
+        let limits = Limits {
+            delete_entries: 1,
+            ..LIMITS
+        };
+        let mut full = OrderedApplication::new(limits);
+        let mut discarded = OrderedApplication::new(limits);
+        let value = SharedPayload::from_vec(vec![9; 16], 16).unwrap();
+        let id = batch(1, 1);
+        let ops = [
+            Operation::Put {
+                key: b"a",
+                value: &value,
+                prev_kv: true,
+            },
+            Operation::Put {
+                key: b"b",
+                value: &value,
+                prev_kv: false,
+            },
+            Operation::DeleteRange {
+                span: Span::From(b"a"),
+                prev_kv: true,
+            },
+            Operation::Range {
+                span: Span::From(b"a"),
+                limit: 1,
+                keys_only: true,
+                count_only: false,
+            },
+            Operation::DeleteRange {
+                span: Span::Exact(b"a"),
+                prev_kv: false,
+            },
+        ];
+        assert_eq!(
+            discarded.install_discard_slot(1, Some(id), &ops, MAX_BATCH),
+            Err(InstallError::Slot(SlotError::OutOfOrder))
+        );
+        assert_eq!(
+            discarded.install_discard_slot(0, Some(id), &ops, 1),
+            Err(InstallError::BatchTooLarge)
+        );
+        assert_eq!(
+            discarded.install_discard_slot(0, None, &ops, MAX_BATCH),
+            Err(InstallError::Slot(SlotError::BatchKind))
+        );
+        assert_eq!(full.install(Slot(0), None, &[]), Ok(Installed::Empty));
+        assert_eq!(
+            discarded.install_discard_slot(0, None, &[], MAX_BATCH),
+            Ok(Discarded::Empty)
+        );
+        let Installed::Applied { results, .. } =
+            full.install(Slot(1), Some(id), &ops).unwrap()
+        else {
+            panic!("expected full outcomes");
+        };
+        assert_eq!(results[2], Err(Error::DeleteLimit));
+        assert_eq!(
+            discarded.install_discard_slot(1, Some(id), &ops, MAX_BATCH),
+            Ok(Discarded::Applied(id))
+        );
+        assert_eq!(full.install(Slot(2), Some(id), &ops), Ok(Installed::Replay));
+        assert_eq!(
+            discarded.install_discard_slot(2, Some(id), &ops, MAX_BATCH),
+            Ok(Discarded::Replay)
+        );
+        let read = [Operation::Range {
+            span: Span::From(b"a"),
+            limit: 0,
+            keys_only: false,
+            count_only: false,
+        }];
+        let read_id = batch(2, 1);
+        assert_eq!(
+            full.install(Slot(3), Some(read_id), &read),
+            discarded.install(Slot(3), Some(read_id), &read)
+        );
+        assert_eq!(full.revision(), discarded.revision());
+        assert_eq!(full.next_slot(), discarded.next_slot());
     }
 
     #[test]
