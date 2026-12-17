@@ -5883,3 +5883,40 @@ a proof that concurrent last-owner destruction has completed.
 The application Vec capacity contract and key/index/history
 allocation enforcement remain open. No new trusted assumption
 or claimed formal heap theorem. Exact Rust and proof CI required.
+
+## V16b.3c.1 — verified non-origin Range descriptor workspace (candidate)
+
+Base e7c995e36c04dcebf9a18f7cd5f9d32e549a57e2, branch dev/v16b-range-workspace.
+The normal Range executor now delegates to the same verified
+range_reusing_entries routine with empty storage. Non-origin broad,
+non-count-only Range can take an empty descriptor Vec from its
+private DiscardScratch, execute exactly the full application
+semantics, and recycle the result descriptor allocation after
+clearing every Entry. Count-only and exact-key queries leave the
+broad workspace alone. The returned requested capacity is checked
+against the next operation's shape; discard the old allocation if
+that shape is smaller. Errors may discard scratch and recreate it
+lazily. No result or input backing survives in this scratch.
+
+Preserve range_success/range_error, batch_steps, ordered cursor,
+replay and field-bound contracts. Strengthen the scratch invariant
+to prove empty entries and retained requested capacity bounded by
+response_bytes / 24 at every operation and ordered slot. Add a
+formal negative control removing the Range clear, while preserving
+all existing controls. Add an executable control for repeated broad
+queries reusing the same descriptor address, count-only queries
+preserving it, a smaller limit shrinking requested storage, and
+deletion proving no old heap-value owner is pinned by scratch.
+No new trust, external body, semantic limit or error priority.
+
+The capacity here is a verified logical allocation request, not a
+formal upper bound on Vec allocator slack. One retained array per
+canonical non-origin owner can reduce repeated broad query
+descriptor allocation and copy work, but retains its high-water
+allocation until a smaller broad query, error or owner destruction.
+Full origin output ownership is unchanged; DeleteRange staging
+reuse and incremental origin consumption remain open. Measure
+repeated broad Range, alternating limits, count-only and mixed
+point/Range workloads under matched policy and key population.
+No performance claim until measured. Require exact Rust and Verus
+CI, including all old controls and the new mutation.

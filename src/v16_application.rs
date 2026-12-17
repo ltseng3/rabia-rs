@@ -743,24 +743,30 @@ impl OrderedApplication {
     }
 }
 
-// Empty, owner-local allocation for one Put change. The length
-// invariant prevents retaining any old key/value owners between slots.
+// Empty, owner-local descriptor allocations, independent of reply credit.
+// No key/value owner may survive in scratch between logical operations.
 struct DiscardScratch {
     changes: Option<Vec<Change>>,
+    range: Option<(Vec<Entry>, usize)>,
 }
 
 impl DiscardScratch {
-    spec fn empty(&self) -> bool {
-        match self.changes {
+    spec fn ready(&self, limits: Limits) -> bool {
+        &&& match self.changes {
             Some(changes) => changes@.len() == 0,
+            None => true,
+        }
+        &&& match self.range {
+            Some((entries, requested)) => entries@.len() == 0
+                && requested <= limits.response_bytes / 24,
             None => true,
         }
     }
 
-    fn new() -> (out: Self)
-        ensures out.empty(),
+    fn new(_limits: Limits) -> (out: Self)
+        ensures out.ready(_limits),
     {
-        Self { changes: None }
+        Self { changes: None, range: None }
     }
 }
 
@@ -774,7 +780,7 @@ impl OrderedApplication {
     ) -> (out: Result<Discarded, InstallError>)
         ensures discard_installation(old(self), final(self), slot, batch, operations@, max_batch, out),
     {
-        let mut scratch = DiscardScratch::new();
+        let mut scratch = DiscardScratch::new(self.application.limits);
         self.install_discard_slot_with_scratch(slot, batch, operations, max_batch, &mut scratch)
     }
 
@@ -782,9 +788,9 @@ impl OrderedApplication {
         &mut self, slot: u64, batch: Option<BatchId>,
         operations: &[Operation<'_>], max_batch: usize, scratch: &mut DiscardScratch,
     ) -> (out: Result<Discarded, InstallError>)
-        requires old(scratch).empty(),
+        requires old(scratch).ready(old(self).application.limits),
         ensures discard_installation(old(self), final(self), slot, batch, operations@, max_batch, out),
-            final(scratch).empty(),
+            final(scratch).ready(final(self).application.limits),
     {
         if max_batch < operations.len() { return Err(InstallError::BatchTooLarge); }
         match self.order.install(slot, batch, operations.is_empty()) {
@@ -819,7 +825,7 @@ pub(crate) enum CanonicalInstallError {
 impl CanonicalOrder {
     pub(crate) closed spec fn valid(&self) -> bool {
         fields_bounded(&self.inner.application, self.key_max, self.value_max)
-        && self.scratch.empty()
+        && self.scratch.ready(self.inner.application.limits)
     }
 
     pub(crate) fn new(limits: Limits, key_max: usize, value_max: usize, max_batch: usize)
@@ -828,7 +834,7 @@ impl CanonicalOrder {
     {
         let inner = OrderedApplication::new(limits);
         proof { initial_fields_bounded(&inner.application, key_max, value_max); }
-        Self { inner, scratch: DiscardScratch::new(), key_max, value_max, max_batch }
+        Self { inner, scratch: DiscardScratch::new(limits), key_max, value_max, max_batch }
     }
 
     pub(crate) fn revision(&self) -> i64 {
@@ -2033,9 +2039,9 @@ impl Application {
     // The ghost sequence witnesses every full outcome, while execution
     // retains only one result at a time. This is not a second apply engine.
     fn execute_discarded_batch(&mut self, operations: &[Operation<'_>], scratch: &mut DiscardScratch)
-        requires old(scratch).empty(),
+        requires old(scratch).ready(old(self).limits),
         ensures
-            final(scratch).empty(),
+            final(scratch).ready(final(self).limits),
             final(self).policy() == old(self).policy(),
             preserves_batch_fields(old(self), final(self), operations@),
             exists|trace: Seq<Application>, full: Seq<Result<Applied, Error>>|
@@ -2049,7 +2055,7 @@ impl Application {
         while offset < operations.len()
             invariant
                 offset <= operations.len(),
-                scratch.empty(),
+                scratch.ready(self.limits),
                 self.policy() == initial.policy(),
                 trace[0] == initial, trace.last() == *self,
                 batch_steps(operations@.take(offset as int), outcomes, trace),
@@ -2058,7 +2064,7 @@ impl Application {
             let ghost past = trace;
             let ghost prior = outcomes;
             let operation = &operations[offset];
-            let discarded = match operation {
+            let (discarded, range_requested) = match operation {
                 Operation::Put { key, value, prev_kv } => {
                     let mut previous = None;
                     std::mem::swap(&mut scratch.changes, &mut previous);
@@ -2066,9 +2072,25 @@ impl Application {
                         Some(changes) => changes,
                         None => Vec::with_capacity(1),
                     };
-                    self.put_reusing_changes(key, value, *prev_kv, changes, true)
+                    (self.put_reusing_changes(key, value, *prev_kv, changes, true), None)
                 },
-                _ => self.execute(operation),
+                Operation::Range { span, limit, keys_only, count_only } => {
+                    // Preserve broad scratch across point and count-only reads.
+                    if *count_only || matches!(span, Span::Exact(_)) {
+                        (self.execute(operation), None)
+                    } else {
+                        let mut previous = None;
+                        std::mem::swap(&mut scratch.range, &mut previous);
+                        let (entries, requested) = match previous {
+                            Some(storage) => storage,
+                            None => (Vec::new(), 0),
+                        };
+                        let (result, requested) = self.range_reusing_entries(
+                            span, *limit, *keys_only, *count_only, entries, requested);
+                        (result, Some(requested))
+                    }
+                },
+                _ => (self.execute(operation), None),
             };
             proof {
                 assert(application_step(&past.last(), self, &operations@[offset as int], discarded));
@@ -2088,13 +2110,23 @@ impl Application {
                 };
                 assert(batch_steps(next_ops, outcomes, trace));
             }
-            // Only a successful Put's empty descriptor allocation survives.
-            // An error may consume its temporary array; a later Put recreates
-            // one requested slot. Broad results never enter this workspace.
-            if let (Operation::Put { .. }, Ok(applied)) = (operation, discarded) {
+            // Recover only empty descriptors. An error may consume scratch;
+            // a subsequent operation recreates storage on demand.
+            match (operation, discarded) {
+                (Operation::Put { .. }, Ok(applied)) => {
                 let mut changes = applied.changes;
                 changes.clear();
                 scratch.changes = Some(changes);
+                },
+                (Operation::Range { .. }, Ok(applied)) => {
+                    if let Some(requested) = range_requested {
+                        if let Response::Range { mut entries, .. } = applied.response {
+                            entries.clear();
+                            scratch.range = Some((entries, requested));
+                        }
+                    }
+                },
+                _ => {},
             }
             offset += 1;
         }
@@ -3380,14 +3412,38 @@ impl Application {
             Err(error) => self.range_error(span, limit, keys_only, count_only, error),
         },
     {
-        if span.start().is_empty() { return Err(Error::InvalidSpan); }
-        if limit < 0 { return Err(Error::InvalidLimit); }
+        self.range_reusing_entries(span, limit, keys_only, count_only, Vec::new(), 0).0
+    }
+
+    fn range_reusing_entries(
+        &self,
+        span: &Span<'_>,
+        limit: i64,
+        keys_only: bool,
+        count_only: bool,
+        mut entries: Vec<Entry>,
+        mut requested: usize,
+    ) -> (out: (Result<Applied, Error>, usize))
+        requires entries@.len() == 0,
+        ensures
+            out.1 <= self.limits.response_bytes / 24,
+            match out.0 {
+                Ok(applied) => range_success(self, span, limit, keys_only, count_only, applied),
+                Err(error) => self.range_error(span, limit, keys_only, count_only, error),
+            },
+    {
+        if span.start().is_empty() { return (Err(Error::InvalidSpan), 0); }
+        if limit < 0 { return (Err(Error::InvalidLimit), 0); }
         let shape = reply_shape(ReplyForm::Range {
             exact: matches!(span, Span::Exact(_)), limit, keys_only, count_only,
         }, self.limits);
         let maximum = min_reply_count(shape.responses, self.limits.response_bytes / 24);
-        let mut requested = 0;
-        let mut entries = Vec::new();
+        // Retained request sizes are never carried into a smaller shape.
+        // The Vec model proves logical contents, not physical allocator slack.
+        if requested > maximum {
+            entries = Vec::new();
+            requested = 0;
+        }
         let mut response_bytes = 0;
         let mut count = 0;
         let mut scan = self.matching(span);
@@ -3418,6 +3474,7 @@ impl Application {
                 span is Exact ==> all.len() <= 1,
                 maximum as nat == min_count(shape.responses as nat, (self.limits.response_bytes / 24) as nat),
                 entries@.len() <= requested, requested <= maximum,
+                maximum <= self.limits.response_bytes / 24,
                 24 * entries@.len() <= response_bytes,
                 response_bytes == entry_bytes(entries@), response_bytes <= self.limits.response_bytes,
                 response_bytes == scanned_bytes(all.take(entries@.len() as int), keys_only),
@@ -3433,13 +3490,13 @@ impl Application {
                         assert(response_keys(entries@) =~= scan_keys(all).take(entries@.len() as int));
                     }
                 }
-                return Ok(Applied {
+                return (Ok(Applied {
                     revision: self.revision,
                     response: Response::Range { more: !count_only && entries.len() < count, entries, count },
                     changes: Vec::new(),
-                });
+                }), requested);
             };
-            if count == self.limits.scan_entries { return Err(Error::ScanLimit); }
+            if count == self.limits.scan_entries { return (Err(Error::ScanLimit), 0); }
             let ghost index = count as int;
             count += 1;
             if !count_only && (limit == 0 || (entries.len() as u128) < limit as u128) {
@@ -3454,7 +3511,7 @@ impl Application {
                         assert(scan_is_model(self, span, all));
                         assert(scanned_bytes(all.take(index + 1), keys_only) > self.limits.response_bytes);
                     }
-                    return Err(Error::ResponseLimit);
+                    return (Err(Error::ResponseLimit), 0);
                 };
                 response_bytes = next_bytes;
                 let ghost before = entries@;
@@ -4017,6 +4074,76 @@ mod tests {
         assert_eq!(storage.as_ptr(), address);
         assert_eq!(owner.revision(), 3);
         assert_eq!(owner.next_slot(), 4);
+    }
+
+    #[test]
+    fn canonical_non_origin_reuses_broad_range_without_retaining_images() {
+        let mut owner = CanonicalOrder::new(LIMITS, 8, 32, MAX_BATCH);
+        let value = SharedPayload::from_vec(vec![7; 16], 16).unwrap();
+        let weak = value.weak();
+        let puts = [
+            Operation::Put {
+                key: b"a",
+                value: &value,
+                prev_kv: false,
+            },
+            Operation::Put {
+                key: b"b",
+                value: &value,
+                prev_kv: false,
+            },
+            Operation::Put {
+                key: b"c",
+                value: &value,
+                prev_kv: false,
+            },
+        ];
+        owner.install_discard(0, Some(batch(1, 1)), &puts).unwrap();
+        let broad = [Operation::Range {
+            span: Span::From(b"a"),
+            limit: 0,
+            keys_only: false,
+            count_only: false,
+        }];
+        owner.install_discard(1, Some(batch(2, 1)), &broad).unwrap();
+        let (storage, requested) = owner.scratch.range.as_ref().unwrap();
+        assert!(storage.is_empty());
+        assert_eq!(*requested, 4);
+        assert_eq!(storage.capacity(), *requested);
+        let address = storage.as_ptr();
+        owner.install_discard(2, Some(batch(3, 1)), &broad).unwrap();
+        let count = [Operation::Range {
+            span: Span::From(b"a"),
+            limit: 0,
+            keys_only: false,
+            count_only: true,
+        }];
+        owner.install_discard(3, Some(batch(4, 1)), &count).unwrap();
+        let (storage, requested) = owner.scratch.range.as_ref().unwrap();
+        assert!(storage.is_empty());
+        assert_eq!(storage.as_ptr(), address);
+        assert_eq!(*requested, 4);
+
+        let limited = [Operation::Range {
+            span: Span::From(b"a"),
+            limit: 1,
+            keys_only: true,
+            count_only: false,
+        }];
+        owner.install_discard(4, Some(batch(5, 1)), &limited).unwrap();
+        let (storage, requested) = owner.scratch.range.as_ref().unwrap();
+        assert!(storage.is_empty());
+        assert_eq!(*requested, 1);
+        assert_eq!(storage.capacity(), 1);
+        let delete = [Operation::DeleteRange {
+            span: Span::From(b"a"),
+            prev_kv: false,
+        }];
+        drop(value);
+        owner.install_discard(5, Some(batch(6, 1)), &delete).unwrap();
+        assert_eq!(weak.strong_count(), 0);
+        assert_eq!(owner.revision(), 5);
+        assert_eq!(owner.next_slot(), 6);
     }
 
     #[test]
