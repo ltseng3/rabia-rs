@@ -5647,3 +5647,30 @@ the mutex guard before logging; avoids holding the pool lock
 across stderr I/O. Added targeted tests in 0f7199f5; final
 exact-revision qualification still required. No solver/resource
 threshold, proof source or trust changes.
+
+### V16b.4d.1 — exact CI formatting repair
+
+The physical-resources checkpoint 625a8296b0bd65eb9997dd165767fd741b62213f
+completed formal CI (50138410561): SMT, Coq, Verus, source closure,
+186 positive executable application verification items with zero
+errors, and all 126 negative controls rejected with proof errors.
+Rust quality CI (50138410660) passed 146 library tests in each of
+debug and release (zero failed, three ignored), 94 Python harness
+tests, TCP process smoke, strict Clippy and the pinned etcd oracle.
+Its sole failing step was cargo fmt --all -- --check, exit 1:
+src/runtime/v16_canonical.rs:604, the Ingress::new invocation in
+encoder_slot_saturation_refuses_before_registration_and_restores_credits.
+Pinned Rust 1.99.1 and Verus 0.2026.10.18.7d82994 unchanged.
+
+Repair fc19183d34752d6d6da29b070d3284dbea309c47 on
+dev/v16b-encoder-ci-repair applies exactly that rustfmt diff (line
+wrapping and trailing comma). No executable behavior, tests,
+proofs, trust boundaries, source locks, policies, or thresholds
+changed. The previous branch and 9aafe3ea performance reference
+remain intact. Parent evidence is not exact-repair CI evidence;
+rerun all normal gates on this branch and inspect raw results
+before accepting it. No new benchmark or physical-bound claim.
+After qualification, retain the matched inline/dedicated encoder
+experiment and the transport/recovery diagnosis above. Production
+activation, complete capacity enforcement and runtime refinement
+remain open.
