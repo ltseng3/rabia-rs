@@ -134,6 +134,24 @@ pub(crate) struct Reservation {
 }
 
 impl Reservation {
+    // Value backing is independent of the content-deduplicating body pools.
+    // Each allocation is tracked once, even when equal bytes recur.
+    pub(crate) fn publish_unique(mut self, bytes: Vec<u8>) -> Option<SharedPayload> {
+        if bytes.capacity() > self.charge - BODY_OVERHEAD {
+            return None;
+        }
+        let owner = SharedPayload::from_vec(bytes, self.charge - BODY_OVERHEAD)?;
+        let weak = owner.weak();
+        let identity = self.pool.hash.hash_one(weak.as_ptr());
+        let mut state = self.pool.state.lock().unwrap();
+        state.live.entry(identity).or_default().push(Tracked {
+            owner: weak,
+            charge: self.charge,
+        });
+        self.charge = 0;
+        Some(owner)
+    }
+
     pub(crate) fn publish(self, bytes: Vec<u8>) -> Option<SharedPayload> {
         let hash = self.pool.hash.hash_one(bytes.as_slice());
         self.publish_hashed(bytes, hash)
@@ -191,6 +209,24 @@ mod tests {
             pool.snapshot(4096),
             Some((true, 2, 0, 2 * BODY_OVERHEAD + 24, 2 * BODY_OVERHEAD + 24))
         );
+    }
+
+    #[test]
+    fn unique_value_charge_survives_transfer_and_equal_bytes() {
+        let pool = BytePool::new(2 * (BODY_OVERHEAD + 8));
+        let a = pool.reserve(8).unwrap().publish_unique(vec![1; 8]).unwrap();
+        let b = pool.reserve(8).unwrap().publish_unique(vec![1; 8]).unwrap();
+        assert_ne!(a.weak().as_ptr(), b.weak().as_ptr());
+        let state = a.share();
+        let response = a.share();
+        drop(a);
+        drop(b);
+        let c = pool.reserve(8).unwrap().publish_unique(vec![2; 8]).unwrap();
+        drop(state);
+        assert!(pool.reserve(8).is_none());
+        drop(response);
+        assert!(pool.reserve(8).is_some());
+        drop(c);
     }
 
     #[test]

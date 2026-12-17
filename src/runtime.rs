@@ -2037,11 +2037,20 @@ async fn serve_mode(
         })?;
     }
     drop(merge_tx);
+    // Opt-in independent backing budget, private fixture only. Zero leaves
+    // the previously qualified path unchanged.
+    let canonical_pool = if canonical.is_some() {
+        let bytes = setting_range("RABIA_CANONICAL_TEST_VALUE_BYTES", 0, 0, MAX_BYTE_SETTING)?;
+        (bytes != 0).then(|| BytePool::new(bytes))
+    } else {
+        None
+    };
     let canonical_pending = canonical.map(|_| v16_canonical::pending_map());
     let m = metrics.clone();
     if let (Some(policy), Some(pending)) = (canonical, canonical_pending.clone()) {
+        let pool = canonical_pool.clone();
         worker("rabia-apply", fault_tx.clone(), move || {
-            v16_canonical::run_application(app_rx, pending, m, origin, policy)
+            v16_canonical::run_application(app_rx, pending, m, origin, policy, pool)
         })?;
         drop(reply_rx);
     } else {
@@ -2082,7 +2091,7 @@ async fn serve_mode(
         drop(input_rx);
         drop(reply_tx);
         let (input, rx) = mpsc::channel(queue);
-        let ingress = v16_canonical::Ingress::new(&admission, input, policy, budget);
+        let ingress = v16_canonical::Ingress::new(&admission, input, policy, budget, canonical_pool);
         let m = metrics.clone();
         worker("rabia-router", fault_tx.clone(), move || {
             io_runtime("rabia-router", 1)?.block_on(v16_canonical::run_router(

@@ -40,6 +40,7 @@ pub(super) struct Ingress {
     bytes: Arc<Semaphore>,
     retained: Arc<BytePool>,
     budget: Arc<ReplyBudget>,
+    value_pool: Option<Arc<BytePool>>,
     policy: Policy,
     metrics: Arc<Metrics>,
 }
@@ -55,6 +56,7 @@ impl Ingress {
         input: mpsc::Sender<Group>,
         policy: Policy,
         budget: Arc<ReplyBudget>,
+        value_pool: Option<Arc<BytePool>>,
     ) -> Self {
         Self {
             input,
@@ -62,6 +64,7 @@ impl Ingress {
             bytes: admission.bytes.clone(),
             retained: admission.retained.clone(),
             budget,
+            value_pool,
             policy,
             metrics: admission.metrics.clone(),
         }
@@ -96,7 +99,12 @@ impl Ingress {
             Err(mpsc::error::TrySendError::Full(_)) => return refuse(Refusal::Busy),
             Err(mpsc::error::TrySendError::Closed(_)) => return Err(invalid("ordering stopped")),
         };
-        let admitted = match UnassignedOrigin::admit(self.policy, &self.budget, body) {
+        let admitted = match UnassignedOrigin::admit_with_pool(
+            self.policy,
+            &self.budget,
+            body,
+            self.value_pool.as_ref(),
+        ) {
             Ok(admitted) => admitted,
             Err(ReserveError::Busy | ReserveError::Allocation) => return refuse(Refusal::Busy),
             Err(ReserveError::TooLarge) => return refuse(Refusal::TooLarge),
@@ -193,8 +201,10 @@ pub(super) fn run_application(
     metrics: Arc<Metrics>,
     origin: Origin,
     policy: Policy,
+    value_pool: Option<Arc<BytePool>>,
 ) -> io::Result<()> {
     let mut owner = CanonicalApplication::new(policy).ok_or(invalid("canonical policy"))?;
+    owner.configure_fixture(value_pool.clone(), metrics.v16_sample_every);
     let mut executed = 0u64;
     while let Some(AppWork {
         slot,
@@ -267,6 +277,14 @@ pub(super) fn run_application(
             .applied
             .store(owner.next_slot().0, Ordering::Relaxed);
         metrics.executed.store(executed, Ordering::Relaxed);
+        if count != 0
+            && metrics.v16_sample_every != 0
+            && slot.0.is_multiple_of(metrics.v16_sample_every as u64)
+        {
+            if let Some(pool) = &value_pool {
+                pool.report_snapshot("canonical_values");
+            }
+        }
     }
     Err(invalid("canonical application channel closed"))
 }
@@ -309,6 +327,7 @@ async fn client_connection(s: TcpStream, admission: Ingress) -> io::Result<()> {
     if &magic != CLIENT_MAGIC {
         return Err(invalid("canonical client handshake"));
     }
+    let mut groups = 0usize;
     loop {
         let len = timeout(Duration::from_secs(30), stream.read_u32())
             .await
@@ -360,12 +379,25 @@ async fn client_connection(s: TcpStream, admission: Ingress) -> io::Result<()> {
             .await
             .map_err(io::Error::other)?
             .map_err(io::Error::other)?;
-        let bytes: usize = replies.frames().map(<[u8]>::len).sum();
+        groups = groups.wrapping_add(1);
+        let sample = admission.metrics.v16_sample_every != 0
+            && groups.is_multiple_of(admission.metrics.v16_sample_every);
+        let stats = sample.then(|| {
+            (
+                replies.frames().map(<[u8]>::len).sum::<usize>(),
+                replies.reserved_bytes(),
+                admission.budget.used_bytes(),
+                Instant::now(),
+            )
+        });
         let calls = timeout(IO_TIMEOUT, write_group(stream.get_mut(), replies))
             .await
             .map_err(io::Error::other)??;
-        if admission.metrics.v16_sample_every != 0 {
-            eprintln!("rabia_canonical_write bytes={bytes} calls={calls}");
+        if let Some((bytes, reserved, used, started)) = stats {
+            eprintln!(
+                "rabia_canonical_write bytes={bytes} calls={calls} reserved_bytes={reserved} reply_used_bytes={used} write_ns={}",
+                started.elapsed().as_nanos()
+            );
         }
     }
 }

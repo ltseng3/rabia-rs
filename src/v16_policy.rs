@@ -195,8 +195,17 @@ impl UnassignedOrigin {
         budget: &ReplyBudget,
         body: SharedPayload,
     ) -> Result<Self, ReserveError> {
+        Self::admit_with_pool(policy, budget, body, None)
+    }
+
+    pub(crate) fn admit_with_pool(
+        policy: Policy,
+        budget: &ReplyBudget,
+        body: SharedPayload,
+        pool: Option<&std::sync::Arc<crate::byte_pool::BytePool>>,
+    ) -> Result<Self, ReserveError> {
         Ok(Self {
-            admitted: budget.try_admit_command(policy, body)?,
+            admitted: budget.try_admit_command_with_pool(policy, body, pool)?,
             policy,
         })
     }
@@ -243,6 +252,8 @@ pub enum OriginInstall {
 pub struct CanonicalApplication {
     policy: Policy,
     order: CanonicalOrder,
+    value_pool: Option<std::sync::Arc<crate::byte_pool::BytePool>>,
+    sample_every: usize,
 }
 
 /// Compatibility name for the prior non-origin-only adapter.
@@ -262,7 +273,23 @@ impl CanonicalApplication {
                 fields.value_bytes,
                 fields.operations,
             ),
+            value_pool: None,
+            sample_every: 0,
         })
+    }
+
+    pub(crate) fn configure_fixture(
+        &mut self,
+        pool: Option<std::sync::Arc<crate::byte_pool::BytePool>>,
+        sample_every: usize,
+    ) {
+        self.value_pool = pool;
+        self.sample_every = sample_every;
+    }
+
+    fn sample(&self, slot: Slot) -> Option<std::time::Instant> {
+        (self.sample_every != 0 && slot.0.is_multiple_of(self.sample_every as u64))
+            .then(std::time::Instant::now)
     }
 
     pub fn next_slot(&self) -> Slot {
@@ -342,10 +369,13 @@ impl CanonicalApplication {
         // Pin the group independently of decoded input and position storage.
         let mut replies = OriginReplies::new(&positions).map_err(CanonicalBoundaryError::Wire)?;
         let operations = normalized(command);
+        let started = self.sample(slot);
         let installed = self
             .order
             .install_full(slot.0, batch, &operations[..count])
             .map_err(CanonicalBoundaryError::Install)?;
+        let apply_ns = started.map(|t| t.elapsed().as_nanos());
+        let encode_started = started.map(|_| std::time::Instant::now());
         match installed {
             Installed::Replay => Ok(OriginInstall::Replay),
             Installed::Applied {
@@ -370,6 +400,13 @@ impl CanonicalApplication {
                 }
                 drop(positions);
                 drop(decoded);
+                if let (Some(apply_ns), Some(encode_started)) = (apply_ns, encode_started) {
+                    let encoded: usize = replies.frames().map(<[u8]>::len).sum();
+                    eprintln!(
+                        "rabia_canonical_stage route=origin slot={} ops={count} apply_ns={apply_ns} encode_ns={} encoded_bytes={encoded} reserved_bytes={}",
+                        slot.0, encode_started.elapsed().as_nanos(), replies.reserved_bytes()
+                    );
+                }
                 Ok(OriginInstall::Applied { batch, replies })
             }
             _ => Err(CanonicalBoundaryError::Position),
@@ -390,15 +427,28 @@ impl CanonicalApplication {
             return Err(CanonicalBoundaryError::BodyKind);
         }
         let outcome = if let Some(body) = body {
-            let command = CommandBatch::decode(body, self.policy.commands())
-                .map_err(CanonicalBoundaryError::Wire)?;
+            let started = self.sample(slot);
+            let command = CommandBatch::decode_with_value_pool(
+                body,
+                self.policy.commands(),
+                self.value_pool.as_ref(),
+            )
+            .map_err(CanonicalBoundaryError::Wire)?;
             let count = command.operations().len();
             // MAX_BATCH is checked by the shared canonical parser. Borrow
             // keys/values from the immutable decoded command. No heap
             // operation descriptor array or origin reservation is needed.
             let operations = normalized(&command);
-            self.order
-                .install_discard(slot.0, batch, &operations[..count])
+            let decoded_ns = started.map(|t| t.elapsed().as_nanos());
+            let apply_started = started.map(|_| std::time::Instant::now());
+            let result = self.order.install_discard(slot.0, batch, &operations[..count]);
+            if let (Some(decoded_ns), Some(apply_started)) = (decoded_ns, apply_started) {
+                eprintln!(
+                    "rabia_canonical_stage route=nonorigin slot={} ops={count} decode_ns={decoded_ns} apply_ns={} replay={}",
+                    slot.0, apply_started.elapsed().as_nanos(), u8::from(matches!(result, Ok(Discarded::Replay)))
+                );
+            }
+            result
         } else {
             self.order.install_discard(slot.0, None, &[])
         }

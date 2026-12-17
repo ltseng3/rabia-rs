@@ -148,11 +148,14 @@ impl CommandBatch {
             }
             Ok(next)
         })?;
-        let mut bytes = Vec::with_capacity(length);
+        let mut bytes = exact_vec(length)?;
         bytes.extend_from_slice(&COMMAND_MAGIC);
         bytes.extend_from_slice(&[VERSION, count]);
         for op in operations {
             put_operation(&mut bytes, op);
+        }
+        if bytes.len() != length || bytes.capacity() != length {
+            return Err(WireError::Allocation);
         }
         let payload =
             SharedPayload::from_vec(bytes, limits.batch_bytes).ok_or(WireError::SizeLimit)?;
@@ -162,6 +165,14 @@ impl CommandBatch {
     /// Validate the entire existing payload before retaining any individual
     /// values. A transport must separately bound frame allocation at ingress.
     pub fn decode(payload: SharedPayload, limits: CommandLimits) -> Result<Self, WireError> {
+        Self::decode_with_value_pool(payload, limits, None)
+    }
+
+    pub(crate) fn decode_with_value_pool(
+        payload: SharedPayload,
+        limits: CommandLimits,
+        pool: Option<&std::sync::Arc<crate::byte_pool::BytePool>>,
+    ) -> Result<Self, WireError> {
         let bytes = payload.as_slice();
         let (mut reader, count) = command_reader(bytes, limits)?;
         let count_usize = usize::from(count);
@@ -171,7 +182,7 @@ impl CommandBatch {
         read_commands(&mut reader, count, limits, |fields| checked.push(fields))?;
         let mut fields = exact_vec(count_usize)?;
         for field in checked {
-            fields.push(field.retain_value(bytes, limits.value_bytes)?);
+            fields.push(field.retain_value(bytes, limits.value_bytes, pool)?);
         }
         Ok(Self { payload, fields })
     }
@@ -202,7 +213,12 @@ impl SpanFields {
 }
 
 impl Fields<Range<usize>> {
-    fn retain_value(self, bytes: &[u8], limit: usize) -> Result<Fields<SharedPayload>, WireError> {
+    fn retain_value(
+        self,
+        bytes: &[u8],
+        limit: usize,
+        pool: Option<&std::sync::Arc<crate::byte_pool::BytePool>>,
+    ) -> Result<Fields<SharedPayload>, WireError> {
         Ok(match self {
             Self::Range {
                 span,
@@ -226,13 +242,24 @@ impl Fields<Range<usize>> {
                     if input.len() > limit {
                         return Err(WireError::SizeLimit);
                     }
+                    // Reserve independent backing before constructing the Vec.
+                    // No origin reply credit is needed on non-origin replicas.
+                    let reservation = match pool {
+                        Some(pool) => Some(pool.reserve(input.len()).ok_or(WireError::Allocation)?),
+                        None => None,
+                    };
                     let mut owned = exact_vec(input.len())?;
                     // Vec's public no-growth guarantee applies to push
                     // with spare capacity, not arbitrary bulk insertion.
                     for byte in input {
                         owned.push(*byte);
                     }
-                    SharedPayload::from_vec(owned, limit).ok_or(WireError::SizeLimit)?
+                    match reservation {
+                        Some(reservation) => reservation
+                            .publish_unique(owned)
+                            .ok_or(WireError::Allocation)?,
+                        None => SharedPayload::from_vec(owned, limit).ok_or(WireError::SizeLimit)?,
+                    }
                 },
                 prev_kv,
             },

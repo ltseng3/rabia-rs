@@ -5158,3 +5158,50 @@ then broad/keys/count-only shapes and five replicas. Preserve
 independent state/ingress/history/delivery charges and exact
 semantics; no production activation or performance acceptance
 from these finite smoke results. README-only evidence update.
+
+## V16b.3b.5b / V16b.6a — opt-in decoded-value backing domain and sampled stages (candidate)
+
+Parent c1de3a0022c32b4e0320d42184adaef9e6af3584; prior
+qualified executable 904540059832baae085cfd7ffca99f8961c01831.
+Private fixture only: RABIA_CANONICAL_TEST_VALUE_BYTES=0 (default)
+retains the prior behavior; a nonzero local capacity activates a
+separate BytePool for independent decoded Put value allocations.
+Reserve length plus existing 192 B accounting overhead before
+allocating; exact_vec checks reported capacity. publish_unique tracks
+the actual shared owner by Weak without content deduplication.
+The same pool is used for local pre-order decode and remote
+post-order decode. Shared backing stays tracked through state
+installation and any later image owner, until all strong owners
+are gone and lazy collection reclaims charge. Existing reply
+charges are deliberately not discounted. No local wait; pre-order
+exhaustion refuses admission as Busy; post-order exhaustion is
+the existing fatal boundary error, not an application error.
+This is an opt-in local experiment capacity (not negotiated state
+limit, no change to deterministic policy or recovery). Configure
+generously; never assume availability if it is exhausted.
+Inline materialized images, key/index storage, allocator overhead,
+and broad execution scratch are NOT covered by this domain.
+Tracking metadata is charged by existing allowance, not a proved
+physical bound; lazy collection can scan many expired records.
+No general cross-domain ownership theorem claimed. Verified
+application source and all 126 proof controls unchanged.
+Unit test covers equal-value independent allocations and credit
+survival across simulated state/response ownership transfers.
+Command encoder requests exact buffer capacity and checks the
+final reported length/capacity, but bulk inserts still need an
+explicit no-growth construction audit; raw production ingress
+and decoder already use exact capacity + single-element push.
+
+RABIA_V16_SAMPLE_EVERY=N samples origin install and completion/
+encoding separately, nonorigin decode/normalization and execution,
+and per-connection write groups. Origin stage logs report actual
+framed bytes versus conservative group charge. Writer samples
+include instantaneous reply semaphore used bytes (not peak).
+Sampled backing pool snapshots retain existing bounded prefix
+semantics, not full live value accounting if incomplete. Sampling
+disabled by default; no timestamp calls on unsampled origin
+stages. Timing includes caller-side checks/loops as labeled, not
+exclusive CPU time. Eprintln and pool scans perturb sampled runs;
+compare disabled and sampled trials separately. No allocation
+count, actual application Vec capacity enforcement or broad
+reusable scratch closure yet. Exact CI required.

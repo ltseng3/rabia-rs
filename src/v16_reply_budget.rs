@@ -207,6 +207,11 @@ impl ReplyBudget {
         })
     }
 
+    /// Instantaneous modeled charge, not RSS or a physical high-water mark.
+    pub(crate) fn used_bytes(&self) -> usize {
+        self.capacity - self.permits.available_permits()
+    }
+
     /// `transport_bytes` is the upper bound on additional chargeable encoded
     /// data that can coexist with the ordered result, including any framing.
     /// Local capacity refusal happens before submission and never becomes an
@@ -574,6 +579,15 @@ impl ReplyBudget {
         policy: Policy,
         body: SharedPayload,
     ) -> Result<AdmittedCommand, ReserveError> {
+        self.try_admit_command_with_pool(policy, body, None)
+    }
+
+    pub(crate) fn try_admit_command_with_pool(
+        &self,
+        policy: Policy,
+        body: SharedPayload,
+        pool: Option<&Arc<crate::byte_pool::BytePool>>,
+    ) -> Result<AdmittedCommand, ReserveError> {
         if !policy.is_canonical() {
             return Err(ReserveError::InvalidCommand);
         }
@@ -588,7 +602,8 @@ impl ReplyBudget {
             *slot = Some(PositionCharge::new(policy, *form).ok_or(ReserveError::TooLarge)?);
         }
         let positions = self.reserve_charges(&charges[..count])?;
-        let command = CommandBatch::decode(body, policy.commands()).map_err(|error| {
+        let command = CommandBatch::decode_with_value_pool(body, policy.commands(), pool)
+            .map_err(|error| {
             if error == WireError::Allocation {
                 ReserveError::Allocation
             } else {
@@ -820,6 +835,10 @@ impl OriginReplies {
         }
         self.frames.push(frame);
         Ok(())
+    }
+
+    pub(crate) fn reserved_bytes(&self) -> usize {
+        self._credit._permit.num_permits()
     }
 
     pub fn frames(&self) -> impl ExactSizeIterator<Item = &[u8]> {
