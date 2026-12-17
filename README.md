@@ -5247,3 +5247,50 @@ run 50103689212 failed exact rustfmt and a collapsible_if lint
 in sampled pool reporting. Apply the exact four formatting
 diffs and equivalent let-chain. No semantic or proof change.
 Full formal 50103689231 was running at first inspection.
+
+### Native-load CloudLab controller
+
+experiments/canonical_load.py is a separate bounded test controller
+for the documented three physical replicas (nodes 0--2, node4
+load generator). Defaults to dry-run; explicit --execute only
+on exclusive hosts. Builds exact fixture and native client once,
+copies identical fixture bytes with checksum verification, checks
+controller private route and replica private addresses/distinct
+boot IDs. Unique deployment/trial directories, fresh config and
+state per case, no blanket kills, SSH -n/DEVNULL, watchdog and
+targeted executable-identity cleanup; uncertain cleanup aborts
+the sweep. Retains files on hosts for diagnosis, no remote
+deletion. Captures logs, exact revision, binary checksums, client
+histogram, trial settings, raw /proc status/stat (RSS high-water
+and cumulative CPU ticks, not exclusive interval CPU), client
+/usr/bin/time -v and topology. Requires unique explicit PASS and
+consistent counters/histogram, never accepts exit zero alone.
+No unrelated traffic or same key namespace; no five-replica
+physical support yet. --local exercises three processes on one
+host and is not physical throughput. No automatic archive on
+failure; preserve the whole --out directory including partial
+evidence, and package from the shell.
+
+Initial suggested node4 run (after CI green, clean worktree):
+```sh
+OUT="$HOME/canonical-load-$(date -u +%Y%m%dT%H%M%SZ)"
+python3 experiments/canonical_load.py --out "$OUT" \
+  --case 4,32,16,8,mixed --case 16,128,64,8,mixed \
+  --case 16,384,64,8,mixed
+python3 experiments/canonical_load.py --execute --out "$OUT" \
+  --case 4,32,16,8,mixed --case 16,128,64,8,mixed \
+  --case 16,384,64,8,mixed
+tar -czf "$OUT.tar.gz" -C "$(dirname "$OUT")" "$(basename "$OUT")"
+sha256sum "$OUT.tar.gz"
+```
+Default 512 MiB reply budget (larger than smoke), value-pool and
+stage sampling OFF. Run a matched second invocation at one
+representative case with --sample-every 128 and separately
+--value-pool-mib 512, preserving all settings. Do not compare
+sampled/unsampled runs as identical. Constant values/prebuilt
+command bodies intentionally reduce client encode overhead but
+can favor existing retained-body dedup; not a representative
+variable-value workload or a matched open-loop legacy benchmark.
+Initial results guide the next performance step; no thresholds
+changed. Actual broad application Vec capacity and scratch
+enforcement remain open; no new proof trust or changed theorem.
