@@ -5947,3 +5947,10 @@ rustfmt edits and narrowly permit only manual_unwrap_or_default and
 collapsible_if on that routine to retain explicit proof-bearing
 branches/constructors. No verification bypass or behavior change.
 Re-run exact-revision qualification.
+
+The source auditor rejected the proposed lint allowance (Range run
+50149714545). Keep the audit whitelist unchanged: initialize explicit
+empty storage then replace it on Some, and use a single tuple pattern
+for output recycling. Update mutation anchors only to match the new
+indentation; all intentional faults remain the same. No lint
+suppression remains. Re-run the full executable and mutation gates.
