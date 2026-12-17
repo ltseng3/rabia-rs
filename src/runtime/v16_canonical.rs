@@ -4,7 +4,8 @@
 use super::*;
 use crate::MAX_BATCH;
 use crate::v16_policy::{
-    CanonicalApplication, NonOriginInstall, OriginInstall, Policy, PreparedOrigin, UnassignedOrigin,
+    CanonicalApplication, DeferredOrigin, NonOriginInstall, OriginInstall, PendingOriginResults,
+    Policy, PreparedOrigin, UnassignedOrigin,
 };
 use crate::v16_reply_budget::{OriginReplies, ReplyBudget, ReserveError};
 use std::sync::Mutex;
@@ -15,6 +16,7 @@ const CLIENT_MAGIC: &[u8; 6] = b"\0\0R16C";
 pub(super) struct Group {
     admitted: UnassignedOrigin,
     reply: oneshot::Sender<OriginReplies>,
+    encoder: Option<mpsc::OwnedPermit<EncodeWork>>,
     credit: AdmissionCredit,
     count: usize,
     queued: Option<Instant>,
@@ -23,8 +25,28 @@ pub(super) struct Group {
 pub(super) struct Pending {
     prepared: PreparedOrigin,
     reply: oneshot::Sender<OriginReplies>,
+    encoder: Option<mpsc::OwnedPermit<EncodeWork>>,
     // Admission capacity is held until the group has actually executed.
     _credit: AdmissionCredit,
+}
+
+pub(super) struct EncodeWork {
+    work: PendingOriginResults,
+    reply: oneshot::Sender<OriginReplies>,
+    queued: Option<Instant>,
+}
+
+pub(super) fn run_encoder(mut rx: mpsc::Receiver<EncodeWork>) -> io::Result<()> {
+    while let Some(item) = rx.blocking_recv() {
+        if let Some(queued) = item.queued {
+            eprintln!("rabia_canonical_encoder queue_ns={}", queued.elapsed().as_nanos());
+        }
+        let OriginInstall::Applied { replies, .. } = item.work.encode() else {
+            return Err(invalid("encoder received replay"));
+        };
+        let _ = item.reply.send(replies);
+    }
+    Err(invalid("canonical encoder stopped"))
 }
 
 pub(super) type PendingMap = Arc<Mutex<BTreeMap<BatchId, Pending>>>;
@@ -36,6 +58,7 @@ pub(super) fn pending_map() -> PendingMap {
 #[derive(Clone)]
 pub(super) struct Ingress {
     input: mpsc::Sender<Group>,
+    encoder: Option<mpsc::Sender<EncodeWork>>,
     operations: Arc<Semaphore>,
     bytes: Arc<Semaphore>,
     retained: Arc<BytePool>,
@@ -57,9 +80,11 @@ impl Ingress {
         policy: Policy,
         budget: Arc<ReplyBudget>,
         value_pool: Option<Arc<BytePool>>,
+        encoder: Option<mpsc::Sender<EncodeWork>>,
     ) -> Self {
         Self {
             input,
+            encoder,
             operations: admission.credits.clone(),
             bytes: admission.bytes.clone(),
             retained: admission.retained.clone(),
@@ -99,6 +124,18 @@ impl Ingress {
             Err(mpsc::error::TrySendError::Full(_)) => return refuse(Refusal::Busy),
             Err(mpsc::error::TrySendError::Closed(_)) => return Err(invalid("ordering stopped")),
         };
+        // Reserve the actual downstream queue slot before ordering.
+        // An accepted group can never block apply on encoder capacity.
+        let encoder = match &self.encoder {
+            Some(sender) => match sender.clone().try_reserve_owned() {
+                Ok(permit) => Some(permit),
+                Err(mpsc::error::TrySendError::Full(_)) => return refuse(Refusal::Busy),
+                Err(mpsc::error::TrySendError::Closed(_)) => {
+                    return Err(invalid("canonical encoder stopped"));
+                }
+            },
+            None => None,
+        };
         let admitted = match UnassignedOrigin::admit_with_pool(
             self.policy,
             &self.budget,
@@ -114,6 +151,7 @@ impl Ingress {
         input.send(Group {
             admitted,
             reply,
+            encoder,
             credit: AdmissionCredit {
                 _operations: operations,
                 _bytes: bytes,
@@ -165,6 +203,7 @@ pub(super) async fn run_router(
                 Pending {
                     prepared,
                     reply: group.reply,
+                    encoder: group.encoder,
                     _credit: group.credit,
                 },
             );
@@ -235,24 +274,34 @@ pub(super) fn run_application(
                 };
                 if let Some(registration) = registration {
                     // No lock across execution, encoding, or writer I/O.
-                    let outcome = owner.install_origin_decided(
+                    let outcome = owner.install_origin_results(
                         slot,
                         batch,
                         &body,
                         policy.peer_descriptor(),
                         registration.prepared,
                     );
-                    match outcome {
-                        OriginInstall::Applied {
-                            batch: actual,
-                            replies,
-                        } if actual == batch => {
-                            executed += count as u64;
-                            // Cancellation does not cancel ordered application.
-                            // Failed send destroys the encoded group and credit.
-                            let _ = registration.reply.send(replies);
-                        }
-                        _ => return Err(invalid("unexpected registered origin outcome")),
+                    let DeferredOrigin::Applied(work) = outcome else {
+                        return Err(invalid("unexpected registered origin outcome"));
+                    };
+                    executed += count as u64;
+                    if let Some(permit) = registration.encoder {
+                        let queued = (metrics.v16_sample_every != 0
+                            && slot.0.is_multiple_of(metrics.v16_sample_every as u64))
+                        .then(Instant::now);
+                        // Infallible capacity handoff, no await. Worker exit
+                        // is supervised. Even a canceled client is encoded
+                        // and checked; only delivery can be discarded.
+                        drop(permit.send(EncodeWork {
+                            work,
+                            reply: registration.reply,
+                            queued,
+                        }));
+                    } else {
+                        let OriginInstall::Applied { replies, .. } = work.encode() else {
+                            return Err(invalid("unexpected origin encoding outcome"));
+                        };
+                        let _ = registration.reply.send(replies);
                     }
                 } else {
                     match owner.install_decided(
@@ -374,10 +423,17 @@ async fn client_connection(s: TcpStream, admission: Ingress) -> io::Result<()> {
                 continue;
             }
         };
-        let replies = timeout(Duration::from_secs(30), receiver)
-            .await
-            .map_err(io::Error::other)?
-            .map_err(io::Error::other)?;
+        let replies = match timeout(Duration::from_secs(30), receiver).await {
+            Ok(Ok(replies)) => replies,
+            Ok(Err(error)) => {
+                eprintln!("rabia_canonical_close stage=reply reason=sender_closed");
+                return Err(io::Error::other(error));
+            }
+            Err(error) => {
+                eprintln!("rabia_canonical_close stage=reply reason=deadline");
+                return Err(io::Error::other(error));
+            }
+        };
         groups = groups.wrapping_add(1);
         let sample = admission.metrics.v16_sample_every != 0
             && groups.is_multiple_of(admission.metrics.v16_sample_every);
@@ -465,7 +521,11 @@ mod tests {
     fn canonical_tcp_process_smoke() {
         let driver =
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("checks/canonical_tcp_smoke.py");
-        for (replicas, lanes, pool) in [("3", "1", "0"), ("5", "4", "0"), ("3", "4", "1")] {
+        for (replicas, lanes, pool, encoder) in [
+            ("3", "1", "0", "0"),
+            ("5", "4", "0", "0"),
+            ("3", "4", "1", "8"),
+        ] {
             let status = std::process::Command::new("python3")
                 .arg(&driver)
                 .args([
@@ -475,6 +535,8 @@ mod tests {
                     lanes,
                     "--value-pool-mib",
                     pool,
+                    "--encoder-slots",
+                    encoder,
                     "--binary",
                 ])
                 .arg(std::env::current_exe().unwrap())
@@ -512,6 +574,8 @@ mod tests {
                 "--value-pool-mib",
                 "4",
                 "--native-load",
+                "--encoder-slots",
+                "8",
                 "--binary",
             ])
             .arg(std::env::current_exe().unwrap())

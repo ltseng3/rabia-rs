@@ -2045,6 +2045,20 @@ async fn serve_mode(
     } else {
         None
     };
+    let canonical_encoder = if canonical.is_some() {
+        let slots = setting_range("RABIA_CANONICAL_TEST_ENCODER_SLOTS", 0, 0, MAX_QUEUE)?;
+        if slots == 0 {
+            None
+        } else {
+            let (tx, rx) = mpsc::channel(slots);
+            worker("rabia-encode", fault_tx.clone(), move || {
+                v16_canonical::run_encoder(rx)
+            })?;
+            Some(tx)
+        }
+    } else {
+        None
+    };
     let canonical_pending = canonical.map(|_| v16_canonical::pending_map());
     let m = metrics.clone();
     if let (Some(policy), Some(pending)) = (canonical, canonical_pending.clone()) {
@@ -2091,8 +2105,14 @@ async fn serve_mode(
         drop(input_rx);
         drop(reply_tx);
         let (input, rx) = mpsc::channel(queue);
-        let ingress =
-            v16_canonical::Ingress::new(&admission, input, policy, budget, canonical_pool);
+        let ingress = v16_canonical::Ingress::new(
+            &admission,
+            input,
+            policy,
+            budget,
+            canonical_pool,
+            canonical_encoder,
+        );
         let m = metrics.clone();
         worker("rabia-router", fault_tx.clone(), move || {
             io_runtime("rabia-router", 1)?.block_on(v16_canonical::run_router(

@@ -85,6 +85,7 @@ def parse():
     p.add_argument("--reply-mib", type=int, default=512)
     p.add_argument("--value-pool-mib", type=int, default=0)
     p.add_argument("--sample-every", type=int, default=0)
+    p.add_argument("--encoder-slots", type=int, default=0)
     p.add_argument("--peer-port", type=int, default=19470)
     p.add_argument("--fixture-bin", type=Path, help="local testing only, with --local")
     p.add_argument("--load-bin", type=Path, help="local testing only, with --local")
@@ -96,6 +97,7 @@ def parse():
             1 <= a.workers <= 32 and 1 <= a.client_workers <= 32 and
             1 <= a.load_workers <= 32 and 1 <= a.reply_mib <= 2048 and
             0 <= a.value_pool_mib <= 2048 and 0 <= a.sample_every <= 65536 and
+            0 <= a.encoder_slots <= 4096 and
             1024 <= a.peer_port < 65535):
         p.error("settings outside bounded experimental ranges")
     if bool(a.fixture_bin) != bool(a.load_bin) or ((a.fixture_bin or a.load_bin) and not a.local):
@@ -151,6 +153,7 @@ def settings(a, c):
         RABIA_CANONICAL_TEST_REPLY_BYTES=str(a.reply_mib * MIB),
         RABIA_CANONICAL_TEST_VALUE_BYTES=str(a.value_pool_mib * MIB),
         RABIA_V16_SAMPLE_EVERY=str(a.sample_every),
+        RABIA_CANONICAL_TEST_ENCODER_SLOTS=str(a.encoder_slots),
         RABIA_CLIENT_CONNECTIONS=str(max(128, (c["clients"] + 2) // 3 + 8)),
     )
 
@@ -331,6 +334,7 @@ def main():
     a = parse()
     print(json.dumps(dict(cases=a.cases, local=a.local, hosts=HOSTS if not a.local else [],
                           sample_every=a.sample_every, value_pool_mib=a.value_pool_mib,
+                          encoder_slots=a.encoder_slots,
                           reply_mib=a.reply_mib, execute=a.execute), indent=2), flush=True)
     if not a.execute:
         return

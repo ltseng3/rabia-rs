@@ -371,6 +371,7 @@ impl PositionCharge {
             .checked_add(size_of::<ReservedPositions>())?
             // These group owners are conservatively charged per position.
             .checked_add(size_of::<crate::v16_policy::PreparedOrigin>())?
+            .checked_add(size_of::<crate::v16_policy::PendingOriginResults>())?
             .checked_add(size_of::<OriginReplies>())?
             .checked_add(size_of::<ReservedReplyPosition>())?
             .checked_add(size_of::<PositionedReply>())?

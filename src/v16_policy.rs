@@ -4,7 +4,9 @@ use crate::payload::SharedPayload;
 use crate::v16_application::{
     CanonicalInstallError, CanonicalOrder, Discarded, Installed, Limits, Operation, Span,
 };
-use crate::v16_reply_budget::{AdmittedCommand, OriginReplies, ReplyBudget, ReserveError};
+use crate::v16_reply_budget::{
+    AdmittedCommand, BudgetedCommand, OriginReplies, ReplyBudget, ReserveError, ReservedPositions,
+};
 use crate::v16_wire::{CommandBatch, CommandLimits, WireError, reply_max_bytes, validate_command};
 use crate::{MAX_BATCH, Slot, binary};
 
@@ -246,6 +248,96 @@ pub enum OriginInstall {
     },
 }
 
+/// A full installed outcome, never a second executable command. Field
+/// order keeps results and their array credited even if the queue is
+/// destroyed or encoding fails. No independent result escape.
+pub(crate) struct PendingOriginResults {
+    results: Vec<Result<crate::v16_application::Applied, crate::v16_application::Error>>,
+    positions: ReservedPositions,
+    decoded: BudgetedCommand,
+    batch: BatchId,
+    slot: Slot,
+    apply_ns: Option<u128>,
+}
+
+pub(crate) enum DeferredOrigin {
+    Replay,
+    Applied(PendingOriginResults),
+}
+
+impl PendingOriginResults {
+    fn try_encode(self) -> Result<OriginInstall, CanonicalBoundaryError> {
+        let mut replies =
+            OriginReplies::new(&self.positions).map_err(CanonicalBoundaryError::Wire)?;
+        let Self {
+            results,
+            mut positions,
+            decoded,
+            batch,
+            slot,
+            apply_ns,
+        } = self;
+        // A separately declared pin must outlive iterator destruction
+        // on every error return; decoded and positions remain live here.
+        let count = results.len();
+        let encode_started = apply_ns.map(|_| std::time::Instant::now());
+        let mut descriptor_bytes = 0usize;
+        if apply_ns.is_some() {
+            descriptor_bytes = results.capacity()
+                * size_of::<Result<crate::v16_application::Applied, crate::v16_application::Error>>();
+            for applied in results.iter().flatten() {
+                descriptor_bytes +=
+                    applied.changes.capacity() * size_of::<crate::v16_application::Change>();
+                let capacity = match &applied.response {
+                    crate::v16_application::Response::Range { entries, .. } => entries.capacity(),
+                    crate::v16_application::Response::DeleteRange { previous, .. } => {
+                        previous.capacity()
+                    }
+                    crate::v16_application::Response::Put { .. } => 0,
+                };
+                descriptor_bytes += capacity * size_of::<crate::v16_application::Entry>();
+            }
+        }
+        for (offset, (position, result)) in positions.by_ref().zip(results).enumerate() {
+            let position = position
+                .bind(batch, offset)
+                .map_err(|_| CanonicalBoundaryError::Position)?;
+            let positioned = position
+                .complete(batch, offset, result)
+                .map_err(|_| CanonicalBoundaryError::Position)?;
+            let encoded = positioned
+                .encode()
+                .map_err(|_| CanonicalBoundaryError::Encoding)?;
+            replies
+                .push(encoded)
+                .map_err(CanonicalBoundaryError::Wire)?;
+        }
+        drop(positions);
+        drop(decoded);
+        if let (Some(apply_ns), Some(encode_started)) = (apply_ns, encode_started) {
+            let encoded: usize = replies.frames().map(<[u8]>::len).sum();
+            eprintln!(
+                "rabia_canonical_stage route=origin slot={} ops={count} apply_ns={apply_ns} encode_ns={} descriptor_bytes={descriptor_bytes} encoded_bytes={encoded} reserved_bytes={}",
+                slot.0,
+                encode_started.elapsed().as_nanos(),
+                replies.reserved_bytes()
+            );
+        }
+        Ok(OriginInstall::Applied { batch, replies })
+    }
+
+    pub(crate) fn encode(self) -> OriginInstall {
+        let slot = self.slot;
+        match self.try_encode() {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                eprintln!("fatal canonical completion at slot {}: {error:?}", slot.0);
+                std::process::exit(70);
+            }
+        }
+    }
+}
+
 /// Inactive canonical application boundary. The caller owns the independent
 /// ingress-body credit and establishes genuine decision provenance and the
 /// exact origin/recipient mapping. Both routes use one authoritative store.
@@ -352,6 +444,40 @@ impl CanonicalApplication {
         peer_descriptor: &[u8],
         prepared: PreparedOrigin,
     ) -> Result<OriginInstall, CanonicalBoundaryError> {
+        match self.try_install_origin_results(slot, batch, body, peer_descriptor, prepared)? {
+            DeferredOrigin::Replay => Ok(OriginInstall::Replay),
+            DeferredOrigin::Applied(work) => work.try_encode(),
+        }
+    }
+
+    pub(crate) fn install_origin_results(
+        &mut self,
+        slot: Slot,
+        batch: BatchId,
+        body: &SharedPayload,
+        peer_descriptor: &[u8],
+        prepared: PreparedOrigin,
+    ) -> DeferredOrigin {
+        match self.try_install_origin_results(slot, batch, body, peer_descriptor, prepared) {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                eprintln!(
+                    "fatal canonical origin install at slot {}: {error:?}",
+                    slot.0
+                );
+                std::process::exit(70);
+            }
+        }
+    }
+
+    fn try_install_origin_results(
+        &mut self,
+        slot: Slot,
+        batch: BatchId,
+        body: &SharedPayload,
+        peer_descriptor: &[u8],
+        prepared: PreparedOrigin,
+    ) -> Result<DeferredOrigin, CanonicalBoundaryError> {
         if !self.policy.accepts_peer(peer_descriptor) || self.policy != prepared.policy {
             return Err(CanonicalBoundaryError::PolicyMismatch);
         }
@@ -360,14 +486,12 @@ impl CanonicalApplication {
         if batch != prepared.batch || !prepared.body().exact_eq(body) {
             return Err(CanonicalBoundaryError::OriginMismatch);
         }
-        let (decoded, mut positions) = prepared.admitted.into_parts();
+        let (decoded, positions) = prepared.admitted.into_parts();
         let command = decoded.command();
         let count = command.operations().len();
         if positions.len() != count {
             return Err(CanonicalBoundaryError::Position);
         }
-        // Pin the group independently of decoded input and position storage.
-        let mut replies = OriginReplies::new(&positions).map_err(CanonicalBoundaryError::Wire)?;
         let operations = normalized(command);
         let started = self.sample(slot);
         let installed = self
@@ -375,65 +499,20 @@ impl CanonicalApplication {
             .install_full(slot.0, batch, &operations[..count])
             .map_err(CanonicalBoundaryError::Install)?;
         let apply_ns = started.map(|t| t.elapsed().as_nanos());
-        let encode_started = started.map(|_| std::time::Instant::now());
         match installed {
-            Installed::Replay => Ok(OriginInstall::Replay),
+            Installed::Replay => Ok(DeferredOrigin::Replay),
             Installed::Applied {
                 batch: actual,
                 results,
             } if actual == batch && results.len() == count && results.capacity() == count => {
-                // The full result array is already allocated at this
-                // boundary. Reject unexpected reported spare capacity
-                // before releasing the group's reservation.
-                // The decoded command pins the reservation throughout
-                // consumption and destruction of the entire results array.
-                let mut descriptor_bytes = 0usize;
-                if started.is_some() {
-                    descriptor_bytes = results.capacity()
-                        * size_of::<
-                            Result<crate::v16_application::Applied, crate::v16_application::Error>,
-                        >();
-                    for applied in results.iter().flatten() {
-                        descriptor_bytes += applied.changes.capacity()
-                            * size_of::<crate::v16_application::Change>();
-                        let capacity = match &applied.response {
-                            crate::v16_application::Response::Range { entries, .. } => {
-                                entries.capacity()
-                            }
-                            crate::v16_application::Response::DeleteRange { previous, .. } => {
-                                previous.capacity()
-                            }
-                            crate::v16_application::Response::Put { .. } => 0,
-                        };
-                        descriptor_bytes += capacity * size_of::<crate::v16_application::Entry>();
-                    }
-                }
-                for (offset, (position, result)) in positions.by_ref().zip(results).enumerate() {
-                    let position = position
-                        .bind(batch, offset)
-                        .map_err(|_| CanonicalBoundaryError::Position)?;
-                    let positioned = position
-                        .complete(batch, offset, result)
-                        .map_err(|_| CanonicalBoundaryError::Position)?;
-                    let encoded = positioned
-                        .encode()
-                        .map_err(|_| CanonicalBoundaryError::Encoding)?;
-                    replies
-                        .push(encoded)
-                        .map_err(CanonicalBoundaryError::Wire)?;
-                }
-                drop(positions);
-                drop(decoded);
-                if let (Some(apply_ns), Some(encode_started)) = (apply_ns, encode_started) {
-                    let encoded: usize = replies.frames().map(<[u8]>::len).sum();
-                    eprintln!(
-                        "rabia_canonical_stage route=origin slot={} ops={count} apply_ns={apply_ns} encode_ns={} descriptor_bytes={descriptor_bytes} encoded_bytes={encoded} reserved_bytes={}",
-                        slot.0,
-                        encode_started.elapsed().as_nanos(),
-                        replies.reserved_bytes()
-                    );
-                }
-                Ok(OriginInstall::Applied { batch, replies })
+                Ok(DeferredOrigin::Applied(PendingOriginResults {
+                    results,
+                    positions,
+                    decoded,
+                    batch,
+                    slot,
+                    apply_ns,
+                }))
             }
             _ => Err(CanonicalBoundaryError::Position),
         }

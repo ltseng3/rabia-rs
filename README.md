@@ -5576,3 +5576,47 @@ Metadata capacity/allocator slack not proved; fixed accounting
 allowance remains conservative, not an RSS bound. No proof or
 trust changes. Exact CI required; compare pool-on trials with
 the prior implementation under matched successful load.
+
+## V16b.4d.1 — separate ordered installation from completion/encoding (candidate)
+
+Private fixture only, optional RABIA_CANONICAL_TEST_ENCODER_SLOTS
+(default zero = inline completion, positive bounded queue size).
+Refactor the actual canonical origin installer to return an
+opaque PendingOriginResults with the full installed result array,
+reserved positions and decoded command. The array precedes both
+credit owners in field drop order. No independent result escape
+or new state transition. Completion still validates every exact
+position, reported capacity and frame; the inline adapter calls
+the same encoder. Replay has no result group. Charge the new
+group owner conservatively per position; reserve exact encoded
+frame array in completion. Full result materialization remains.
+
+Ingress obtains the actual bounded mpsc OwnedPermit before
+admission/order, in addition to existing operation/byte/body/
+reply credits. Registration carries that unique queue slot to
+the application owner. Apply sends installed work synchronously
+using the reserved slot (no capacity wait, no new allocation
+reservation after order); the dedicated supervised encoder
+thread completes it and hands the credited group to the original
+oneshot. Cancellation does not skip application or validation.
+The queue is FIFO with one encoder and one ordered owner; per
+connection still one outstanding group. Queue capacity counts
+pre-order reservations plus queued items, not in-flight encoding.
+Local exhaustion before order is Busy, not replicated error.
+Unexpected ordered or encoding faults remain fail-stop.
+Log actual reply deadline vs sender closure to distinguish the
+previous EOF hypothesis. Sampled encoder queue age complements
+existing stages. No consensus, transport, recovery or policy change.
+
+Potential benefit: overlap origin completion/encoding with
+execution of subsequent local/nonlocal slots. Cost: one thread,
+handoff/cache movement, queue residence and possibly longer
+retained old-value lifetime, extra group accounting, pre-order
+slot pressure. Inline path also uses the refactored owner and
+may have slightly different overhead; keep 9aafe3ea baseline.
+No safe coalescing/splitting, incremental verified result
+consumption, general capacity theorem or production activation
+yet. Local 3-replica correctness and native-load CI exercise
+encoder slots and value pool; other smoke cases retain inline.
+Controller --encoder-slots selects matched private trials.
+Exact CI and explicit lifetime/saturation tests required.
