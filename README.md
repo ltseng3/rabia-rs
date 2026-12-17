@@ -5321,3 +5321,22 @@ included. Controller captures partial output on timeout, checks
 hash failure before ldd, allows explicit local existing-binary
 test mode on a dirty tree (never physical deployment); all
 physical runs still require clean tracked source.
+
+### Native client I/O and changing-value refinement
+
+Use 64 KiB BufReader per connection to amortize framed TCP reads
+without unbounded buffers or pipelined requests. Prebuilt request
+layout retains checked Put-value offsets. Before each group patch
+only the first min(8,value_bytes) bytes to the next per-key
+version, using the low-order big-endian bytes. Expected Range
+value is regenerated from the last successful version. An
+explicit refusal leaves versions unchanged. The rest of each
+value is fixed. This avoids identical successive write-bearing
+bodies for value widths >=8 (shorter widths wrap) and still
+avoids per-group serialization/allocation. Exact read-only bodies
+necessarily repeat. Unit test decodes all four patched patterns
+at 1/8/256/4096-byte values and checks original positions/bytes.
+The client pays bounded per-Put patch work and retains up to
+64 KiB read buffer per connection; client CPU/RSS still needs
+measurement. This supersedes the constant-value limitation for
+write-bearing groups in the earlier candidate description.

@@ -6,7 +6,7 @@ use rabia_rs::v16_wire::{CommandBatch, CommandLimits};
 use std::io;
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 use tokio::task::JoinSet;
 use tokio::time::{sleep, timeout};
@@ -100,13 +100,13 @@ struct KeyState {
 }
 
 struct Client {
-    socket: TcpStream,
+    socket: BufReader<TcpStream>,
     keys: Vec<[u8; 16]>,
     value: Vec<u8>,
     state: Vec<KeyState>,
     last_revision: i64,
     // Prebuilt immutable bodies; no command serialization in measured loop.
-    requests: [Vec<u8>; 4],
+    requests: [Request; 4],
     reply: Vec<u8>,
     workload: Workload,
 }
@@ -128,7 +128,29 @@ fn writes(pattern: usize, offset: usize) -> bool {
     }
 }
 
-fn request(keys: &[[u8; 16]], value: &SharedPayload, pattern: usize) -> io::Result<Vec<u8>> {
+struct Request {
+    bytes: Vec<u8>,
+    value_offsets: Vec<Option<usize>>,
+}
+
+fn version_prefix(version: i64, value: &mut [u8]) {
+    let encoded = version.to_be_bytes();
+    let length = value.len().min(encoded.len());
+    value[..length].copy_from_slice(&encoded[encoded.len() - length..]);
+}
+
+impl Request {
+    fn refresh(&mut self, states: &[KeyState], value_len: usize) {
+        let prefix = value_len.min(8);
+        for (offset, state) in self.value_offsets.iter().zip(states) {
+            if let Some(offset) = offset {
+                version_prefix(state.version + 1, &mut self.bytes[*offset..*offset + prefix]);
+            }
+        }
+    }
+}
+
+fn request(keys: &[[u8; 16]], value: &SharedPayload, pattern: usize) -> io::Result<Request> {
     let operations: Vec<_> = keys
         .iter()
         .enumerate()
@@ -154,7 +176,31 @@ fn request(keys: &[[u8; 16]], value: &SharedPayload, pattern: usize) -> io::Resu
     let mut framed = Vec::with_capacity(4 + body.len());
     framed.extend_from_slice(&(body.len() as u32).to_be_bytes());
     framed.extend_from_slice(body);
-    Ok(framed)
+    // Fixed exact-key command layout, with all offsets checked against
+    // the original serialized body before using them in the hot loop.
+    let mut cursor = 9usize;
+    let mut value_offsets = Vec::with_capacity(keys.len());
+    for (offset, key) in keys.iter().enumerate() {
+        if writes(pattern, offset) {
+            let start = cursor + 2 + 4 + key.len() + 4;
+            let end = start + value.as_slice().len();
+            if framed.get(start..end) != Some(value.as_slice()) {
+                return Err(bad("Put patch offset disagrees with codec"));
+            }
+            value_offsets.push(Some(start));
+            cursor = end;
+        } else {
+            value_offsets.push(None);
+            cursor += 2 + 8 + 1 + 4 + key.len();
+        }
+    }
+    if cursor != framed.len() {
+        return Err(bad("command patch layout length mismatch"));
+    }
+    Ok(Request {
+        bytes: framed,
+        value_offsets,
+    })
 }
 
 struct Reader<'a>(&'a [u8]);
@@ -270,7 +316,7 @@ impl Client {
             request(&keys, &payload, 3)?,
         ];
         Ok(Self {
-            socket,
+            socket: BufReader::with_capacity(64 * 1024, socket),
             keys,
             value,
             state: vec![KeyState::default(); c.group],
@@ -282,7 +328,9 @@ impl Client {
     }
 
     async fn exchange(&mut self, pattern: usize) -> io::Result<Outcome> {
-        self.socket.write_all(&self.requests[pattern]).await?;
+        let request = &mut self.requests[pattern];
+        request.refresh(&self.state, self.value.len());
+        self.socket.get_mut().write_all(&request.bytes).await?;
         for (offset, state) in self.state.iter_mut().enumerate() {
             let length = self.socket.read_u32().await? as usize;
             if length == 0 || length > self.reply.len() {
@@ -296,6 +344,9 @@ impl Client {
                     4 => Ok(Outcome::TooLarge),
                     _ => Err(bad("unknown pre-order refusal")),
                 };
+            }
+            if !writes(pattern, offset) {
+                version_prefix(state.version, &mut self.value);
             }
             validate(
                 body,
@@ -530,6 +581,42 @@ mod tests {
         assert!(validate(&put, b"k", b"v", &mut state, &mut rev, true).is_err());
         range.push(0);
         assert!(validate(&range, b"k", b"v", &mut state, &mut rev, false).is_err());
+    }
+
+    #[test]
+    fn patch_changes_only_original_put_value_fields() {
+        for size in [1, 8, 256, 4096] {
+            let keys = [[3; 16], [4; 16], [5; 16]];
+            let value = SharedPayload::from_vec(vec![9; size], size).unwrap();
+            let states = [
+                KeyState { version: 1, ..KeyState::default() },
+                KeyState { version: 2, ..KeyState::default() },
+                KeyState { version: 3, ..KeyState::default() },
+            ];
+            for pattern in 0..4 {
+                let mut request = request(&keys, &value, pattern).unwrap();
+                request.refresh(&states, size);
+                let body = &request.bytes[4..];
+                let decoded = CommandBatch::decode(
+                    SharedPayload::from_vec(body.to_vec(), body.len()).unwrap(),
+                    LIMITS,
+                ).unwrap();
+                for (offset, op) in decoded.operations().enumerate() {
+                    if writes(pattern, offset) {
+                        let Operation::Put { key, value, prev_kv } = op else {
+                            panic!("expected Put");
+                        };
+                        let mut expected = vec![9; size];
+                        version_prefix(states[offset].version + 1, &mut expected);
+                        assert_eq!(key, keys[offset]);
+                        assert_eq!(value.as_slice(), expected);
+                        assert!(!prev_kv);
+                    } else {
+                        assert!(matches!(op, Operation::Range { span: Span::Exact(key), limit: 0, keys_only: false, count_only: false } if key == keys[offset]));
+                    }
+                }
+            }
+        }
     }
 
     #[test]
