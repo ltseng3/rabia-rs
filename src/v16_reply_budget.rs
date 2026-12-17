@@ -204,7 +204,16 @@ pub struct PositionCharge {
     frame_bytes: usize,
     backing_bytes: usize,
     scratch_bytes: usize,
+    response_capacity: usize,
+    change_capacity: usize,
     total: usize,
+}
+
+// Explicit allowance for spare capacity of the current Vec-based full
+// result. Completion checks it; we do not assert a portable allocator or
+// growth-factor theorem. The transient allocation proof is a later gate.
+fn item_capacity(count: usize) -> Option<usize> {
+    if count == 0 { Some(0) } else { count.max(4).checked_mul(2) }
 }
 
 impl PositionCharge {
@@ -219,7 +228,21 @@ impl PositionCharge {
     fn new(policy: Policy, operation: &Operation<'_>) -> Option<Self> {
         let limits = policy.application();
         let fields = policy.commands();
-        let shape = reply_shape(operation, limits);
+        let mut shape = reply_shape(operation, limits);
+        // Every logical image costs at least its 24 metadata bytes.
+        shape.responses = shape.responses.min(limits.response_bytes / 24);
+        shape.images = shape.images.min(limits.change_bytes / 24);
+        // Put has one change even though it can have two images; zero
+        // budget still reserves a change item conservatively.
+        if shape.fixed == 29 {
+            shape.changes = shape.changes.min(shape.images);
+            shape.scratch_entries = shape.scratch_entries.min(shape.images);
+            shape.responses = shape.responses.min(shape.changes);
+        }
+        let response_capacity = if shape.fixed == 18 { 0 } else {
+            item_capacity(shape.responses)?
+        };
+        let change_capacity = item_capacity(shape.changes)?;
         let backing = fields.key_bytes.checked_add(fields.value_bytes)?;
         let full_image = backing.checked_add(24)?;
         let response_image = if shape.keys_only {
@@ -245,10 +268,10 @@ impl PositionCharge {
         // Delete preflight stages full images. Range has an output Vec;
         // count one additional item buffer for growth/handoff. Also charge
         // one independent decoded input per position (including read bounds).
-        let scratch_bytes = shape.scratch_entries
+        let scratch_bytes = item_capacity(shape.scratch_entries)?
             .checked_mul(size_of::<Entry>().checked_add(backing_per_image)?)?
-            .checked_add(shape.responses.checked_mul(size_of::<Entry>())?)?
-            .checked_add(shape.changes.checked_mul(size_of::<Change>())?)?
+            .checked_add(response_capacity.checked_mul(size_of::<Entry>())?)?
+            .checked_add(change_capacity.checked_mul(size_of::<Change>())?)?
             .checked_add(fields.key_bytes.checked_mul(2)?)?
             .checked_add(fields.value_bytes)?
             .checked_add(size_of::<Operation<'_>>())?
@@ -258,13 +281,14 @@ impl PositionCharge {
             .checked_add(size_of::<PositionedReply>())?
             .checked_add(size_of::<EncodedReply>())?
             .checked_add(size_of::<Result<Applied, Error>>())?
-            .checked_add(shape.responses.checked_mul(size_of::<Entry>())?)?
-            .checked_add(shape.changes.checked_mul(size_of::<Change>())?)?
+            .checked_add(response_capacity.checked_mul(size_of::<Entry>())?)?
+            .checked_add(change_capacity.checked_mul(size_of::<Change>())?)?
             .checked_add(response_bytes)?.checked_add(change_bytes)?
             .checked_add(backing_bytes)?.checked_add(scratch_bytes)?
             .checked_add(frame_bytes)?;
         Some(Self { shape, key_bytes: fields.key_bytes, value_bytes: fields.value_bytes,
-            response_bytes, change_bytes, frame_bytes, backing_bytes, scratch_bytes, total })
+            response_bytes, change_bytes, frame_bytes, backing_bytes, scratch_bytes,
+            response_capacity, change_capacity, total })
     }
 
     fn entry_bytes(&self, entry: &Entry) -> Option<usize> {
@@ -283,7 +307,7 @@ impl PositionCharge {
     // result and credit are returned to the caller on failure.
     fn accepts(&self, result: &Result<Applied, Error>) -> bool {
         let Ok(applied) = result else { return true; };
-        if applied.changes.capacity() > self.shape.changes {
+        if applied.changes.len() > self.shape.changes || applied.changes.capacity() > self.change_capacity {
             return false;
         }
         let (responses, capacity, response_bytes) = match &applied.response {
@@ -303,7 +327,7 @@ impl PositionCharge {
         };
         let images = applied.changes.iter().flat_map(|c| c.before.iter().chain(c.after.iter()));
         let image_count = images.clone().count();
-        responses <= self.shape.responses && capacity <= self.shape.responses
+        responses <= self.shape.responses && capacity <= self.response_capacity
             && response_bytes.is_some_and(|n| n <= self.response_bytes)
             && image_count <= self.shape.images
             && self.entries_bytes(images).is_some_and(|n| n <= self.change_bytes)
@@ -533,7 +557,8 @@ mod tests {
     use crate::PeerId;
     use crate::kv::RequestId;
     use crate::payload::SharedPayload;
-    use crate::v16_application::{Response, Span};
+    use crate::v16_application::{Application, Span};
+    use crate::v16_wire::CommandLimits;
     use tokio::sync::oneshot;
 
     const LIMITS: Limits = Limits {
@@ -560,6 +585,124 @@ mod tests {
             value,
             prev_kv: true,
         }
+    }
+
+    fn canonical_policy() -> Policy {
+        Policy::new(
+            Limits {
+                scan_entries: 32,
+                delete_entries: 16,
+                response_bytes: 4096,
+                change_bytes: 8192,
+            },
+            CommandLimits {
+                batch_bytes: 4096,
+                operations: MAX_BATCH,
+                key_bytes: 16,
+                value_bytes: 32,
+            },
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn canonical_charges_distinguish_operation_shape_and_preserve_credit() {
+        let policy = canonical_policy();
+        let value = SharedPayload::from_vec(vec![0, 255, 1], 3).unwrap();
+        let ops = [
+            Operation::Range { span: Span::From(b"a"), limit: 0, keys_only: false, count_only: true },
+            Operation::Range { span: Span::Exact(b"a"), limit: 0, keys_only: false, count_only: false },
+            Operation::Range { span: Span::From(b"a"), limit: 0, keys_only: false, count_only: false },
+            Operation::Put { key: b"a", value: &value, prev_kv: false },
+            Operation::Put { key: b"a", value: &value, prev_kv: true },
+            Operation::DeleteRange { span: Span::From(b"a"), prev_kv: false },
+            Operation::DeleteRange { span: Span::From(b"a"), prev_kv: true },
+        ];
+        let command = CommandBatch::encode(&ops, policy.commands()).unwrap();
+        let charges = command_position_charges(policy, &command).unwrap();
+        assert_eq!(charges.len(), ops.len());
+        assert_eq!(charges[0].frame_bytes(), 30);
+        assert!(charges[0].total_bytes() < charges[1].total_bytes());
+        assert!(charges[1].total_bytes() < charges[2].total_bytes());
+        assert_eq!(charges[3].frame_bytes(), 18);
+        assert!(charges[3].total_bytes() < charges[4].total_bytes());
+        assert_eq!(charges[5].frame_bytes(), 29);
+        assert!(charges[5].total_bytes() < charges[6].total_bytes());
+        let total = charges.iter().map(PositionCharge::total_bytes).sum();
+        assert!(matches!(
+            ReplyBudget::new(total - 1).unwrap().try_reserve_command_positions(policy, &command),
+            Err(ReserveError::TooLarge)
+        ));
+        let budget = ReplyBudget::new(total).unwrap();
+        let positions = budget.try_reserve_command_positions(policy, &command).unwrap();
+        assert!(matches!(budget.try_reserve_command_positions(policy, &command), Err(ReserveError::Busy)));
+        // Admission was on an empty map. Populate after reserving to ensure
+        // execution-time state, not admission-time presence, drives results.
+        let mut app = Application::new(policy.application());
+        for key in [b"a", b"b", b"c"] {
+            app.apply(Operation::Put { key, value: &value, prev_kv: false }).unwrap();
+        }
+        let mut encoded = Vec::new();
+        for (index, (pos, op)) in positions.into_iter().zip(command.operations()).enumerate() {
+            let result = app.apply(op);
+            let expected = crate::v16_wire::encoded_reply_len(&result).unwrap();
+            let mut old = vec![0; charges[index].frame_bytes()];
+            let written = crate::v16_wire::encode_reply(&result, &mut old).unwrap();
+            assert_eq!(written, expected);
+            let id = batch(1 + index as u64 / 2);
+            let offset = index % 2;
+            let position = pos.bind(id, offset).ok().unwrap();
+            let reply = position.complete(id, offset, result).ok().unwrap().encode().ok().unwrap();
+            assert_eq!(reply.buffer.len(), expected);
+            assert_eq!(reply.as_bytes(), &old[..written]);
+            encoded.push(reply);
+        }
+        while encoded.len() > 1 {
+            encoded.pop();
+            assert!(matches!(budget.try_reserve_command_positions(policy, &command), Err(ReserveError::Busy)));
+        }
+        drop(encoded);
+        assert!(budget.try_reserve_command_positions(policy, &command).is_ok());
+    }
+
+    #[test]
+    fn shaped_completion_refuses_wrong_identity_and_unbounded_backing() {
+        let policy = canonical_policy();
+        let op = Operation::Range { span: Span::Exact(b"a"), limit: 0, keys_only: false, count_only: false };
+        let command = CommandBatch::encode(&[op], policy.commands()).unwrap();
+        let total = command_position_charges(policy, &command).unwrap()[0].total_bytes();
+        let budget = ReplyBudget::new(total).unwrap();
+        let pos = budget.try_reserve_command_positions(policy, &command).unwrap().pop().unwrap();
+        let pos = pos.bind(batch(1), 0).ok().unwrap();
+        let failure = pos.complete(batch(2), 0, Err(Error::EmptyKey)).err().unwrap();
+        assert_eq!(failure.reason, PositionFailure::Identity);
+        let mut app = Application::new(policy.application());
+        let mut bytes = Vec::with_capacity(1024);
+        bytes.push(7);
+        let value = SharedPayload::from_vec(bytes, 1).unwrap();
+        app.apply(Operation::Put { key: b"a", value: &value, prev_kv: false }).unwrap();
+        let result = app.apply(command.operations().next().unwrap());
+        let failure = failure.position.complete(batch(1), 0, result).err().unwrap();
+        assert_eq!(failure.reason, PositionFailure::ResourceBound);
+        assert!(failure.result.is_ok());
+        assert!(matches!(budget.try_reserve_command_positions(policy, &command), Err(ReserveError::Busy)));
+        drop(failure);
+        assert!(budget.try_reserve_command_positions(policy, &command).is_ok());
+    }
+
+    #[test]
+    fn shaped_admission_revalidates_policy_and_rejects_overflow() {
+        let policy = canonical_policy();
+        let command = CommandBatch::encode(&[Operation::Range {
+            span: Span::From(b"abc"), limit: 0, keys_only: true, count_only: false,
+        }], policy.commands()).unwrap();
+        let smaller = Policy::new(policy.application(), CommandLimits {
+            key_bytes: 1, ..policy.commands()
+        }).unwrap();
+        assert_eq!(command_position_charges(smaller, &command), Err(ReserveError::InvalidCommand));
+        let point = Policy::point(policy.application(), policy.commands()).unwrap();
+        assert_eq!(command_position_charges(point, &command), Err(ReserveError::InvalidCommand));
+        assert!(item_capacity(usize::MAX).is_none());
     }
 
     #[test]

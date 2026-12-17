@@ -38,6 +38,17 @@ class QualificationTests(unittest.TestCase):
         cap = [x for x in plan if x[:2] == ("capacity", "c")]
         self.assertNotEqual(cap[0][3], cap[2][3])
 
+    def test_subsequent_candidate_carries_all_deferred_workloads(self):
+        arms = (("baseline", "a" * 40), ("candidate", "b" * 40))
+        plan = plan_cases(self.c, self.d, 3, 5, arms)
+        controls = [x for x in plan if x[0] == "controls"]
+        self.assertEqual(len(controls), 60)
+        self.assertEqual({x[1] for x in controls}, {
+            "keys-1k", "keys-16k", "keys-131k", "empty", "threshold-9",
+            "heap-32", "heap-256", "heap-4096", "read-miss", "write-only",
+        })
+        self.assertEqual({(x[3], x[4]) for x in controls}, set(arms))
+
     def test_audit_validates_profiles_counts_and_flags(self):
         suite = dict(self.c, offered_ops_s=[1_300_000])
         case = cases(suite.copy(), self.topo)[0]

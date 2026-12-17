@@ -68,19 +68,19 @@ def order(items, rep, index):
     return items[offset:] + items[:offset]
 
 
-def plan_cases(c, d, reps, headline_reps):
+def plan_cases(c, d, reps, headline_reps, arms=ARMS):
     cases = []
     for rep in range(headline_reps):
         for wi, (label, template) in enumerate((("c", c), ("d", d))):
             rates = template["offered_ops_s"] if rep < reps else [2_050_000]
-            for arm, sha in order(ARMS, rep, wi):
+            for arm, sha in order(arms, rep, wi):
                 suite = dict(template, offered_ops_s=rates, repetitions=1,
                              seed=2026 + rep * 1000003,
                              name=f"2c6-{label}-{arm}-r{rep+1}")
                 cases.append(("capacity", label, rep, arm, sha, suite))
     for rep in range(reps):
         for wi, (label, keys, kb, vb, writes, rate) in enumerate(CONTROLS):
-            for arm, sha in order(ARMS, rep, wi):
+            for arm, sha in order(arms, rep, wi):
                 suite = dict(c, keys=keys, key_bytes=kb, value_bytes=vb,
                              write_pct=writes, offered_ops_s=[rate], repetitions=1,
                              seed=2026 + rep * 1000003,
@@ -191,20 +191,26 @@ def main():
                    help="repeatable; default all, in fixed priority order")
     p.add_argument("--dry-run", action="store_true", help="plan only; no SSH, build or deployment")
     p.add_argument("--out", type=Path)
+    p.add_argument("--candidate", default=CANDIDATE, help="exact subsequent candidate revision")
+    p.add_argument("--baseline", default=BASE, help="matched capacity/control baseline revision")
     args = p.parse_args()
     if not 1 <= args.reps <= args.headline_reps <= 10:
         p.error("require 1 <= reps <= headline-reps <= 10")
     repo = Path(git(Path.cwd(), "rev-parse", "--show-toplevel"))
     if git(repo, "diff", "HEAD", "--name-only"):
         p.error("controller checkout has modified tracked files")
-    for sha in (BASE, STORAGE, CANDIDATE):
+    candidate = git(repo, "rev-parse", "--verify", args.candidate + "^{commit}")
+    baseline = git(repo, "rev-parse", "--verify", args.baseline + "^{commit}")
+    arms = ARMS if (baseline, candidate) == (BASE, CANDIDATE) else (
+        ("baseline", baseline), ("candidate", candidate))
+    for sha in (baseline, STORAGE, candidate):
         git(repo, "cat-file", "-e", sha + "^{commit}")
     def load_suite(name):
-        return json.loads(git(repo, "show", CANDIDATE + ":experiments/suites/" + name))
+        return json.loads(git(repo, "show", candidate + ":experiments/suites/" + name))
     c = load_suite("v16-point-capacity-c.json")
     d = load_suite("v16-point-capacity-d.json")
     stages = tuple(s for s in STAGES if not args.stage or s in args.stage)
-    cases = [x for x in plan_cases(c, d, args.reps, args.headline_reps) if x[0] in stages]
+    cases = [x for x in plan_cases(c, d, args.reps, args.headline_reps, arms) if x[0] in stages]
     # All high-rate deployments use the original 5s duration/1GiB bounds.
     for _, _, _, _, _, suite in cases:
         if suite["duration_seconds"] != 5 or suite["repetitions"] != 1:
@@ -228,7 +234,7 @@ def main():
     dump(root / "plan.json", {"driver_commit": git(repo, "rev-parse", "HEAD"),
          "stages": stages, "reps": args.reps, "headline_reps": args.headline_reps,
          "cases": cases, "kernel_shapes": KERNEL_SHAPES,
-         "history_workloads": HISTORY, "candidate": CANDIDATE})
+         "history_workloads": HISTORY, "candidate": candidate, "baseline": baseline})
     shutil.copy2(Path(__file__), root / "driver.py")
     rows, flags = [], []
     scratch = Path(tempfile.mkdtemp(prefix="rabia-2c6-worktrees-"))
@@ -243,7 +249,7 @@ def main():
     def history(stage, workloads, reps):
         log = root / (stage + ".log")
         cmd = [sys.executable, "-B", "-u", "experiments/v16_d_repeat.py",
-               "--candidate", CANDIDATE, "--reps", str(reps),
+               "--candidate", candidate, "--reps", str(reps),
                "--operation-mix-controls"]
         for workload in workloads:
             cmd += ["--workload", workload]
@@ -300,7 +306,7 @@ def main():
         for index, (keys, size) in enumerate(KERNEL_SHAPES):
             for reverse in (0, 1):
                 for mix in (0, 50, 100):
-                    for arm, sha in order((("5d2", STORAGE), ("5d3", CANDIDATE)), reverse, index):
+                    for arm, sha in order((("5d2", STORAGE), ("candidate", candidate)), reverse, index):
                         env = {"RABIA_INLINE_DIAG_KEYS": str(keys),
                                "RABIA_INLINE_DIAG_VALUE_BYTES": str(size),
                                "RABIA_INLINE_DIAG_BLOCKS": "2048" if size >= 256 else "8192",
