@@ -37,6 +37,8 @@ pub enum ReserveError {
     InvalidCommand,
     TooLarge,
     Busy,
+    /// Local allocation refused; not a deterministic application error.
+    Allocation,
 }
 
 /// A single-use reservation tied to the application policy and group size.
@@ -91,6 +93,41 @@ pub struct UnboundReplyPosition {
     charge: Option<PositionCharge>,
 }
 
+/// Owns the position array AND a group pin. The iterator allocation
+/// is destroyed before credit, even after all elements have been moved
+/// out or cancelled. No raw Vec or IntoIter can escape this wrapper.
+pub struct ReservedPositions {
+    positions: std::vec::IntoIter<UnboundReplyPosition>,
+    credit: ReplyCredit,
+}
+
+impl ReservedPositions {
+    pub fn pop(&mut self) -> Option<UnboundReplyPosition> {
+        self.next_back()
+    }
+}
+
+impl Iterator for ReservedPositions {
+    type Item = UnboundReplyPosition;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.positions.next()
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.positions.size_hint()
+    }
+}
+
+impl DoubleEndedIterator for ReservedPositions {
+    fn next_back(&mut self) -> Option<Self::Item> {
+        self.positions.next_back()
+    }
+}
+
+impl ExactSizeIterator for ReservedPositions {}
+impl std::iter::FusedIterator for ReservedPositions {}
+
 /// The reservation for one immutable batch position after routing.
 pub struct ReservedReplyPosition {
     batch: BatchId,
@@ -140,6 +177,7 @@ pub enum EncodeError<E> {
     Encoder(E),
     LengthExceedsBound { reported: usize, bound: usize },
     LengthMismatch { reported: usize, expected: usize },
+    Allocation,
 }
 
 /// A transport encoding failure with the original applied result and credit.
@@ -201,7 +239,7 @@ impl ReplyBudget {
         &self,
         limits: Limits,
         operation_count: usize,
-    ) -> Result<Vec<UnboundReplyPosition>, ReserveError> {
+    ) -> Result<ReservedPositions, ReserveError> {
         if !(1..=MAX_BATCH).contains(&operation_count) {
             return Err(ReserveError::InvalidOperationCount);
         }
@@ -210,13 +248,19 @@ impl ReplyBudget {
         let total =
             position_bytes(transport_bytes, operation_count).ok_or(ReserveError::TooLarge)?;
         let reservation = self.try_reserve_group(limits, operation_count, total)?;
-        Ok((0..operation_count)
-            .map(|_| UnboundReplyPosition {
+        let mut positions = crate::v16_wire::exact_vec(operation_count)
+            .map_err(|_| ReserveError::Allocation)?;
+        for _ in 0..operation_count {
+            positions.push(UnboundReplyPosition {
                 credit: reservation.credit(),
                 transport_bytes,
                 charge: None,
-            })
-            .collect())
+            });
+        }
+        Ok(ReservedPositions {
+            positions: positions.into_iter(),
+            credit: reservation.credit,
+        })
     }
 }
 
@@ -299,6 +343,8 @@ impl PositionCharge {
             .checked_add(size_of::<PositionCharge>())?
             .checked_add(owner_bytes)?;
         let total = size_of::<UnboundReplyPosition>()
+            // Charge the group storage owner conservatively per position.
+            .checked_add(size_of::<ReservedPositions>())?
             .checked_add(size_of::<ReservedReplyPosition>())?
             .checked_add(size_of::<PositionedReply>())?
             .checked_add(size_of::<EncodedReply>())?
@@ -416,27 +462,26 @@ pub fn command_position_charges(
     if command.operations().len() != count {
         return Err(ReserveError::InvalidCommand);
     }
-    command
-        .operations()
-        .map(|op| {
-            if let Operation::Put { value, .. } = &op
-                && value.capacity() > policy.commands().value_bytes
-            {
-                return Err(ReserveError::TooLarge);
-            }
-            PositionCharge::new(policy, reply_form(&op)).ok_or(ReserveError::TooLarge)
-        })
-        .collect()
+    let mut charges = crate::v16_wire::exact_vec(count).map_err(|_| ReserveError::Allocation)?;
+    for op in command.operations() {
+        if let Operation::Put { value, .. } = &op
+            && value.capacity() > policy.commands().value_bytes
+        {
+            return Err(ReserveError::TooLarge);
+        }
+        charges.push(PositionCharge::new(policy, reply_form(&op)).ok_or(ReserveError::TooLarge)?);
+    }
+    Ok(charges)
 }
 
 impl ReplyBudget {
     fn reserve_charges(
         &self,
-        charges: Vec<PositionCharge>,
-    ) -> Result<Vec<UnboundReplyPosition>, ReserveError> {
+        charges: &[Option<PositionCharge>],
+    ) -> Result<ReservedPositions, ReserveError> {
         let total = charges
             .iter()
-            .try_fold(0usize, |n, c| n.checked_add(c.total))
+            .try_fold(0usize, |n, c| n.checked_add(c.as_ref()?.total))
             .filter(|&n| n <= self.capacity)
             .and_then(|n| u32::try_from(n).ok())
             .ok_or(ReserveError::TooLarge)?;
@@ -446,14 +491,20 @@ impl ReplyBudget {
         let credit = ReplyCredit {
             _permit: Arc::new(permit),
         };
-        Ok(charges
-            .into_iter()
-            .map(|charge| UnboundReplyPosition {
+        let mut positions =
+            crate::v16_wire::exact_vec(charges.len()).map_err(|_| ReserveError::Allocation)?;
+        for charge in charges {
+            let charge = charge.ok_or(ReserveError::InvalidCommand)?;
+            positions.push(UnboundReplyPosition {
                 credit: credit.clone(),
                 transport_bytes: charge.frame_bytes,
                 charge: Some(charge),
-            })
-            .collect())
+            });
+        }
+        Ok(ReservedPositions {
+            positions: positions.into_iter(),
+            credit,
+        })
     }
 }
 
@@ -461,8 +512,8 @@ impl ReplyBudget {
 /// admission is exposed. The router must preserve this pairing through
 /// subsequent splitting/coalescing and immutable BatchId assignment.
 pub struct AdmittedCommand {
-    // Drop the whole position array while the command still pins the group.
-    positions: Vec<UnboundReplyPosition>,
+    // Both split owners retain independent pins.
+    positions: ReservedPositions,
     command: BudgetedCommand,
 }
 
@@ -481,11 +532,9 @@ impl BudgetedCommand {
 }
 
 impl AdmittedCommand {
-    /// The router must retain a group pin while destroying the returned
-    /// position array, or transfer that array to separately charged storage.
-    /// Individual positions keep their own credits, but cannot by themselves
-    /// account for the Vec allocation after its final element is destroyed.
-    pub fn into_parts(self) -> (BudgetedCommand, Vec<UnboundReplyPosition>) {
+    /// Both returned owners independently pin their storage. Drop the
+    /// drained position iterator promptly; it still owns its allocation.
+    pub fn into_parts(self) -> (BudgetedCommand, ReservedPositions) {
         (self.command, self.positions)
     }
 }
@@ -502,20 +551,29 @@ impl ReplyBudget {
         if !policy.is_canonical() {
             return Err(ReserveError::InvalidCommand);
         }
-        let forms = crate::v16_wire::command_reply_forms(body.as_slice(), policy.commands())
-            .map_err(|_| ReserveError::InvalidCommand)?;
-        let charges = forms
-            .iter()
-            .map(|form| PositionCharge::new(policy, *form).ok_or(ReserveError::TooLarge))
-            .collect::<Result<Vec<_>, _>>()?;
-        let positions = self.reserve_charges(charges)?;
-        let command = CommandBatch::decode(body, policy.commands())
-            .map_err(|_| ReserveError::InvalidCommand)?;
+        let (forms, count) =
+            crate::v16_wire::command_reply_forms(body.as_slice(), policy.commands())
+                .map_err(|_| ReserveError::InvalidCommand)?;
+        let forms = &forms[..count];
+        // MAX_BATCH stack slots, independent of untrusted byte lengths.
+        // No heap charge descriptors are created before acquiring credit.
+        let mut charges = [None; MAX_BATCH];
+        for (slot, form) in charges.iter_mut().zip(forms) {
+            *slot = Some(PositionCharge::new(policy, *form).ok_or(ReserveError::TooLarge)?);
+        }
+        let positions = self.reserve_charges(&charges[..count])?;
+        let command = CommandBatch::decode(body, policy.commands()).map_err(|error| {
+            if error == WireError::Allocation {
+                ReserveError::Allocation
+            } else {
+                ReserveError::InvalidCommand
+            }
+        })?;
         if command.operations().len() != forms.len() {
             return Err(ReserveError::InvalidCommand);
         }
-        for (form, operation) in forms.into_iter().zip(command.operations()) {
-            if reply_form(&operation) != form {
+        for (form, operation) in forms.iter().zip(command.operations()) {
+            if reply_form(&operation) != *form {
                 return Err(ReserveError::InvalidCommand);
             }
             if let Operation::Put { value, .. } = operation
@@ -526,7 +584,7 @@ impl ReplyBudget {
         }
         // Nonempty validated command. Pin the group for decoded inputs
         // independently of the lifetime of its pending/output positions.
-        let credit = positions[0].credit.clone();
+        let credit = positions.credit.clone();
         Ok(AdmittedCommand {
             command: BudgetedCommand {
                 command,
@@ -604,6 +662,7 @@ impl PositionedReply {
 
 fn position_bytes(transport_bytes: usize, count: usize) -> Option<usize> {
     transport_bytes
+        .checked_add(size_of::<ReservedPositions>())?
         .checked_add(size_of::<ReservedReplyPosition>())?
         .checked_add(size_of::<PositionedReply>())?
         .checked_mul(count)
@@ -696,7 +755,10 @@ fn encode_fixed<E>(
     bound: usize,
     encoder: impl FnOnce(&mut [u8]) -> Result<usize, E>,
 ) -> Result<(Box<[u8]>, usize), EncodeError<E>> {
-    let mut buffer = vec![0; bound].into_boxed_slice();
+    let mut buffer = crate::v16_wire::exact_vec(bound).map_err(|_| EncodeError::Allocation)?;
+    buffer.resize(bound, 0);
+    // Length equals checked capacity: conversion does not reallocate.
+    let mut buffer = buffer.into_boxed_slice();
     let len = encoder(&mut buffer).map_err(EncodeError::Encoder)?;
     if len > bound {
         return Err(EncodeError::LengthExceedsBound {
@@ -929,6 +991,50 @@ mod tests {
     }
 
     #[test]
+    fn drained_position_storage_keeps_credit_until_destroyed() {
+        let policy = canonical_policy();
+        let value = SharedPayload::from_vec(vec![7; 32], 32).unwrap();
+        let command = CommandBatch::encode(&[put(&value), put(&value)], policy.commands()).unwrap();
+        let total = command_position_charges(policy, &command)
+            .unwrap()
+            .iter()
+            .map(PositionCharge::total_bytes)
+            .sum();
+        let budget = ReplyBudget::new(total).unwrap();
+        let (decoded, mut positions) = budget
+            .try_admit_command(policy, command.payload().share())
+            .ok()
+            .unwrap()
+            .into_parts();
+        drop(decoded);
+        drop(positions.next().unwrap());
+        drop(positions.pop().unwrap());
+        assert_eq!(positions.len(), 0);
+        assert_eq!(budget.permits.available_permits(), 0);
+        assert!(matches!(
+            budget.try_admit_command(policy, command.payload().share()),
+            Err(ReserveError::Busy)
+        ));
+        drop(positions);
+        assert_eq!(budget.permits.available_permits(), total);
+    }
+
+    #[test]
+    fn exact_allocation_refusal_never_calls_encoder() {
+        assert!(matches!(
+            crate::v16_wire::exact_vec::<u8>(usize::MAX),
+            Err(WireError::Allocation)
+        ));
+        let result = encode_fixed::<()>(usize::MAX, |_| panic!("encoder called after refusal"));
+        assert!(matches!(result, Err(EncodeError::Allocation)));
+        for count in [0, 1, 16, MAX_BATCH] {
+            let values = crate::v16_wire::exact_vec::<PositionCharge>(count).unwrap();
+            assert_eq!(values.capacity(), count);
+            assert!(values.is_empty());
+        }
+    }
+
+    #[test]
     fn position_charge_diagnostic() {
         // Illustrative wide policy only; not an activated runtime default.
         let policy = Policy::new(
@@ -1105,11 +1211,7 @@ mod tests {
             .unwrap();
         }
         let mut encoded = Vec::new();
-        for (index, (pos, op)) in positions
-            .into_iter()
-            .zip(admitted.command().operations())
-            .enumerate()
-        {
+        for (index, (pos, op)) in positions.zip(admitted.command().operations()).enumerate() {
             let result = app.apply(op);
             let expected = crate::v16_wire::encoded_reply_len(&result).unwrap();
             let mut old = vec![0; charges[index].frame_bytes()];
@@ -1168,6 +1270,7 @@ mod tests {
             .unwrap()
             .into_parts();
         let pos = positions.pop().unwrap();
+        drop(positions);
         drop(admitted);
         let pos = pos.bind(batch(1), 0).ok().unwrap();
         let failure = pos
@@ -1397,11 +1500,13 @@ mod tests {
         let first_charge = group_charge(LIMITS, 2, position_bytes(bound, 2).unwrap()).unwrap();
         let second_charge = group_charge(LIMITS, 1, position_bytes(bound, 1).unwrap()).unwrap();
         let budget = ReplyBudget::new(first_charge + second_charge).unwrap();
-        let mut first = budget.try_reserve_positions(LIMITS, 2).unwrap().into_iter();
-        let mut second = budget.try_reserve_positions(LIMITS, 1).unwrap().into_iter();
+        let mut first = budget.try_reserve_positions(LIMITS, 2).unwrap();
+        let mut second = budget.try_reserve_positions(LIMITS, 1).unwrap();
         let first0 = first.next().unwrap().bind(batch(1), 0).ok().unwrap();
         let first1 = first.next().unwrap().bind(batch(2), 0).ok().unwrap();
         let second0 = second.next().unwrap().bind(batch(2), 1).ok().unwrap();
+        drop(first);
+        drop(second);
         let mismatch = first1
             .complete(batch(2), 1, Err(Error::EmptyKey))
             .err()

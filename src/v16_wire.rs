@@ -55,6 +55,23 @@ pub enum WireError {
     InvalidCommand,
     SizeLimit,
     OutputTooSmall,
+    /// Local allocation refusal or unexpected reported capacity.
+    Allocation,
+}
+
+// Ordinary Rust resource guard, not a new Verus capacity specification.
+// On an empty non-ZST Vec, request exactly count elements and reject
+// reported allocator slack before materializing any elements. Callers
+// must never push more than count. Allocator metadata/RSS are excluded.
+pub(crate) fn exact_vec<T>(count: usize) -> Result<Vec<T>, WireError> {
+    let mut values = Vec::new();
+    values
+        .try_reserve_exact(count)
+        .map_err(|_| WireError::Allocation)?;
+    if size_of::<T>() != 0 && values.capacity() != count {
+        return Err(WireError::Allocation);
+    }
+    Ok(values)
 }
 
 enum SpanFields {
@@ -120,12 +137,15 @@ impl CommandBatch {
     pub fn decode(payload: SharedPayload, limits: CommandLimits) -> Result<Self, WireError> {
         let bytes = payload.as_slice();
         let (mut reader, count) = command_reader(bytes, limits)?;
-        let mut checked = Vec::with_capacity(usize::from(count));
+        let count_usize = usize::from(count);
+        let mut checked = exact_vec(count_usize)?;
+        // read_commands calls the visitor exactly once per parsed position,
+        // and never more than count times, even for malformed input.
         read_commands(&mut reader, count, limits, |fields| checked.push(fields))?;
-        let fields = checked
-            .into_iter()
-            .map(|fields| fields.retain_value(bytes, limits.value_bytes))
-            .collect::<Result<_, _>>()?;
+        let mut fields = exact_vec(count_usize)?;
+        for field in checked {
+            fields.push(field.retain_value(bytes, limits.value_bytes)?);
+        }
         Ok(Self { payload, fields })
     }
 
@@ -174,8 +194,15 @@ impl Fields<Range<usize>> {
                 prev_kv,
             } => Fields::Put {
                 key,
-                value: SharedPayload::from_vec(bytes[value].to_vec(), limit)
-                    .ok_or(WireError::SizeLimit)?,
+                value: {
+                    let input = &bytes[value];
+                    if input.len() > limit {
+                        return Err(WireError::SizeLimit);
+                    }
+                    let mut owned = exact_vec(input.len())?;
+                    owned.extend_from_slice(input);
+                    SharedPayload::from_vec(owned, limit).ok_or(WireError::SizeLimit)?
+                },
                 prev_kv,
             },
             Self::DeleteRange { span, prev_kv } => Fields::DeleteRange { span, prev_kv },
@@ -228,16 +255,18 @@ pub(crate) const fn command_position_scratch_bytes() -> usize {
     size_of::<Fields<Range<usize>>>() + size_of::<Fields<SharedPayload>>() + size_of::<ReplyForm>()
 }
 
-/// Complete validation precedes exposing the bounded vector of shape
-/// descriptors. No value bytes are copied and no map is consulted.
+/// Complete validation precedes exposing shape descriptors. Fixed stack
+/// storage avoids uncredited descriptor heap allocation before admission.
+/// Only the prefix of length count is valid; the rest is ignored.
 pub(crate) fn command_reply_forms(
     bytes: &[u8],
     limits: CommandLimits,
-) -> Result<Vec<ReplyForm>, WireError> {
+) -> Result<([ReplyForm; MAX_BATCH], usize), WireError> {
     let (mut reader, count) = command_reader(bytes, limits)?;
-    let mut forms = Vec::with_capacity(usize::from(count));
+    let mut forms = [ReplyForm::Put { prev_kv: false }; MAX_BATCH];
+    let mut index = 0;
     read_commands(&mut reader, count, limits, |fields| {
-        forms.push(match fields {
+        forms[index] = match fields {
             Fields::Range {
                 span,
                 limit,
@@ -254,9 +283,10 @@ pub(crate) fn command_reply_forms(
                 exact: matches!(span, SpanFields::Exact(_)),
                 prev_kv,
             },
-        });
+        };
+        index += 1;
     })?;
-    Ok(forms)
+    Ok((forms, index))
 }
 
 fn command_reader(bytes: &[u8], limits: CommandLimits) -> Result<(Reader<'_>, u8), WireError> {
