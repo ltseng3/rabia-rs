@@ -5674,3 +5674,108 @@ After qualification, retain the matched inline/dedicated encoder
 experiment and the transport/recovery diagnosis above. Production
 activation, complete capacity enforcement and runtime refinement
 remain open.
+
+## V16b.4d.2 — retire decoded origin operands before completion (candidate)
+
+Base 1edacd32d96080d87143e3e98535afd7e84c6cc5 on
+dev/v16b-encoder-ci-repair. The code increment is
+7f177cfb38ff11fc519b106e8ee07c9fd9226d5d; src/v16_policy.rs Git
+blob 8e89a38d7ce7ead428c533d7006acf5216221142 (Git object ID,
+not SHA-256). The parent formatting repair's Rust quality run
+50140991840 passed. Exact candidate runs: Rust 50142949202 and
+formal 50142949307; consult their raw results before qualification.
+Pinned Rust 1.99.1, Verus 0.2026.10.18.7d82994, source locks and
+all proof/mutation sources unchanged. No additional trusted
+contract or policy change.
+
+### Ownership invariant and rationale
+
+The prior PendingOriginResults owner retained the full
+BudgetedCommand until completion/encoding, even though the
+verified CanonicalOrder::install_full returns an owned Installed
+value (no borrow into the decoded command). Its Applied values
+own all response and change images; heap-backed keys/values use
+independent shared ownership. Retaining decoded operands across
+the asynchronous queue is not necessary for result correctness.
+In particular, a deterministic rejected Put can retain an
+otherwise dead decoded backing allocation solely because its
+encoder has not run yet.
+
+Scope normalized borrowed operations to the installation call.
+After it returns, destroy the decoded command before constructing
+PendingOriginResults. Remove the decoded owner field and the
+corresponding encoder-side destruction. The position iterator
+still owns an independent group credit, and the result Vec
+precedes it in struct field drop order. During completion the
+position iterator and OriginReplies independently pin the same
+group credit, including errors and partially consumed iteration.
+Encoded frames retain the credit until writer completion or
+cancellation. No reacquisition, post-order capacity wait, early
+reply-credit release, application re-execution or result cloning.
+Full byte identity and position/count checks remain; deterministic
+application errors and fail-stop boundary errors are unchanged.
+
+The authoritative KV state and installed response/change images
+retain their own SharedPayload references. The unique backing
+pool still reclaims a record only after the last strong owner
+disappears, and only when a collection visits that record.
+Earlier retirement therefore enables reclamation, but does not
+guarantee immediate accounting reduction. Consensus/history
+owners may still retain the immutable encoded body; this change
+does not retire consensus history.
+
+### Tests and verification
+
+Add deferred_rejected_put_retires_decoded_backing_before_completion:
+configure change_bytes=0 and a unique value pool sized for one
+32-byte allocation plus BODY_OVERHEAD. Admit a valid Put; a
+second backing reservation must fail while its decoded owner is
+live. Install it in slot zero; require ChangeLimit, revision one,
+and cursor one. Before encoding, a full-size reservation must
+succeed after collection while the original reply charge remains
+held. Compare the actual encoded result to the expected error
+frame; only destruction of the encoded reply releases the credit.
+The pre-change implementation would keep the pool pinned through
+this check. Existing deferred Range followed by Delete and
+installed-value lifetime tests cover the complementary live-owner
+case. Existing cancellation/short-write controls remain intact.
+The new regression is an executable ownership control, not a
+Verus theorem or a new formal mutation. Verified application
+source and its field-bound contracts are untouched; the runtime
+lifetime composition remains an open formal obligation.
+
+### Tradeoffs and measurement
+
+One fewer decoded-command owner and descriptor allocation
+retained per pending origin group, not one fewer allocation
+created. Rejected or independently copied/inline values can
+become reclaimable sooner. Successful heap-backed Puts often
+remain pinned by state or change images, so do not claim that
+all decoded value bytes are saved. Earlier release removes
+unnecessary input pins from a slow encoder queue; some destructor
+and allocator work moves from the encoder to the ordered
+application thread. The inline path also uses the new lifetime.
+PositionCharge already includes size_of PendingOriginResults:
+its smaller layout can reduce that conservative per-position
+component automatically, while decoded-input and other scratch
+allowances remain. No deliberate reduction of logical output
+bounds or separate backing budget. No RSS or worst-case
+allocation theorem.
+
+Measure matched 8B and 256B inline/dedicated cases against the
+parent: throughput, p99/p99.9, per-thread CPU, encoder queue age,
+value-pool live/expired charge, sweep counts and pressure time.
+A workload with deterministic rejected Puts is a targeted
+retention stress case, not a substitute for the normal successful
+mixed workload. No measured improvement yet. Preserve 9aafe3ea
+as the established earlier performance reference.
+
+This is a narrow resource-lifetime increment, not completion of
+V16b.3 or V16b.4. Remaining: broad Range/DeleteRange construction
+and workspace bounds, incremental result consumption, complete
+key/index/history accounting, group split/coalesce correspondence,
+communication-plane diagnosis/isolation, reference-only consensus
+design review, and canonical distributed qualification. Canonical
+production activation remains disabled. Future Txn/MVCC/watch
+work must continue to retain actual output/change/history owners
+explicitly rather than retaining unrelated input commands.
