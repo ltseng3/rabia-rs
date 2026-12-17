@@ -218,10 +218,14 @@ class TestCollectedSweep(unittest.TestCase):
         with mock.patch.object(sys, "argv", argv), mock.patch("run.subprocess") as commands, \
                 mock.patch.object(Remote, "command", return_value="1234"), \
                 mock.patch.object(Remote, "deploy"), mock.patch("run.preflight", return_value=inventory), \
+                mock.patch("run.require_space") as disk_check, \
+                mock.patch("run.cleanup_collected") as cleanup, \
                 mock.patch("run.clock_check", return_value={}), mock.patch("run.run_case", self.trial), \
                 mock.patch("run.collect_sweep", collect), contextlib.redirect_stdout(stream):
             commands.check_output.return_value = "a" * 40
             self.assertEqual(main(), 1)
+            disk_check.assert_called_once()
+            cleanup.assert_not_called()
 
         archive = self.out.with_suffix(".tar.gz")
         with tarfile.open(archive, "r:gz") as tar:
