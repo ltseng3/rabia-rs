@@ -3409,3 +3409,194 @@ application-only target. 5d.2 is not a measured CloudLab
 speedup or threshold selection yet. Next: 5d.3 if needed
 for inline replies, 2c.6 complete regression and independent
 review, then V16b.3 and full transport.
+
+## V16b.2c.5d.3 — owned inline point replies (candidate)
+
+### Measured 5d.2 checkpoint and the reason for this increment
+
+Preserve green `5a8fcd1f9abde547f950bd29aca1e3e85e396f02`
+(5d.1 performance baseline) and
+`46d45c78b95399f703f94efc0e360d76cd6498b3` (5d.2 inline
+storage experimental baseline). The latter's exact Rust/formal
+runs 49963474799/49963474808 both succeeded: 142 verified
+application items, zero errors, all 110 proof mutations rejected,
+seven reviewed index diagnostics unchanged, original SMT/Coq,
+Rust and etcd differential oracle. No production claim.
+
+The 5d.2 Set C archive
+`20261217T030327Z-0789783c.tar.gz` has compressed SHA-256
+`f011f6434d45a0406c8e97a9cbd99245cb2a4d26af386eca62c3f010f09337cc`.
+All three server binary hashes are
+`cfdb25487d9fdda3fd4b0f89673b0f7d44b340fa38118acbdb0502f1935b9915`.
+Four five-second point trials, same C allocation and 4B keys /
+8B values, 64 keys, 50% writes, 3 replicas, 2 client hosts,
+12 allocated server cores, 6 peer workers, 384 clients, stage
+and pool sampling off. Throughput is sum of measured completions/5;
+busiest apply ns/op is max thread CPU percent * 1e7 / completions/s
+(not synchronized application executions); aggregate server CPU/op
+sums all covered server thread CPU. Histogram upper bins 10 us.
+
+| Offered ops/s | Completed ops/s | Delivery | p99 ms | p99.9 ms | Busiest apply % | Apply CPU ns/op | All server CPU us/op |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 1,300,000 | 1,299,581.8 | 99.9678% | 4.64 | 7.78 | 43.8 | 337.03 | 13.923 |
+| 1,700,000 | 1,699,199.6 | 99.9529% | 6.13 | 11.87 | 54.6 | 321.34 | 12.075 |
+| 1,850,000 | 1,848,922.0 | 99.9417% | 7.70 | 11.57 | 58.6 | 316.96 | 11.495 |
+| 2,050,000 | 2,047,987.0 | 99.9018% | 6.94 | 11.28 | 64.6 | 315.44 | 10.895 |
+
+Recomputed directly from the archive. All four valid and
+complete, no collection/cleanup errors, omitted threads,
+unexpected rejected/unknown operations, outbound/future drops
+or retained-pool refusals observed. Final replica execution/
+slot counts match (at 2.05M, 12,274,520 / 148,746).
+That is not a state-equivalence proof. Compared with 5d.1 C,
+busiest apply CPU cost increased 315.5 -> 337.0 ns at 1.3M
+(+6.8%), 300.5 -> 321.3 at 1.7M (+6.9%), 309.3 -> 317.0
+at 1.85M (+2.5%), 306.7 -> 315.4 at 2.05M (+2.8%).
+At 2.05M, p99 9.82 -> 6.94 ms, p99.9 18.01 -> 11.28,
+unsent 40,250 -> 5,528, pool misses 34,304 -> 960, future
+retained 8,198 -> 578, peak apply lag 8 -> 30, aggregate
+CPU 10.679 -> 10.895 us/op. Single repetitions cannot
+attribute latency/pressure changes to the representation.
+Maximum sampled retained peer charge approximately 562 MiB
+against 1 GiB; not RSS or safe history reclamation evidence.
+5d.1 remains the measured efficiency baseline (~291 ns/op
+on D at 2.048M), not superseded by 5d.2.
+
+Owner's node4 populated-kernel run from the 5d.2 detached
+worktree, Cargo +1.99.1, 64 keys, 8-byte values, 8192 blocks
+of 128 = 1,048,576 operations per arm, heap first for each
+mix, same widened layout, one-third origin batches:
+
+| Write mix | Heap ns/op | Inline ns/op | Inline cost delta | Earlier CI delta |
+|---|---:|---:|---:|---:|
+| 0% | 77.08 | 107.83 | +39.9% | +47.2% |
+| 50% | 178.14 | 174.28 | -2.2% | +2.5% |
+| 100% | 238.76 | 199.03 | -16.6% | -3.2% |
+
+Command (node4 shell may lack Cargo on PATH; do not install
+an unpinned distro toolchain):
+```sh
+for mix in 0 50 100; do
+  RABIA_INLINE_DIAG_KEYS=64 RABIA_INLINE_DIAG_VALUE_BYTES=8 \
+  RABIA_INLINE_DIAG_BLOCKS=8192 RABIA_INLINE_DIAG_WRITE_PCT=$mix \
+  "$HOME/.cargo/bin/cargo" +1.99.1 test --locked --release --lib \
+    inline_value_kernel_diagnostic -- --ignored --nocapture
+done
+```
+All three tests passed. These are elapsed single-process
+diagnostics, not exclusive application CPU or allocation
+counts; order/frequency/cache may affect timings. Both
+environments show a substantial populated-read regression,
+write-only improvement and roughly neutral mixed cost.
+Consistent with extra materialization of local inline replies,
+not proof of causality. 5d.2 correctness passes, performance
+acceptance does not. No further capacity sweep needed to
+justify testing owned inline replies.
+
+### Implementation and scope
+
+`PointResult.value` now owns `Option<PointValue>`:
+Inline(InlineValue) or Heap(SharedPayload). Absence is None;
+present empty is Some(Inline with length zero), not None.
+The bounded 0..8 representation from 5d.2 is reused as a
+copyable immutable value. No borrowing into B-tree storage
+and no new allocation for copying inline data. The verified
+StoredValue::share_point proves exact byte equality and
+preserves the storage variant; exact read and Put previous
+projection use it only when keep_value/prev_kv demand the
+output. Heap replies share the existing independent owner.
+Non-origin still executes every original limit check but
+does not retain a value. All original state, error, cursor,
+cell-consumption, ordering and cardinality obligations remain.
+`compact_view` compares logical bytes with the existing
+full outcome contract. The original full-witness compact
+fallback still moves the same heap owner out of full images
+(the old equality contract is lifted into the Heap variant).
+DeleteRange and nonspecialized operations still materialize
+full images; no new Delete specialization. Full Entry/Change/
+Applied and borrowed canonical Put remain unchanged.
+No new assumptions, invariant attributes, trusted bodies,
+unsafe, audit exceptions or new protocol proof claims.
+Two added proof mutations check corrupt inline reply bytes
+and preserving correct bytes but materializing heap rather
+than inline; existing 110 retained (112 total).
+
+`binary::AppliedValue` distinguishes the old legacy Blob
+and the new point-owned result. The point adapter moves it
+through ReplyWork::Applied, existing verified positional
+pair_replies, oneshot and ready-prefix writer. Both scalar
+and RC01 encoding read the owner's slice; no intermediate
+SharedPayload conversion or new output wire format. The
+verified PointValue slice contract preserves exact byte
+projection; the runtime bridge and asynchronous writer are
+still executable/tested rather than a complete end-to-end
+verified codec or global delivery theorem. Legacy store,
+Blob, registration pairing and actual writer are unchanged
+except new tests. The writer borrows from owned pending
+replies only while flushing, holds the owners until all
+short writes finish (or connection error drops them),
+does not wait for a later pending position with ready replies
+buffered, and keeps the existing 64-owner / 128-iovec limit
+and 64 KiB soft target. No mutation of index bytes can
+invalidate a delayed reply.
+
+### Accounting, risks and acceptance
+
+No negotiated logical byte charges, reply budget, retained
+pool, admission credits, queue lengths or protocol limits
+are changed. Inline point output no longer allocates a
+heap owner for 0..8 bytes; larger values still share existing
+backing. The canonical reply reservation types, Entry and
+Change sizes remain unchanged, and canonical serving is
+inactive. The existing point protocol counts input bytes
+and operation positions, not complete physical RSS or an
+end-to-end output reservation theorem. Wider result/reply
+cells may increase bounded queue/oneshot/Vec footprint; the
+layout diagnostic records sizes and compares the old
+Option<Blob>. Do not reduce credits or call this an RSS bound.
+The 5d.2 40B Stored layout is unchanged. Added variant
+dispatch may affect heap/legacy performance; measure both.
+The representation is application-local, not a transport
+payload or weak-retention change. Full images still allocate
+for inline values when genuinely required. Future canonical
+watches/MVCC/durability will need their own accounting
+and consumer contracts.
+
+Theoretical avoided reply allocations: up to ~4M/s at
+2M completions/s when every local reply is a nonempty inline
+hit (two allocations per previous conversion). Combined with
+up to ~6M/s avoided Put input allocations under the earlier
+3-replica 50%-write workload, this removes that conversion
+tradeoff, not measured allocations/cycles. Copying nine
+bytes, variants, cache locality and result vector size may
+still cost more than sharing a heap value on some workloads.
+250 ns/op remains exploratory, 5d.1 rollback available.
+No new CloudLab result for 5d.3 yet.
+
+Tests use actual consuming installer Get/Put previous and
+Delete, empty/all lengths 0..8, 9 and 4096, both origin
+modes and delayed replies through overwrite/delete; compare
+logical bytes/status/count/metadata to full results (not
+physical representation tags). Actual reply adapter tests
+exercise positional pairing, oneshot, scalar 8B decoding,
+presence, ready-prefix flushing while later replies pending,
+and exact mixed inline/heap RC01 frames including short
+writes and large values. Original writer and all existing
+proof, oracle and runtime tests retained.
+
+After exact-revision CI is green, repeat the above node4
+diagnostic with both arm orders (RABIA_INLINE_DIAG_REVERSE=1),
+then matched C and D suites unchanged. Compare 5d.1,
+5d.2 and 5d.3, including aggregate server/peer/reply/client
+CPU not only application, full throughput/tail/pressure
+and correctness counters, all raw manifests and hashes.
+Prepopulated kernel 64/1024/16384/131072 keys, values
+0/1/4/7/8/9/16/32/64/256/4096, 0/50/100% writes.
+Use larger-keyspace and heap-only distributed controls at
+safe offered rates, legacy baseline and existing D-repeat.
+Retain 5d.1 if the combined candidate does not justify the
+wider record or violates regression gates. No benchmark-
+specific semantic changes or acceptance on a single trial.
+Then 2c.6 repeated rotated performance qualification and
+independent proof/runtime review; V16b.3 reservations and
+full canonical transport remain next architectural work.

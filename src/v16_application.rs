@@ -2744,16 +2744,29 @@ mod tests {
     fn logical_point(
         result: &Result<PointResult, Error>,
     ) -> Result<(Option<&[u8]>, usize, usize), Error> {
-        result.as_ref().map(|r| {
-            (r.value.as_ref().map(PointValue::as_slice), r.change_count, r.entry_count)
-        }).map_err(|error| *error)
+        result
+            .as_ref()
+            .map(|r| {
+                (
+                    r.value.as_ref().map(PointValue::as_slice),
+                    r.change_count,
+                    r.entry_count,
+                )
+            })
+            .map_err(|error| *error)
     }
 
     fn assert_logical_installed(actual: &PointInstalled, expected: &PointInstalled) {
         match (actual, expected) {
             (
-                PointInstalled::Applied { batch: a, results: ar },
-                PointInstalled::Applied { batch: b, results: br },
+                PointInstalled::Applied {
+                    batch: a,
+                    results: ar,
+                },
+                PointInstalled::Applied {
+                    batch: b,
+                    results: br,
+                },
             ) => {
                 assert_eq!(a, b);
                 assert_eq!(ar.len(), br.len());
@@ -3574,6 +3587,13 @@ mod tests {
             size_of::<Entry>(),
             size_of::<PointResult>(),
             align_of::<Stored>()
+        );
+        println!(
+            "inline_reply_layout: point_value={} optional_point_value={} applied_value={} legacy_optional_blob={}",
+            size_of::<PointValue>(),
+            size_of::<Option<PointValue>>(),
+            size_of::<crate::binary::AppliedValue>(),
+            size_of::<Option<crate::binary_store::Blob>>(),
         );
         println!(
             "inline_layout candidates: heap_record={} cap8_value={} cap8_record={} cap16_value={} cap16_record={} cap32_value={} cap32_record={}",
