@@ -176,13 +176,22 @@ impl CommandBatch {
         let bytes = payload.as_slice();
         let (mut reader, count) = command_reader(bytes, limits)?;
         let count_usize = usize::from(count);
-        let mut checked = exact_vec(count_usize)?;
-        // read_commands calls the visitor exactly once per parsed position,
-        // and never more than count times, even for malformed input.
-        read_commands(&mut reader, count, limits, |fields| checked.push(fields))?;
+        // The parser bounds count by MAX_BATCH before any indexing. Raw
+        // offsets are fixed stack scratch, never an extra heap allocation.
+        // Validate the entire immutable body before retaining any values.
+        let mut checked = [const { None }; MAX_BATCH];
+        let mut index = 0;
+        read_commands(&mut reader, count, limits, |fields| {
+            checked[index] = Some(fields);
+            index += 1;
+        })?;
         let mut fields = exact_vec(count_usize)?;
-        for field in checked {
-            fields.push(field.retain_value(bytes, limits.value_bytes, pool)?);
+        for field in checked.into_iter().take(count_usize) {
+            fields.push(
+                field
+                    .expect("validated command position")
+                    .retain_value(bytes, limits.value_bytes, pool)?,
+            );
         }
         Ok(Self { payload, fields })
     }
@@ -309,8 +318,9 @@ pub fn validate_command(bytes: &[u8], limits: CommandLimits) -> Result<usize, Wi
     Ok(usize::from(count))
 }
 
-// Charged per decoded position. The two descriptor vectors may coexist
-// during decoding, and raw shape descriptors may still be live.
+// Conservatively retain the old per-position accounting allowance for
+// raw descriptors, now fixed stack scratch, plus the retained descriptor
+// vector and raw reply forms. This is not a bound on thread stack size.
 pub(crate) const fn command_position_scratch_bytes() -> usize {
     size_of::<Fields<Range<usize>>>() + size_of::<Fields<SharedPayload>>() + size_of::<ReplyForm>()
 }
@@ -831,6 +841,77 @@ mod tests {
             CommandBatch::decode(payload(bytes), tighter),
             Err(WireError::SizeLimit)
         ));
+    }
+
+    #[test]
+    fn decoder_validates_trailing_bytes_before_allocating_retained_fields() {
+        let value = payload(b"v");
+        let command = CommandBatch::encode(
+            &[Operation::Put {
+                key: b"a",
+                value: &value,
+                prev_kv: false,
+            }],
+            LIMITS,
+        )
+        .unwrap();
+        let mut malformed = command.payload().as_slice().to_vec();
+        malformed.push(0);
+        // Create the malformed immutable input before arming the allocation
+        // control. Even its valid Put prefix must not retain backing.
+        let malformed = payload(&malformed);
+        let pool = crate::byte_pool::BytePool::new_unique(crate::byte_pool::BODY_OVERHEAD + 1);
+        fail_exact_vec_after(0);
+        assert!(matches!(
+            CommandBatch::decode_with_value_pool(malformed, LIMITS, Some(&pool)),
+            Err(WireError::Trailing)
+        ));
+        assert_eq!(pool.charged(), 0);
+        // The allocation failure must still be armed after malformed input.
+        assert!(matches!(
+            CommandBatch::decode_with_value_pool(command.payload().share(), LIMITS, Some(&pool)),
+            Err(WireError::Allocation)
+        ));
+        assert_eq!(pool.charged(), 0);
+        let decoded =
+            CommandBatch::decode_with_value_pool(command.payload().share(), LIMITS, Some(&pool))
+                .unwrap();
+        assert_eq!(decoded.operations().len(), 1);
+        assert_eq!(pool.charged(), crate::byte_pool::BODY_OVERHEAD + 1);
+    }
+
+    #[test]
+    fn decoder_accepts_full_batch_without_parsed_descriptor_heap_allocation() {
+        let limits = CommandLimits {
+            batch_bytes: MAX_BATCH * 32,
+            operations: MAX_BATCH,
+            ..LIMITS
+        };
+        let operations: [_; MAX_BATCH] = std::array::from_fn(|_| Operation::Range {
+            span: Span::Exact(b"a"),
+            limit: 0,
+            keys_only: false,
+            count_only: true,
+        });
+        let command = CommandBatch::encode(&operations, limits).unwrap();
+        // One allocation for the retained layout is sufficient, including
+        // at the maximum legal command count. The old decoder needed two.
+        fail_exact_vec_after(1);
+        let decoded = CommandBatch::decode(command.payload().share(), limits).unwrap();
+        assert_eq!(decoded.operations().len(), MAX_BATCH);
+        assert!(matches!(
+            exact_vec::<u8>(1),
+            Err(WireError::Allocation)
+        ));
+        assert!(decoded.operations().all(|op| matches!(
+            op,
+            Operation::Range {
+                span: Span::Exact(b"a"),
+                limit: 0,
+                keys_only: false,
+                count_only: true,
+            }
+        )));
     }
 
     #[test]
