@@ -660,7 +660,7 @@ proof fn exact_point_agrees_with_full(before: &Application, key: &[u8], keep_val
         Ok(applied) => {
             let Response::Range { entries, count, more } = applied.response else { assert(false); return; };
             assert(range_success(before, &span, 1, false, false, applied));
-            assert(count == if present { 1 } else { 0 });
+            assert(count == if present { 1usize } else { 0usize });
             assert(entries@.len() == count);
             if present {
                 let keys = response_keys(entries@);
