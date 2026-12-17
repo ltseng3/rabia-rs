@@ -2031,6 +2031,7 @@ mod tests {
         for keep in [false, true] {
             let mut full = OrderedApplication::new(LIMITS);
             let mut compact = OrderedApplication::new(LIMITS);
+            let mut fast = OrderedApplication::new(LIMITS);
             let operations = || {
                 [
                     Operation::Put {
@@ -2110,6 +2111,18 @@ mod tests {
                 compact.install_point_slot(0, Some(batch(1, 1)), &operations(), 1, keep),
                 Err(InstallError::BatchTooLarge)
             );
+            assert_eq!(
+                fast.install_fast_point_slot(1, Some(batch(1, 1)), &operations(), MAX_BATCH, keep),
+                Err(InstallError::Slot(SlotError::OutOfOrder))
+            );
+            assert_eq!(
+                fast.install_fast_point_slot(0, Some(batch(1, 1)), &[], MAX_BATCH, keep),
+                Err(InstallError::Slot(SlotError::BatchKind))
+            );
+            assert_eq!(
+                fast.install_fast_point_slot(0, Some(batch(1, 1)), &operations(), 1, keep),
+                Err(InstallError::BatchTooLarge)
+            );
             for sequence in 0..32u64 {
                 let slot = sequence * 3;
                 let id = batch(sequence / 2, 1 + sequence % 2);
@@ -2131,6 +2144,17 @@ mod tests {
                     panic!()
                 };
                 assert_eq!(a, b);
+                let PointInstalled::Applied {
+                    batch: c,
+                    results: specialized,
+                } = fast
+                    .install_fast_point_slot(slot, Some(id), &ops, MAX_BATCH, keep)
+                    .unwrap()
+                else {
+                    panic!()
+                };
+                assert_eq!(a, c);
+                assert_eq!(actual, specialized);
                 assert_eq!(actual.len(), expected.len());
                 for (expected, actual) in expected.into_iter().zip(actual) {
                     match (expected, actual) {
@@ -2178,8 +2202,56 @@ mod tests {
                     compact.install_point_slot(slot + 2, None, &[], MAX_BATCH, keep),
                     Ok(PointInstalled::Empty)
                 );
+                assert_eq!(
+                    fast.install_fast_point_slot(slot + 1, Some(id), &ops, MAX_BATCH, keep),
+                    Ok(PointInstalled::Replay)
+                );
+                assert_eq!(
+                    fast.install_fast_point_slot(slot + 2, None, &[], MAX_BATCH, keep),
+                    Ok(PointInstalled::Empty)
+                );
                 assert_eq!(full.next_slot(), compact.next_slot());
+                assert_eq!(full.next_slot(), fast.next_slot());
                 assert_eq!(snapshot(&full.application), snapshot(&compact.application));
+                assert_eq!(snapshot(&full.application), snapshot(&fast.application));
+            }
+        }
+    }
+
+    #[test]
+    fn exact_point_projection_matches_full_range_at_limits() {
+        for scan_entries in [0, 1, 2] {
+            for response_bytes in [0, 24, 25, 26, 27, 28, 29, 4096] {
+                for bytes in [&[][..], &[0, 255, 1][..]] {
+                    let mut app = Application::new(Limits {
+                        scan_entries,
+                        response_bytes,
+                        ..LIMITS
+                    });
+                    put(&mut app, b"k", bytes, false).unwrap();
+                    let before = snapshot(&app);
+                    for key in [&[][..], b"k".as_slice(), b"missing".as_slice()] {
+                        for keep_value in [false, true] {
+                            let full = app.range(&Span::Exact(key), 1, false, false);
+                            let expected = compact_point(full, keep_value).0;
+                            let direct = app.exact_point_read(key, keep_value);
+                            assert_eq!(direct, expected);
+                            let (actual, scratch) = app.execute_fast_point(
+                                &Operation::Range {
+                                    span: Span::Exact(key),
+                                    limit: 1,
+                                    keys_only: false,
+                                    count_only: false,
+                                },
+                                keep_value,
+                                Vec::new(),
+                            );
+                            assert_eq!(actual, expected);
+                            assert!(scratch.is_empty());
+                            assert_eq!(snapshot(&app), before);
+                        }
+                    }
+                }
             }
         }
     }
