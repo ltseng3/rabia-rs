@@ -430,6 +430,21 @@ mod tests {
             .unwrap();
     }
 
+    #[test]
+    fn canonical_tcp_process_smoke() {
+        let driver =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("checks/canonical_tcp_smoke.py");
+        for (replicas, lanes) in [("3", "1"), ("5", "4")] {
+            let status = std::process::Command::new("python3")
+                .arg(&driver)
+                .args(["--replicas", replicas, "--lanes", lanes, "--binary"])
+                .arg(std::env::current_exe().unwrap())
+                .status()
+                .unwrap();
+            assert!(status.success(), "canonical TCP smoke {replicas}/{lanes}");
+        }
+    }
+
     #[tokio::test]
     async fn writer_holds_group_credit_through_short_writes_and_cancellation() {
         let policy = policy();
