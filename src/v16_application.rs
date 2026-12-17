@@ -657,8 +657,8 @@ proof fn exact_point_agrees_with_full(before: &Application, key: &[u8], keep_val
         assert(matches.len() == 0);
     }
     match full {
-        Ok(applied) => {
-            let Response::Range { entries, count, more } = applied.response else { assert(false); return; };
+        Ok(applied) => match applied.response {
+            Response::Range { entries, count, more: _ } => {
             assert(range_success(before, &span, 1, false, false, applied));
             assert(count == if present { 1usize } else { 0usize });
             assert(entries@.len() == count);
@@ -674,6 +674,8 @@ proof fn exact_point_agrees_with_full(before: &Application, key: &[u8], keep_val
                 assert(entries@.last() == entries@[0]);
                 reveal_with_fuel(entry_bytes, 2);
             }
+            },
+            _ => { assert(false); },
         },
         Err(error) => {
             assert(before.range_error(&span, 1, false, false, error));
