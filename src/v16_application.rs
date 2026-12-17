@@ -2993,6 +2993,26 @@ spec fn put_error(
     }
 }
 
+// Keep the scalar capacity arithmetic out of the index/sequence loop's
+// large SMT context. These facts concern only the next successful image.
+proof fn range_growth_room(shape: ReplyShape, limits: Limits, exact: bool,
+    limit: i64, keys_only: bool, count: nat, produced: nat,
+    charged: nat, maximum: usize)
+    requires
+        shape == shape_of(ReplyForm::Range {
+            exact, limit, keys_only, count_only: false,
+        }, limits),
+        count == produced + 1, count <= limits.scan_entries,
+        exact ==> count <= 1,
+        limit >= 0, limit == 0 || produced < limit,
+        24 * count <= charged, charged <= limits.response_bytes,
+        maximum as nat == min_count(shape.responses as nat, (limits.response_bytes / 24) as nat),
+    ensures produced < maximum,
+{
+    assert(produced < shape.responses);
+    assert(produced < limits.response_bytes / 24);
+}
+
 // Grow only on demand, with a policy-bounded requested capacity. The
 // pinned Vec specification models contents, not allocator capacity.
 // Moving entries through push preserves their owners without cloning.
@@ -3193,10 +3213,11 @@ impl Application {
                 let ghost before = entries@;
                 let entry = stored.entry(key, keys_only);
                 proof {
-                    assert(entries@.len() < shape.responses);
-                    assert(24 * (entries@.len() + 1) <= response_bytes);
-                    assert(entries@.len() < self.limits.response_bytes / 24);
-                    assert(entries@.len() < maximum);
+                    assert(count as nat == entries@.len() + 1);
+                    assert(24 * count <= response_bytes);
+                    assert(span is Exact ==> count <= 1);
+                    range_growth_room(shape, self.limits, span is Exact, limit,
+                        keys_only, count as nat, entries@.len(), response_bytes as nat, maximum);
                 }
                 let grown = bounded_entry_push(entries, requested, maximum, entry);
                 entries = grown.0;
@@ -3774,8 +3795,7 @@ mod tests {
             discarded.install_discard_slot(0, None, &[], MAX_BATCH),
             Ok(Discarded::Empty)
         );
-        let Installed::Applied { results, .. } =
-            full.install(Slot(1), Some(id), &ops).unwrap()
+        let Installed::Applied { results, .. } = full.install(Slot(1), Some(id), &ops).unwrap()
         else {
             panic!("expected full outcomes");
         };

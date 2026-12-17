@@ -4645,3 +4645,16 @@ relation into closed spec discard_installation, following the existing
 point_installation pattern; no condition removed, no trust added.
 The Rust-only implementation is unchanged. Re-run the positive
 proof and all 122 mutations on the corrected revision.
+
+The closed-spec correction 326508c4 passed source closure and
+eliminated the opacity error, but the positive gate reported a
+resource-limit exhaustion in Range's scan loop, not a counterexample.
+Formal run 50080333742/job 154399032636/artifact 17127209104
+preserves the precise diagnostic. The original 6ab32976 proof
+had passed this loop. Separate scalar next-image capacity arithmetic
+into range_growth_room, keeping the same premises and cap relation
+and avoiding inline shape arithmetic in the large sequence/index
+context. No proof-resource threshold or trust audit changes.
+The prior 8ffd32fa Rust log confirmed 127 debug and release library
+tests including both new tests, TCP, Clippy and etcd passed; rustfmt
+rejected a test line break (corrected here per exact diff).
