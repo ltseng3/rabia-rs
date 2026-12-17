@@ -890,6 +890,225 @@ impl CanonicalOrder {
     }
 }
 
+// A fresh slot may be executed incrementally only while the canonical
+// owner is moved into this cursor. The normal owner cannot install the
+// next slot until finish returns it after every operation has executed.
+#[allow(dead_code)]
+pub(crate) enum OriginStart<'a, 'b> {
+    Rejected(CanonicalOrder, CanonicalInstallError),
+    Replay(CanonicalOrder),
+    Ready(OriginCursor<'a, 'b>),
+}
+
+#[allow(dead_code)]
+pub(crate) struct OriginCursor<'a, 'b> {
+    owner: CanonicalOrder,
+    operations: &'a [Operation<'b>],
+    slot: u64,
+    batch: BatchId,
+    offset: usize,
+    before: Ghost<CanonicalOrder>,
+    trace: Ghost<Seq<Application>>,
+    outcomes: Ghost<Seq<Result<Applied, Error>>>,
+}
+
+spec fn same_owner_limits(before: &CanonicalOrder, after: &CanonicalOrder) -> bool {
+    &&& before.key_max == after.key_max
+    &&& before.value_max == after.value_max
+    &&& before.max_batch == after.max_batch
+    &&& before.inner.application.policy() == after.inner.application.policy()
+}
+
+spec fn unchanged_owner(before: &CanonicalOrder, after: &CanonicalOrder) -> bool {
+    &&& after.valid()
+    &&& same_owner_limits(before, after)
+    &&& after.inner.application == before.inner.application
+    &&& after.inner.order.cursor() == before.inner.order.cursor()
+    &&& after.inner.order.seen() == before.inner.order.seen()
+}
+
+pub(crate) closed spec fn origin_start(
+    before: &CanonicalOrder, slot: u64, batch: BatchId,
+    operations: Seq<Operation<'_>>, out: OriginStart<'_, '_>,
+) -> bool {
+    let fits = input_fields_bounded(operations, before.key_max, before.value_max);
+    match out {
+        OriginStart::Rejected(owner, error) => {
+            &&& unchanged_owner(before, &owner)
+            &&& match error {
+                CanonicalInstallError::InputBounds => !fits,
+                CanonicalInstallError::Install(InstallError::BatchTooLarge) =>
+                    fits && operations.len() > before.max_batch,
+                CanonicalInstallError::Install(InstallError::Slot(SlotError::OutOfOrder)) =>
+                    fits && operations.len() <= before.max_batch
+                    && (slot != before.inner.order.cursor() || slot >= crate::application_slot::GLOBAL_LOG_LIMIT),
+                CanonicalInstallError::Install(InstallError::Slot(SlotError::BatchKind)) =>
+                    fits && operations.len() <= before.max_batch && operations.len() == 0
+                    && slot == before.inner.order.cursor() && slot < crate::application_slot::GLOBAL_LOG_LIMIT,
+            }
+        },
+        OriginStart::Replay(owner) => {
+            &&& owner.valid()
+            &&& same_owner_limits(before, &owner)
+            &&& fits && 0 < operations.len() <= before.max_batch
+            &&& slot == before.inner.order.cursor() && slot < crate::application_slot::GLOBAL_LOG_LIMIT
+            &&& owner.inner.order.cursor() as int == slot as int + 1
+            &&& before.inner.order.seen().contains(batch.replay_key())
+            &&& owner.inner.order.seen() == before.inner.order.seen()
+            &&& owner.inner.application == before.inner.application
+        },
+        OriginStart::Ready(cursor) => {
+            &&& cursor.valid()
+            &&& cursor.before@ == *before
+            &&& cursor.slot == slot && cursor.batch == batch
+            &&& cursor.operations@ == operations
+            &&& cursor.offset == 0
+        },
+    }
+}
+
+impl CanonicalOrder {
+    #[allow(dead_code)]
+    pub(crate) fn begin_origin<'a, 'b>(mut self, slot: u64, batch: BatchId,
+        operations: &'a [Operation<'b>]) -> (out: OriginStart<'a, 'b>)
+        requires self.valid(),
+        ensures origin_start(&self, slot, batch, operations@, out),
+    {
+        let ghost before = self;
+        if !put_batch_fields_fit(operations, self.key_max, self.value_max) {
+            return OriginStart::Rejected(self, CanonicalInstallError::InputBounds);
+        }
+        if operations.len() > self.max_batch {
+            return OriginStart::Rejected(self, CanonicalInstallError::Install(InstallError::BatchTooLarge));
+        }
+        match self.inner.order.install(slot, Some(batch), operations.is_empty()) {
+            Err(error) => OriginStart::Rejected(self, CanonicalInstallError::Install(InstallError::Slot(error))),
+            Ok(Install::Replay) => OriginStart::Replay(self),
+            Ok(Install::Empty) => { proof { assert(false); } unreachable!() },
+            Ok(Install::Execute(actual)) => {
+                proof {
+                    assert(actual == batch);
+                    assert(operations@.take(0) =~= Seq::<Operation<'_>>::empty());
+                    assert(batch_steps(operations@.take(0), Seq::<Result<Applied, Error>>::empty(),
+                        seq![before.inner.application]));
+                }
+                OriginStart::Ready(OriginCursor {
+                    owner: self, operations, slot, batch, offset: 0,
+                    before: Ghost(before),
+                    trace: Ghost(seq![before.inner.application]),
+                    outcomes: Ghost(Seq::empty()),
+                })
+            },
+        }
+    }
+}
+
+impl<'a, 'b> OriginCursor<'a, 'b> {
+    pub(crate) closed spec fn valid(&self) -> bool {
+        &&& self.before@.valid()
+        &&& self.owner.valid()
+        &&& same_owner_limits(&self.before@, &self.owner)
+        &&& self.slot == self.before@.inner.order.cursor()
+        &&& self.slot < crate::application_slot::GLOBAL_LOG_LIMIT
+        &&& self.owner.inner.order.cursor() as int == self.slot as int + 1
+        &&& !self.before@.inner.order.seen().contains(self.batch.replay_key())
+        &&& self.owner.inner.order.seen() == self.before@.inner.order.seen().insert(self.batch.replay_key())
+        &&& 0 < self.operations@.len() <= self.owner.max_batch
+        &&& input_fields_bounded(self.operations@, self.owner.key_max, self.owner.value_max)
+        &&& self.offset <= self.operations@.len()
+        &&& batch_steps(self.operations@.take(self.offset as int), self.outcomes@, self.trace@)
+        &&& self.trace@[0] == self.before@.inner.application
+        &&& self.trace@.last() == self.owner.inner.application
+    }
+
+    pub(crate) closed spec fn step_result(before: &Self, after: &Self,
+        out: Option<(usize, Result<Applied, Error>)>) -> bool {
+        &&& after.valid()
+        &&& after.before@ == before.before@
+        &&& after.operations@ == before.operations@
+        &&& after.batch == before.batch && after.slot == before.slot
+        &&& match out {
+            None => before.offset == before.operations@.len()
+                && after.offset == before.offset
+                && after.trace@ == before.trace@ && after.outcomes@ == before.outcomes@,
+            Some((offset, result)) => offset == before.offset
+                && before.offset < before.operations@.len()
+                && after.offset as int == before.offset as int + 1
+                && after.outcomes@ == before.outcomes@.push(result)
+                && after.trace@ == before.trace@.push(after.owner.inner.application)
+                && application_step(&before.owner.inner.application, &after.owner.inner.application,
+                    &before.operations@[offset as int], result),
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn next_result(&mut self) -> (out: Option<(usize, Result<Applied, Error>)>)
+        requires old(self).valid(),
+        ensures Self::step_result(old(self), final(self), out),
+    {
+        if self.offset == self.operations.len() { return None; }
+        let offset = self.offset;
+        let ghost past = self.trace@;
+        let ghost prior = self.outcomes@;
+        let ghost pre = self.owner.inner.application;
+        let result = self.owner.inner.application.execute(&self.operations[offset]);
+        let ghost trace = past.push(self.owner.inner.application);
+        let ghost outcomes = prior.push(result);
+        proof {
+            assert(put_fields_bounded(&self.operations@[offset as int], self.owner.key_max, self.owner.value_max));
+            step_fields_bounded(&pre, &self.owner.inner.application, &self.operations@[offset as int],
+                result, self.owner.key_max, self.owner.value_max);
+            let next_ops = self.operations@.take(offset as int + 1);
+            let prior_ops = self.operations@.take(offset as int);
+            assert forall|j: int| 0 <= j <= offset implies
+                #[trigger] application_step(&trace[j], &trace[j + 1], &next_ops[j], outcomes[j]) by {
+                if j < offset {
+                    assert(trace[j] == past[j] && trace[j + 1] == past[j + 1]);
+                    assert(next_ops[j] == prior_ops[j] && outcomes[j] == prior[j]);
+                } else {
+                    assert(j == offset && next_ops[j] == self.operations@[j] && outcomes[j] == result);
+                    assert(trace[j] == past.last() && trace[j + 1] == self.owner.inner.application);
+                }
+            };
+            assert(batch_steps(next_ops, outcomes, trace));
+        }
+        self.trace = Ghost(trace);
+        self.outcomes = Ghost(outcomes);
+        self.offset += 1;
+        Some((offset, result))
+    }
+
+    pub(crate) closed spec fn finish_result(self, out: Option<CanonicalOrder>) -> bool {
+        match out {
+            None => self.offset < self.operations@.len(),
+            Some(owner) => {
+                &&& self.offset == self.operations@.len()
+                &&& owner == self.owner
+                &&& owner.valid()
+                &&& batch_steps(self.operations@, self.outcomes@, self.trace@)
+                &&& self.trace@[0] == self.before@.inner.application
+                &&& self.trace@.last() == owner.inner.application
+                &&& preserves_batch_fields(&self.before@.inner.application, &owner.inner.application, self.operations@)
+            },
+        }
+    }
+
+    // An incomplete cursor cannot give its owner back to normal execution.
+    // The runtime must treat None as a fatal post-decision fault.
+    #[allow(dead_code)]
+    pub(crate) fn finish(self) -> (out: Option<CanonicalOrder>)
+        requires self.valid(),
+        ensures self.finish_result(out),
+    {
+        if self.offset != self.operations.len() { return None; }
+        proof {
+            assert(self.operations@.take(self.offset as int) =~= self.operations@);
+            batch_preserves_fields(self.operations@, self.outcomes@, self.trace@);
+        }
+        Some(self.owner)
+    }
+}
+
 fn put_batch_fields_fit(operations: &[Operation<'_>], key_max: usize, value_max: usize)
     -> (out: bool)
     ensures out == input_fields_bounded(operations@, key_max, value_max),
@@ -3957,6 +4176,58 @@ mod tests {
             },
             sequence,
         )
+    }
+
+    #[test]
+    fn incremental_origin_cursor_matches_full_ordered_results() {
+        let value = SharedPayload::from_vec(vec![4; 16], 16).unwrap();
+        let operations = [
+            Operation::Put {
+                key: b"a",
+                value: &value,
+                prev_kv: true,
+            },
+            Operation::Range {
+                span: Span::From(b"a"),
+                limit: 0,
+                keys_only: false,
+                count_only: false,
+            },
+            Operation::DeleteRange {
+                span: Span::Exact(b"a"),
+                prev_kv: true,
+            },
+        ];
+        let id = batch(1, 1);
+        let mut baseline = CanonicalOrder::new(LIMITS, 8, 32, MAX_BATCH);
+        let Installed::Applied { results, .. } =
+            baseline.install_full(0, id, &operations).unwrap()
+        else {
+            panic!("expected installed batch");
+        };
+        let candidate = CanonicalOrder::new(LIMITS, 8, 32, MAX_BATCH);
+        let OriginStart::Ready(mut cursor) = candidate.begin_origin(0, id, &operations) else {
+            panic!("expected fresh cursor");
+        };
+        for (offset, expected) in results.into_iter().enumerate() {
+            assert_eq!(cursor.next_result(), Some((offset, expected)));
+        }
+        assert_eq!(cursor.next_result(), None);
+        let owner = cursor.finish().unwrap();
+        assert_eq!(owner.revision(), baseline.revision());
+        assert_eq!(owner.next_slot(), baseline.next_slot());
+        let OriginStart::Replay(owner) = owner.begin_origin(1, id, &operations) else {
+            panic!("expected replay");
+        };
+        assert_eq!(owner.revision(), baseline.revision());
+        assert_eq!(owner.next_slot(), 2);
+
+        let candidate = CanonicalOrder::new(LIMITS, 8, 32, MAX_BATCH);
+        let OriginStart::Ready(mut incomplete) = candidate.begin_origin(0, id, &operations) else {
+            panic!("expected fresh cursor");
+        };
+        assert!(incomplete.next_result().is_some());
+        assert!(incomplete.finish().is_none());
     }
 
     #[test]

@@ -5883,3 +5883,28 @@ a proof that concurrent last-owner destruction has completed.
 The application Vec capacity contract and key/index/history
 allocation enforcement remain open. No new trusted assumption
 or claimed formal heap theorem. Exact Rust and proof CI required.
+
+### V16b.4d.4 — incremental ordered result cursor (proof prototype)
+
+Independent branch on the qualified reserved-buffer checkpoint. Introduce a
+private origin cursor that *owns* the canonical ordered application during a
+fresh batch; no normal installation is possible through that owner until
+finish returns it. Begin validates all operands and batch size before the
+existing replay/cursor transition. The ghost trace and result sequence carry
+no runtime storage. Each step returns the actual result at the exact offset,
+proves the corresponding application step and extends the batch witness.
+Finish checks completeness at runtime and proves the full trace; an incomplete
+cursor returns no owner, so future runtime integration must fail-stop. Existing
+full and discard routes are unchanged. Add differential full-vs-incremental
+ordered test and controls for wrong operation and premature finish.
+
+This is a kernel proof prototype, not activated streaming or complete runtime
+qualification. The eventual inline adapter must bind each returned offset to
+its already reserved reply position, encode/drop the result before stepping,
+retain the original admission body/credit, and release no reply before finish.
+Dedicated encoding needs separate bounded queue/credit design; it must never
+block the ordered owner on unreserved capacity. No new trusted operation is
+intended. Require exact proof/mutation, Rust and differential qualification
+before integration. Potential gain: bounded live result materialization to one
+operation (encoded replies still retained); cost: tighter apply/encode coupling,
+less overlap and new cursor bookkeeping. Measure, do not assume improvement.
