@@ -3166,3 +3166,209 @@ unknown/drop/refusal, all exact revision proof and Rust gates green.
 No new performance result claimed. No inline value change in this
 candidate. Review proof contracts and actual runtime refinement
 before considering the milestone fully accepted.
+
+## V16b.2c.5d.2 — application-local inline storage (candidate)
+
+### Current measured checkpoint (5c and 5d.1)
+
+Freeze `d41e6f002cec37b79e921ff7029fdb9addc66247` (ownership
+only) and `5a8fcd1f9abde547f950bd29aca1e3e85e396f02` (combined
+one-buffer path) as independently benchmarkable green revisions.
+Rust/formal runs 49954367714/49954367755 and
+49954379247/49954379209 respectively passed: 132 Rust tests per
+build profile plus growth, 80 Python tests, 132 verified application
+items, zero errors, 105 mutations rejected as proof errors, same
+seven reviewed index diagnostics, SMT/Coq and original oracle.
+
+Re-audit of the ten new five-second trials (same C/D settings,
+64 keys, 4B key / 8B value, 50% writes, no point-stage or pool
+sampling) gives the following exact summary. CPU ns/op is busiest
+apply worker's measurement-window CPU divided by client completions/s,
+not synchronized application execution counts. All server CPU/op
+sums all covered server thread CPU. Latencies are histogram bins.
+
+| Revision/setup | Offered ops/s | Completed ops/s | Delivery | p99 ms | p99.9 ms | Peak apply % | Apply CPU ns/op | All server CPU us/op |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 5c C | 1,300,000 | 1,299,532.8 | 99.96% | 5.29 | 8.89 | 43.8 | 337.1 | 13.587 |
+| 5c C | 1,700,000 | 1,699,369.4 | 99.96% | 5.30 | 8.50 | 54.6 | 321.3 | 11.907 |
+| 5c C | 1,850,000 | 1,846,322.6 | 99.80% | 8.94 | 15.96 | 59.8 | 323.9 | 11.382 |
+| 5c C | 2,050,000 | 2,046,955.0 | 99.85% | 7.01 | 13.88 | 64.4 | 314.7 | 10.827 |
+| 5d.1 C | 1,300,000 | 1,299,465.0 | 99.96% | 4.47 | 7.95 | 41.0 | 315.5 | 13.337 |
+| 5d.1 C | 1,700,000 | 1,697,177.4 | 99.83% | 5.84 | 14.24 | 51.0 | 300.5 | 11.895 |
+| 5d.1 C | 1,850,000 | 1,849,132.2 | 99.95% | 6.40 | 11.14 | 57.2 | 309.3 | 11.366 |
+| 5d.1 C | 2,050,000 | 2,041,184.2 | 99.57% | 9.82 | 18.01 | 62.6 | 306.7 | 10.679 |
+| 5d.1 D | 1,850,000 | 1,848,924.8 | 99.94% | 5.72 | 9.53 | 53.6 | 289.9 | 11.636 |
+| 5d.1 D | 2,050,000 | 2,048,494.4 | 99.93% | 7.61 | 11.47 | 59.6 | 291.0 | 11.015 |
+
+Raw archive SHA-256:
+- `20261217T020301Z-8f8e652f.tar.gz` (5c C):
+  `fdf6a1ce0d5b828d19e0535382a4cd490fa0781c0e9f868731181a1c5834d2b8`.
+- `20261217T021007Z-86562702.tar.gz` (5d.1 C):
+  `defa5ee80a808124a147bbf9c88a80aa2abaa408c6901d26adcde4bccdf4c1a7`.
+- `20261217T022103Z-07b957f1.tar.gz` (5d.1 D):
+  `7f42c194bfa400da72e0cf4390708cfc723408bdf354d72561a666a77b3e5427`.
+
+All ten valid, complete, expected commits/backend, within-deployment
+binary hash agreement, no omitted threads, collection or cleanup
+errors; zero unexpected rejections/unknowns/outbound/future drops/
+retained-pool refusals in observed counters. Final replica counts
+match, not proof of state equivalence. Matched C 5b -> 5c -> 5d.1
+cost (ns/op) 343.2 -> 337.1 -> 315.5 at 1.3M; 326.1 -> 321.3 ->
+300.5 at 1.7M; 322.3 -> 323.9 -> 309.3 at 1.85M; 334.8 -> 314.7
+-> 306.7 at 2.05M. Ownership alone variable (-0.5% to ~6%
+reduction), one buffer more consistently reduces cost (~2.5–6.5%
+incremental); combined ~4–8.4%. 5d.1 C at 2.05M still meets the
+numerical minimums, but p99 increased 7.35 -> 9.82 ms despite
+apply lag 15 -> 8 and pending 14 -> 15, future retained 4,222 ->
+8,198, catch-up slots 120 -> 77, unsent 31,463 -> 40,250
+(34,304 pool misses). Do not infer tail improvement from CPU.
+5d.1 D at 2.05M: versus 5b D, throughput 2,043,655 -> 2,048,494,
+apply 314.2 -> 291.0 ns (-7.4%), p99 9.43 -> 7.61 ms (-19.3%),
+p99.9 17.90 -> 11.47 (-35.9%), aggregate 11.066 -> 11.015 us/op;
+future retained 6,210 -> 3,207, catch-up slots 95, pending 15,
+lag 19, unsent 3,224 (1,664 pool misses). Busiest client worker
+~72.1%, busiest lane ~48.4%, peer ~46.8%, average allocated
+server utilization ~47%. The application is not saturated.
+Highest sampled retained peer charge 621,102,294 B (~592 MiB)
+against 1 GiB. No safe reclamation or RSS claim. ~48% lower
+application cost from the original ~559 ns/op, but this selected
+comparison crosses resource configurations. No statistically
+qualified or sustained throughput gain yet.
+
+### Design and proof
+
+Use an initial **8-byte** inline capacity, including lengths zero
+through eight (not just the benchmark's 8-byte shape). This is
+an engineering candidate, not an empirically established optimal
+threshold. Layout diagnostics compare actual types and analogs for
+8/16/32-byte capacities; cache effects and larger values need
+matched experiments. The representation is local to the verified
+application file. No changes to global Payload/SharedPayload,
+retained-body pool, the six reviewed index functions/opaque
+iterator, protocol, policy, byte limits, application order,
+wire or dependency versions.
+
+`InlineValue` is a fixed array with a private, exhaustive
+nine-state length enum. Every representable length is in bounds.
+Verified construction copies exact input bytes; proof of the
+slice projection and conversion to the existing shared result
+proves byte equality and preserves zero-length presence.
+`PointAction::put_bytes` proves the negotiated limit rejection,
+exact accepted bytes, and selection at the inline boundary.
+For >8B the old independent SharedPayload allocation/move path
+remains. The point normalizer uses this constructor for RC01 and
+scalar values before installation; offsets, complete validation,
+body identity, one reusable vector, occupied/vacant cells and
+terminal error handling are unchanged. `StoredValue` contains
+either inline bytes or a shared independent heap owner. The
+existing PutInput::Borrowed/Owned path remains heap-backed;
+canonical borrowed Put therefore continues to share the original
+payload, rather than imposing extra conversion costs. The
+experimental consuming PutInline path moves inline bytes into
+Stored through the same verified prepare_put and commit_prepared_put.
+This permits mixed inline and heap values in the same authoritative
+index, with one logical byte model.
+
+The heap/Get/Delete cases retain their existing matching borrowed
+operation witness and fast_point_step relation. Inline Put uses
+the exact same abstract Put state/error/response projection as
+the existing fast path (prev_kv true), and must agree with every
+full application outcome for a matching borrowed Put. It
+independently constrains state, policy and result, rather than
+inventing a ghost SharedPayload allocation to witness the inline
+bytes. Original full, borrowed and compact installer contracts,
+state-trace and cell-lifecycle conditions remain. No new proof
+bypass, trusted specification or source audit exception. An
+initial type-invariant attribute was rejected by the existing
+source audit; the structurally bounded length replaces it, not
+the audit. No global distributed refinement or verified parser
+claim.
+
+### Resource accounting and tradeoffs
+
+No physical heap owner is allocated for a small **input** or
+stored value on the point path, and no reference count is needed
+for copying that stored inline value. Large owners still move
+directly. The current `Entry`, `Applied`, `Change`, `PointResult`
+and reply interfaces are intentionally unchanged: when a full
+image or a local reply needs inline bytes, materialize an
+independent SharedPayload of exactly those bytes; non-origin
+exact reads/puts do not materialize it. Empty values remain
+present. This preserves canonical output representation and
+resource limits, and avoids any new retained-command pinning.
+Existing response/change checks still charge logical key/value
+bytes plus 24-byte metadata, including non-origin preflight.
+The canonical reservation implementation and its size_of-based
+output accounting are unchanged; canonical transport is not
+activated. Inline storage enlarges the per-record/descriptor
+footprint, not negotiated command size or output cardinality.
+The vector is bounded by MAX_BATCH cells, the B-tree by actual
+keys, not a new physical RSS guarantee. No reduction to any
+credit reservation or configured byte budget is justified.
+
+At 2M client ops/s, 3 replicas and 50% writes, the potential
+avoided input allocations are ~6M/s (two per nonempty small Put),
+but current local hits/previous replies can add two allocations
+each to materialize inline bytes into the existing reply type.
+If almost all operations yield a nonempty local value that can
+mean ~4M new allocations/s, giving ~2M net rather than 6M.
+Actual sizes, presence, allocator and reply mix matter; no
+allocation counter or measured CPU saving yet. Read-only with
+populated inline state can regress because all local hits now
+copy; heap-only workloads can regress from wider B-tree records.
+The proposed 5d.3 inline reply path may address this, but is
+not included here. Do not accept 5d.2 on headline alone. Keep
+the 5d.1 rollback checkpoint and test read/write/mixed and
+large-state workloads before freezing a threshold.
+
+### New evidence and reproducible diagnostics
+
+New differential tests exercise all selected lengths including
+zero, 7/8/9 boundaries, larger values through 4096, exact
+accepted/rejected value bounds, full Range projection and
+full Put/DeleteRange after inline population, mixed overwrites,
+delayed replies, both origin modes, exact state/metadata,
+revision/version and response/change-limit errors. Existing
+owned history includes inline/heap transitions and replay; runtime
+point normalization asserts both variants. Five new proof
+mutations target corrupt copied bytes, wrong length, bypassed
+limit, incorrect threshold, and lost previous semantics on inline
+Put (retain 105 old, total 110). Require genuine proof rejection.
+The existing byte-index source audit and original proof gates
+remain unchanged. The Rust workflow adds only a layout and
+kernel diagnostic smoke; no elapsed time acceptance gate.
+
+Layout: `cargo test --locked --release --lib inline_value_layout_diagnostic -- --nocapture`.
+Kernel diagnostic (same consuming kernel with heap control
+and inline constructor, fully prepopulated keys, 128 ops/block,
+16 warmup blocks, 1/3 origin batches, timing includes descriptor
+construction, install, result disposal, excludes initialization,
+transport/consensus; elapsed not CPU):
+```sh
+RABIA_INLINE_DIAG_KEYS=64 RABIA_INLINE_DIAG_VALUE_BYTES=8 \
+RABIA_INLINE_DIAG_BLOCKS=1024 RABIA_INLINE_DIAG_WRITE_PCT=50 \
+cargo test --locked --release --lib inline_value_kernel_diagnostic -- --ignored --nocapture
+```
+Repeat on dedicated cores, rotate revisions/runs, sizes
+0/1/4/7/8/9/16/32/64/256/4096 and keys 64/1024/16384/131072,
+write mix 0/50/100. Avoid 131072*4096 on insufficient-memory
+nodes (~512 MiB raw values plus metadata/backing overhead).
+Heap control inside the candidate still uses the new enum
+layout, so cross-revision runs are necessary to isolate cache
+and size effects. The layout analogs do not measure actual
+16/32-byte candidate performance. No timing-based CI threshold.
+
+After exact-revision CI is green, run C and D capacity suites
+unchanged; compare to 5d.1 on matched hardware with rotated
+repetitions. For wider controls generate cases from
+v16-point-capacity-c.json varying keys, value_bytes, write_pct
+and offered_ops_s; use <=400K for small value diagnostic
+controls, much lower for 256/4096B (e.g. 100K/10K), check
+retention bounds and dry-run before deploying. Read-only
+CloudLab starts empty and therefore measures misses; use
+prepopulated kernel diagnostic for true read hits. Keep original
+regression thresholds; 250 ns/op remains an exploratory
+application-only target. 5d.2 is not a measured CloudLab
+speedup or threshold selection yet. Next: 5d.3 if needed
+for inline replies, 2c.6 complete regression and independent
+review, then V16b.3 and full transport.

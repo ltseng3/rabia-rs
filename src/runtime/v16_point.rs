@@ -293,6 +293,14 @@ mod tests {
             DecodedBatch::Binary(SharedPayload::from_vec(body, binary::MAX_BATCH_BYTES).unwrap());
         let mut normalizer = Normalizer::new();
         normalizer.prepare(&decoded, policy()).unwrap();
+        assert!(matches!(
+            normalizer.points[0].as_ref().unwrap().action,
+            PointAction::PutInline(_)
+        ));
+        assert!(matches!(
+            normalizer.points[1].as_ref().unwrap().action,
+            PointAction::Put(_)
+        ));
         let DecodedBatch::Binary(command) = &decoded else {
             panic!("expected binary command");
         };

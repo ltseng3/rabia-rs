@@ -170,7 +170,8 @@ impl InlineLength {
             6 => Self::N6,
             7 => Self::N7,
             8 => Self::N8,
-            _ => unreachable!(),
+            // The verified precondition rules out every other length.
+            _ => Self::N0,
         }
     }
 
@@ -223,7 +224,7 @@ impl InlineValue {
     }
 
     pub(crate) fn as_slice(&self) -> (out: &[u8])
-        ensures out@ == self.view(),
+        ensures out@ == self.view(), out@.len() <= INLINE_VALUE_CAPACITY,
     {
         vstd::slice::slice_subrange(self.bytes.as_slice(), 0, self.len.len())
     }
@@ -2981,7 +2982,8 @@ mod tests {
                             };
                             let mut full = Application::new(LIMITS);
                             let mut direct = Application::new(LIMITS);
-                            for app in [&mut full, &mut direct] {
+                            let mut inline = Application::new(LIMITS);
+                            for app in [&mut full, &mut direct, &mut inline] {
                                 put(app, b"k", &[], false).unwrap();
                                 app.limits = limits;
                                 if exhausted == 1 {
@@ -2996,7 +2998,15 @@ mod tests {
                                     compact_point(full.put(key, &value, prev_kv), keep_value).0;
                                 let actual = direct.put_point(key, &value, prev_kv, keep_value);
                                 assert_eq!(actual, expected);
+                                let projected = inline.put_point_input(
+                                    key,
+                                    PutInput::Inline(InlineValue::new(value.as_slice())),
+                                    prev_kv,
+                                    keep_value,
+                                );
+                                assert_eq!(projected, expected);
                                 assert_eq!(snapshot(&full), snapshot(&direct));
+                                assert_eq!(snapshot(&full), snapshot(&inline));
                             }
                         }
                     }
@@ -3020,7 +3030,7 @@ mod tests {
             vec![
                 Some(OwnedPoint {
                     key: PointKey::Binary { start: 2, end: 6 },
-                    action: PointAction::Put(empty.share()),
+                    action: PointAction::put_bytes(empty.as_slice(), 4096).unwrap(),
                 }),
                 Some(OwnedPoint {
                     key: PointKey::Scalar([0, 0, 0, 7]),
@@ -3274,6 +3284,248 @@ mod tests {
         assert!(points[0].is_none());
         assert_eq!(weak.strong_count(), 0);
         assert_eq!(snapshot(&app.application), before);
+    }
+
+    #[test]
+    fn inline_value_boundaries_and_full_api_equivalence() {
+        let limits = Limits {
+            scan_entries: 16,
+            delete_entries: 16,
+            response_bytes: 65536,
+            change_bytes: 65536,
+        };
+        let key = [0, 255, 0, 7];
+        // Alternate small and large representations, including empty and
+        // exact threshold, and retain results across later overwrites.
+        let sizes = [8, 9, 0, 4096, 1, 256, 4, 16, 7, 32, 8, 64, 0];
+        for keep in [false, true] {
+            let mut full = Application::new(limits);
+            let mut direct = OrderedApplication::new(limits);
+            let mut retained = Vec::new();
+            for (slot, size) in sizes.into_iter().enumerate() {
+                let bytes: Vec<u8> = (0..size).map(|i| (i * 37 + slot) as u8).collect();
+                if size > 0 {
+                    assert!(PointAction::put_bytes(&bytes, size - 1).is_none());
+                }
+                let action = PointAction::put_bytes(&bytes, size).unwrap();
+                match &action {
+                    PointAction::PutInline(value) => {
+                        assert!(size <= INLINE_VALUE_CAPACITY);
+                        assert_eq!(value.as_slice(), bytes.as_slice());
+                        assert_eq!(value.to_shared().as_slice(), bytes.as_slice());
+                    }
+                    PointAction::Put(value) => {
+                        assert!(size > INLINE_VALUE_CAPACITY);
+                        assert_eq!(value.as_slice(), bytes.as_slice());
+                    }
+                    _ => panic!("expected a Put"),
+                }
+                let value = SharedPayload::from_vec(bytes, size).unwrap();
+                let expected = compact_point(full.put(&key, &value, true), keep).0;
+                let mut points = [Some(OwnedPoint {
+                    key: PointKey::Scalar(key),
+                    action,
+                })];
+                let PointInstalled::Applied { mut results, .. } = direct
+                    .install_owned_point_slot(
+                        slot as u64,
+                        Some(batch(slot as u64, 1)),
+                        &mut points,
+                        &[],
+                        MAX_BATCH,
+                        keep,
+                    )
+                    .unwrap()
+                else {
+                    panic!("expected executed slot");
+                };
+                assert!(points[0].is_none());
+                let result = results.pop().unwrap();
+                assert_eq!(result, expected);
+                let (_, stored) = direct.application.entries.get(&key).unwrap();
+                assert_eq!(
+                    matches!(stored.value, StoredValue::Inline(_)),
+                    size <= INLINE_VALUE_CAPACITY
+                );
+                assert_eq!(stored.value.as_slice(), value.as_slice());
+                assert_eq!(snapshot(&full), snapshot(&direct.application));
+                for (keys_only, count_only) in [(false, false), (true, false), (false, true)] {
+                    assert_eq!(
+                        full.range(&Span::From(&[0]), 1, keys_only, count_only),
+                        direct.application.range(&Span::From(&[0]), 1, keys_only, count_only)
+                    );
+                }
+                assert_eq!(
+                    full.exact_point_read(&key, keep),
+                    direct.application.exact_point_read(&key, keep)
+                );
+                retained.push((result, expected));
+            }
+            // Exercise full Put and DeleteRange on an inline-populated
+            // store; both must materialize complete previous/change images.
+            let replacement = SharedPayload::from_vec(vec![255; 9], 9).unwrap();
+            assert_eq!(
+                full.put(&key, &replacement, true),
+                direct.application.put(&key, &replacement, true)
+            );
+            assert_eq!(
+                full.delete_range(&Span::Exact(&key), true),
+                direct.application.delete_range(&Span::Exact(&key), true)
+            );
+            assert_eq!(snapshot(&full), snapshot(&direct.application));
+            for (actual, expected) in retained {
+                assert_eq!(actual, expected);
+            }
+        }
+    }
+
+    // Diagnostic-only layout analogs: capacity is the only varied field.
+    // These are not alternative executable application kernels.
+    #[test]
+    fn inline_value_layout_diagnostic() {
+        use std::mem::{align_of, size_of};
+
+        #[allow(dead_code)]
+        struct Inline<const N: usize> {
+            bytes: [u8; N],
+            len: u8,
+        }
+        #[allow(dead_code)]
+        enum Value<const N: usize> {
+            Inline(Inline<N>),
+            Heap(SharedPayload),
+        }
+        #[allow(dead_code)]
+        struct Record<V> {
+            value: V,
+            create_revision: i64,
+            mod_revision: i64,
+            version: i64,
+        }
+        assert_eq!(size_of::<InlineValue>(), size_of::<Inline<8>>());
+        println!(
+            "inline_layout actual: payload={} inline={} stored_value={} stored={} descriptor_cell={} entry={} point_result={} alignment={}",
+            size_of::<SharedPayload>(),
+            size_of::<InlineValue>(),
+            size_of::<StoredValue>(),
+            size_of::<Stored>(),
+            size_of::<Option<OwnedPoint>>(),
+            size_of::<Entry>(),
+            size_of::<PointResult>(),
+            align_of::<Stored>()
+        );
+        println!(
+            "inline_layout candidates: heap_record={} cap8_value={} cap8_record={} cap16_value={} cap16_record={} cap32_value={} cap32_record={}",
+            size_of::<Record<SharedPayload>>(),
+            size_of::<Value<8>>(),
+            size_of::<Record<Value<8>>>(),
+            size_of::<Value<16>>(),
+            size_of::<Record<Value<16>>>(),
+            size_of::<Value<32>>(),
+            size_of::<Record<Value<32>>>()
+        );
+    }
+
+    // Compare the two representations through the same real consuming
+    // installer. This is elapsed time, not CPU time or allocator telemetry.
+    // Setup populates all keys outside the measured interval.
+    #[test]
+    #[ignore = "diagnostic benchmark, not a timing assertion"]
+    fn inline_value_kernel_diagnostic() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        fn parameter(name: &str, default: usize, min: usize, max: usize) -> usize {
+            let value = std::env::var(name)
+                .ok()
+                .map(|text| text.parse::<usize>().unwrap())
+                .unwrap_or(default);
+            assert!((min..=max).contains(&value), "{name}");
+            value
+        }
+        let keys = parameter("RABIA_INLINE_DIAG_KEYS", 64, 64, 131072);
+        let size = parameter("RABIA_INLINE_DIAG_VALUE_BYTES", 8, 0, 4096);
+        let blocks = parameter("RABIA_INLINE_DIAG_BLOCKS", 1024, 1, 100000);
+        let writes = parameter("RABIA_INLINE_DIAG_WRITE_PCT", 50, 0, 100);
+        assert!(keys.is_power_of_two());
+        let value: Vec<u8> = (0..size).map(|i| (i * 37) as u8).collect();
+        let limits = Limits {
+            scan_entries: 1,
+            delete_entries: 1,
+            response_bytes: 8192,
+            change_bytes: 16384,
+        };
+        for inline in [false, true] {
+            let make_put = || {
+                if inline {
+                    PointAction::put_bytes(&value, 4096).unwrap()
+                } else {
+                    PointAction::Put(SharedPayload::from_vec(value.clone(), 4096).unwrap())
+                }
+            };
+            let mut app = OrderedApplication::new(limits);
+            let mut points = Vec::with_capacity(MAX_BATCH);
+            let mut slot = 0u64;
+            for first in (0..keys).step_by(MAX_BATCH) {
+                points.clear();
+                for index in first..(first + MAX_BATCH).min(keys) {
+                    points.push(Some(OwnedPoint {
+                        key: PointKey::Scalar((index as u32).to_be_bytes()),
+                        action: make_put(),
+                    }));
+                }
+                app.install_owned_point_slot(
+                    slot,
+                    Some(batch(slot, 1)),
+                    &mut points,
+                    &[],
+                    MAX_BATCH,
+                    false,
+                )
+                .unwrap();
+                slot += 1;
+            }
+            let mut run = |block: usize| {
+                points.clear();
+                for i in 0..MAX_BATCH {
+                    let ordinal = block * MAX_BATCH + i;
+                    let index = ordinal.wrapping_mul(48271) % keys;
+                    let action = if (ordinal * 37 + block) % 100 < writes {
+                        make_put()
+                    } else {
+                        PointAction::Get
+                    };
+                    points.push(Some(OwnedPoint {
+                        key: PointKey::Scalar((index as u32).to_be_bytes()),
+                        action,
+                    }));
+                }
+                let result = app
+                    .install_owned_point_slot(
+                        slot,
+                        Some(batch(slot, 1)),
+                        &mut points,
+                        &[],
+                        MAX_BATCH,
+                        block.is_multiple_of(3),
+                    )
+                    .unwrap();
+                slot += 1;
+                drop(black_box(result));
+            };
+            for block in 0..16 {
+                run(block);
+            }
+            let start = Instant::now();
+            for block in 16..blocks + 16 {
+                run(block);
+            }
+            println!(
+                "inline_kernel keys={keys} bytes={size} write_pct={writes} inline={inline} ops={} elapsed_ns_per_op={:.2}",
+                blocks * MAX_BATCH,
+                start.elapsed().as_nanos() as f64 / (blocks * MAX_BATCH) as f64
+            );
+        }
     }
 
     #[test]
