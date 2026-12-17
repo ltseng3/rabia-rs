@@ -5931,3 +5931,10 @@ that constructor postcondition to state its actual policy equals
 its input limits, already ensured by Application::new. No executable
 change, no weakened invariant, and no trust allowlist change.
 Requalify this exact repair, including all mutation controls.
+
+Second candidate c4860f2e8d616a9e3593edcc5bd7f4c04387dd04 (formal run
+50148341284) rejected the public constructor contract's direct access
+to an opaque private field. Expose policy preservation through a
+closed specification accessor, and explicitly establish the equality
+inside CanonicalOrder::new. The contract still preserves the exact
+policy, and no executable path or trust boundary changes.

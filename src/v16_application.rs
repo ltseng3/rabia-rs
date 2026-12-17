@@ -659,9 +659,13 @@ impl OrderedApplication {
         self.application.model()
     }
 
+    pub closed spec fn policy(&self) -> Limits {
+        self.application.policy()
+    }
+
     pub fn new(limits: Limits) -> (out: Self)
         ensures out.model() == crate::v16_application_model::initial(),
-            out.application.limits == limits,
+            out.policy() == limits,
     {
         Self {
             application: Application::new(limits),
@@ -834,7 +838,10 @@ impl CanonicalOrder {
         ensures out.valid(),
     {
         let inner = OrderedApplication::new(limits);
-        proof { initial_fields_bounded(&inner.application, key_max, value_max); }
+        proof {
+            initial_fields_bounded(&inner.application, key_max, value_max);
+            assert(inner.application.limits == limits);
+        }
         Self { inner, scratch: DiscardScratch::new(limits), key_max, value_max, max_batch }
     }
 
