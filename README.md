@@ -5406,3 +5406,137 @@ Actual creation-time application-vector capacity enforcement,
 broad Range/Delete scratch reuse, key/index and inline-image
 backing accounting, proof of full physical domain and independent
 review still open. Keep production canonical serving disabled.
+
+### V16b.6b — first physical canonical load evidence (2026-12-17)
+
+Exact executable 9aafe3ea2f364a3cc53295cae06bbe6d4785dff0.
+Rust CI 50106969411 (job 154493448387), formal CI 50106969502
+(job 154493448846) completed successfully. Raw logs: 142 library
+tests passed, zero failed, three ignored in both profiles; 94
+Python tests, native process smoke, backing lifetime test, old
+regressions, fmt/strict Clippy, etcd oracle, Coq and SMT passed.
+186 verified, zero errors, source closure and 126 distinct
+genuine proof-error mutation rejections, no unexpected acceptance.
+Formal artifact 17143436099 SHA256
+d9437b3202aef1437b61230edacb99a6d60d4869df53e5262b71c832081a8071.
+
+Owner archives independently inspected:
+canonical-scaling-20261217T165603Z.tar.gz SHA256
+7632bd7e09d5d7af7e4f3d2f18ff0855a480753b5a44da06517ce337e18ebd63;
+canonical-resources-20261217T170513Z.tar.gz SHA256
+d0461249e20e545af536101a4d6678a3509ce483f16e880045f544476aaf4fe8.
+All six trials use exact revision, same fixture SHA256
+9f7ccc29a99e6f643e6f2970c72f313fef0c7445f4a268ce0715967f65ec64f2
+and load SHA256
+25470589925d6f4033d1e9b822c53f42855d95be9fd43db8a67421c3b717b3c6.
+Three physical replicas 10.10.1.1/2/3, controller 10.10.1.5,
+private route, verified remote binary checksums, 16 lanes, four
+consensus/client/peer workers each and four load workers, 64 ops
+per group, mixed, 2s warmup + 5s measured, 512 MiB reply budget.
+Fresh cluster per trial; cleanup.json empty in every case.
+No CPU pinning or repeated measurements. Native client confirms
+all completed group's exact key/value/metadata responses;
+closed-loop, not offered-load or end-to-end proof.
+
+| Value B | Clients | Sampling / pool MiB | Outcome | Completed ops | Late ops | ops/s | Group p50 ms | p99 ms | Max ms |
+|---:|---:|---|---|---:|---:|---:|---:|---:|---:|
+| 8 | 32 | off / 0 | PASS | 5879424 | 2048 | 1175884.8 | 1.625 | 3.825 | 53.762 |
+| 8 | 128 | off / 0 | PASS | 6235968 | 8192 | 1247193.6 | 6.025 | 18.800 | 59.435 |
+| 8 | 384 | off / 0 | PASS | 5851200 | 24576 | 1170240.0 | 18.150 | 54.350 | 162.337 |
+| 256 | 128 | off / 0 | FAIL EOF | NA | NA | NA | NA | NA | NA |
+| 256 | 128 | 128 / 0 | FAIL EOF | NA | NA | NA | NA | NA | NA |
+| 256 | 128 | 128 / 512 | PASS | 2260992 | 8192 | 452198.4 | 9.200 | >102.4 | 1293.814 |
+
+Four accepted trials, 20,227,584 measured completed operations;
+all accepted cases zero Busy/TooLarge, histogram/count consistency.
+Both failures UnexpectedEof (client exit 1; elapsed 35.69/35.78s),
+no PASS/result.json/proc snapshots. Cannot derive throughput from
+their cumulative replica execution counts or infer loss of a
+committed update. No ambiguous retry. No fatal/panic lines observed.
+Likely client close after 30s server reply deadline during stalled
+ordering; exact close reason unlogged and not established.
+Backing run p99 null because 615/35328 groups (1.741%) overflow
+102.4ms histogram; 384-client 8B run 297/91425 (0.325%) overflow,
+p99 still computable. 32 clients deliver 94.3% of observed peak
+with much lower latency; 128 vs 32 +6.1% throughput, 4.9x p99;
+384 vs 128 -6.2% throughput, ~2.9x p99. Not an optimality claim.
+
+Last aggregate snapshots (replica 0/1/2) and observed resource
+peaks (not synchronized; may be earlier than cleanup):
+
+| Trial | Executed ops per replica | Outbound drops per replica | Future count drops per replica | Peer-retained refusals per replica | Max sampled retained-peer B |
+|---|---|---|---|---|---:|
+| 8B/32 | 8153600 each | 0/0/0 | 2284/0/0 | 0/0/0 | 518281137 |
+| 8B/128 | 8802560 each | 0/0/0 | 0/0/0 | 0/0/0 | 506346501 |
+| 8B/384 | 8177856 each | 0/0/0 | 9962/0/0 | 0/0/0 | 503738145 |
+| 256B/control | 4221504/4221504/3356288 | 386140/347711/12597 | 118883/0/29657 | 0/0/23022 | 536863354 |
+| 256B/sampled | 3853312/3853312/3355648 | 332172/364479/13205 | 42742/80642/0 | 0/11210/20610 | 536863354 |
+| 256B/pool | 3239296 each | 3189/5070/15358 | 24366/21455/145 | 0/0/0 | 535401616 |
+
+Counts from last rabia_stats, not terminal counters; subsequent
+drop notices can be higher. All 256B trials hit or approached
+64 MiB outbound queue byte ceiling on every replica; failed
+runs almost filled 512 MiB retained peer pool and had refusals.
+Control catchup decision counters 312169/334053/26203, sampled
+321534/316847/31281 vs backing 8151/10007/12895. These count
+traffic, not distinct learned/installed decisions. Failed runs
+show divergent progress snapshots, not evidence of divergent
+state at the same slot. 8B/384 local-fast imbalance is striking
+(2314/138111/139476; learned 137257/1470/93); not proof of
+a safety violation. Accepted runs last snapshots agree on
+installed/executed counts and zero live admission bytes,
+zero replays. Replica VmHWM KiB 8B/32 346740/405940/432972;
+8B/128 408796/422660/476376; 8B/384 420256/367880/466056;
+256B/pool 758304/821100/952972. No failed-run memory snapshots.
+Client CPU incl setup/warmup/drain 124% at 8B/128 and 61%
+at 256B/pool, not evidence of client-core saturation. No NIC
+counter/link rate measurements, per-thread CPU or queue timing.
+Do not infer wire bandwidth saturation or causal overhead.
+
+Pooled sampled stage medians/p99 (us; all replicas, whole trial,
+not measurement-only, potentially correlated with slots):
+256B sampled (failed) origin apply 29.127/85.326 (474),
+encode/complete 60.931/141.271 (474); nonorigin decode
+27.352/71.066 and apply 28.550/70.068 (884 each).
+256B pool (PASS) origin apply 42.887/102.199 (397),
+encode 60.426/171.123 (397); nonorigin decode 50.093/136.345,
+apply 30.994/79.344 (794 each). Samples include warmup/setup
+and are not matched isolated costs. No overhead estimate:
+both controls failed, pool run passed with severe tail/drop
+behavior. 341 sampled successful writes in pool case each
+one write_vectored invocation, median 48.040us, p99 115.492us
+(sampled failed run 424 one-call writes, median 48.610us).
+Typical group descriptor cap bytes 10752, encoded 11296,
+reserved 1255968 (~111.2x encoded; not RSS ratio). Max sampled
+reply occupancy 54006624 B (~51.51 MiB, 10.06% of budget).
+Not a true peak. No reply capacity pressure evident here.
+Value-pool 1191 snapshot attempts, 79 busy, 1110 incomplete
+and only two complete; max reported charge 535449600 B,
+median 191808512 B. Do not interpret incomplete live/expired
+prefix as full totals. Per 256B allocation 448B modeled charge,
+live current-state payload alone for 8192 keys = 2 MiB per
+replica; lazy dead-owner bookkeeping and other live owners
+can dominate charges, not directly physical heap. Collection
+under the pool lock when capacity is reached is a plausible
+stall contributor; need measure actual scans and duration.
+
+Next priority: explain and eliminate 256B transport/recovery
+stall before tuning application/encoding or sweeping 4KiB.
+Instrument per-peer queue occupancy/age, enqueue failure by
+message kind, retained-pool live/expired/reserved/collection
+cost, catchup useful vs repeated bytes, progress lag and actual
+connection-close reason; collect per-interface bytes/drops,
+link rate, per-thread CPU and failure-time RSS independently
+of client PASS. Use fresh isolated clusters and repeated
+256B mixed 16/32/64/128-client short sweeps at same original
+settings before controlled local capacity changes (no changes
+to recovery/threshold semantics). Compare only matched
+successful trials; separate instrumentation off/on and pool
+off/on. Preserve no-retry and process-specific cleanup.
+Do not blindly increase buffers or timeout to hide failure.
+Investigate bounded amortized reclamation of expired unique
+value records, independent of live history limits. Then optimize
+origin result materialization/encoding and broad workspace
+with proof controls. No production canonical activation,
+sustained performance acceptance or full physical proof.
+README-only evidence update.
