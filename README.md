@@ -5938,3 +5938,12 @@ to an opaque private field. Expose policy preservation through a
 closed specification accessor, and explicitly establish the equality
 inside CanonicalOrder::new. The contract still preserves the exact
 policy, and no executable path or trust boundary changes.
+
+Range checkpoint 904d3008cce6204b2f51c4188fb2e8f1b6638734 passed
+Rust debug/release tests and the executable application proof gate;
+Rust quality run 50148865055 rejected two test formatting lines and
+two style lints in the verified discard routine. Apply the exact
+rustfmt edits and narrowly permit only manual_unwrap_or_default and
+collapsible_if on that routine to retain explicit proof-bearing
+branches/constructors. No verification bypass or behavior change.
+Re-run exact-revision qualification.
