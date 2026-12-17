@@ -198,7 +198,7 @@ pub(crate) struct InlineValue {
 }
 
 impl InlineValue {
-    closed spec fn view(&self) -> Seq<u8> {
+    pub(crate) closed spec fn view(&self) -> Seq<u8> {
         self.bytes@.take(self.len.count() as int)
     }
 
