@@ -102,6 +102,10 @@ pub struct ReservedPositions {
 }
 
 impl ReservedPositions {
+    pub(crate) fn group_credit(&self) -> ReplyCredit {
+        self.credit.clone()
+    }
+
     pub fn pop(&mut self) -> Option<UnboundReplyPosition> {
         self.next_back()
     }
@@ -360,6 +364,9 @@ impl PositionCharge {
         let total = size_of::<UnboundReplyPosition>()
             // Charge the group storage owner conservatively per position.
             .checked_add(size_of::<ReservedPositions>())?
+            // These group owners are conservatively charged per position.
+            .checked_add(size_of::<crate::v16_policy::PreparedOrigin>())?
+            .checked_add(size_of::<OriginReplies>())?
             .checked_add(size_of::<ReservedReplyPosition>())?
             .checked_add(size_of::<PositionedReply>())?
             .checked_add(size_of::<EncodedReply>())?
@@ -547,6 +554,10 @@ impl BudgetedCommand {
 }
 
 impl AdmittedCommand {
+    pub(crate) fn command(&self) -> &CommandBatch {
+        self.command.command()
+    }
+
     /// Both returned owners independently pin their storage. Drop the
     /// drained position iterator promptly; it still owns its allocation.
     pub fn into_parts(self) -> (BudgetedCommand, ReservedPositions) {
@@ -786,6 +797,34 @@ fn encode_fixed<E>(
         });
     }
     Ok((buffer, len))
+}
+
+/// Ordered encoded reply frames and their array allocation. A distinct
+/// pin ensures the array is destroyed before the group's credit returns.
+pub struct OriginReplies {
+    frames: Vec<EncodedReply>,
+    _credit: ReplyCredit,
+}
+
+impl OriginReplies {
+    pub(crate) fn new(positions: &ReservedPositions) -> Result<Self, WireError> {
+        Ok(Self {
+            frames: crate::v16_wire::exact_vec(positions.len())?,
+            _credit: positions.group_credit(),
+        })
+    }
+
+    pub(crate) fn push(&mut self, frame: EncodedReply) -> Result<(), WireError> {
+        if self.frames.len() == self.frames.capacity() {
+            return Err(WireError::Allocation);
+        }
+        self.frames.push(frame);
+        Ok(())
+    }
+
+    pub fn frames(&self) -> impl ExactSizeIterator<Item = &[u8]> {
+        self.frames.iter().map(EncodedReply::as_bytes)
+    }
 }
 
 impl EncodedReply {

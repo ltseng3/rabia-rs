@@ -804,6 +804,30 @@ impl CanonicalOrder {
         self.inner.order.next()
     }
 
+    // Full origin installation and non-origin discard share this very
+    // same application and global cursor, including replay suppression.
+    pub(crate) fn install_full(&mut self, slot: u64, batch: BatchId,
+        operations: &[Operation<'_>]) -> (out: Result<Installed, CanonicalInstallError>)
+        requires old(self).valid(),
+        ensures final(self).valid(),
+    {
+        if !put_batch_fields_fit(operations, self.key_max, self.value_max) {
+            return Err(CanonicalInstallError::InputBounds);
+        }
+        let ghost before = self.inner.application;
+        let result = self.inner.install_slot(slot, Some(batch), operations, self.max_batch);
+        proof {
+            assert(preserves_batch_fields(&before, &self.inner.application, operations@));
+            assert(fields_bounded(&before, self.key_max, self.value_max));
+            assert(input_fields_bounded(operations@, self.key_max, self.value_max));
+            assert(fields_bounded(&self.inner.application, self.key_max, self.value_max));
+        }
+        match result {
+            Ok(value) => Ok(value),
+            Err(error) => Err(CanonicalInstallError::Install(error)),
+        }
+    }
+
     // The prestate premise is established by new and every mutation of
     // this private owner. Recheck the actual executable Put operands,
     // even though the raw decoder has already validated their lengths.

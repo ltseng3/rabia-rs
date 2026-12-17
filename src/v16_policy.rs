@@ -2,8 +2,9 @@
 use crate::batch::BatchId;
 use crate::payload::SharedPayload;
 use crate::v16_application::{
-    CanonicalInstallError, CanonicalOrder, Discarded, Limits, Operation, Span,
+    CanonicalInstallError, CanonicalOrder, Discarded, Installed, Limits, Operation, Span,
 };
+use crate::v16_reply_budget::{AdmittedCommand, OriginReplies, ReplyBudget, ReserveError};
 use crate::v16_wire::{CommandBatch, CommandLimits, WireError, reply_max_bytes, validate_command};
 use crate::{MAX_BATCH, Slot, binary};
 
@@ -169,18 +170,59 @@ enum CanonicalBoundaryError {
     BodyKind,
     Wire(WireError),
     Install(CanonicalInstallError),
+    OriginMismatch,
+    Position,
+    Encoding,
 }
 
-/// Inactive canonical non-origin integration boundary. The caller owns
-/// the independently bounded ingress body and must establish genuine
-/// decision provenance, immutable identity and absence of local recipients.
-/// This owner never acquires or waits on a reply budget.
-pub struct CanonicalNonOrigin {
+/// One original canonical admission with its immutable body, policy and
+/// assigned batch identity. No splitting or merging is permitted here.
+pub struct PreparedOrigin {
+    admitted: AdmittedCommand,
+    policy: Policy,
+    batch: BatchId,
+}
+
+impl PreparedOrigin {
+    pub fn admit(
+        policy: Policy,
+        budget: &ReplyBudget,
+        batch: BatchId,
+        body: SharedPayload,
+    ) -> Result<Self, ReserveError> {
+        Ok(Self {
+            admitted: budget.try_admit_command(policy, body)?,
+            policy,
+            batch,
+        })
+    }
+
+    pub fn body(&self) -> &SharedPayload {
+        self.admitted.command().payload()
+    }
+
+    pub fn batch(&self) -> BatchId {
+        self.batch
+    }
+}
+
+pub enum OriginInstall {
+    Replay,
+    Applied { batch: BatchId, replies: OriginReplies },
+}
+
+/// Inactive canonical application boundary. The caller owns the independent
+/// ingress-body credit and establishes genuine decision provenance and the
+/// exact origin/recipient mapping. Both routes use one authoritative store.
+pub struct CanonicalApplication {
     policy: Policy,
     order: CanonicalOrder,
 }
 
-impl CanonicalNonOrigin {
+/// Compatibility name for the prior non-origin-only adapter.
+pub type CanonicalNonOrigin = CanonicalApplication;
+
+impl CanonicalApplication {
     pub fn new(policy: Policy) -> Option<Self> {
         if !policy.is_canonical() {
             return None;
@@ -227,6 +269,85 @@ impl CanonicalNonOrigin {
         }
     }
 
+    /// Consume the original admission only for its exact decided body and
+    /// batch identity. Any unexpected post-order fault is process-terminal.
+    pub fn install_origin_decided(
+        &mut self,
+        slot: Slot,
+        batch: BatchId,
+        body: &SharedPayload,
+        peer_descriptor: &[u8],
+        prepared: PreparedOrigin,
+    ) -> OriginInstall {
+        match self.try_install_origin(slot, batch, body, peer_descriptor, prepared) {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                eprintln!(
+                    "fatal canonical origin install at slot {}: {error:?}",
+                    slot.0
+                );
+                std::process::exit(70);
+            }
+        }
+    }
+
+    fn try_install_origin(
+        &mut self,
+        slot: Slot,
+        batch: BatchId,
+        body: &SharedPayload,
+        peer_descriptor: &[u8],
+        prepared: PreparedOrigin,
+    ) -> Result<OriginInstall, CanonicalBoundaryError> {
+        if !self.policy.accepts_peer(peer_descriptor) || self.policy != prepared.policy {
+            return Err(CanonicalBoundaryError::PolicyMismatch);
+        }
+        // Full byte comparison, not shape/count/digest equality. It also
+        // rejects same-shape swaps and changed operands before state mutation.
+        if batch != prepared.batch || !prepared.body().exact_eq(body) {
+            return Err(CanonicalBoundaryError::OriginMismatch);
+        }
+        let (decoded, mut positions) = prepared.admitted.into_parts();
+        let command = decoded.command();
+        let count = command.operations().len();
+        if positions.len() != count {
+            return Err(CanonicalBoundaryError::Position);
+        }
+        // Pin the group independently of decoded input and position storage.
+        let mut replies = OriginReplies::new(&positions).map_err(CanonicalBoundaryError::Wire)?;
+        let operations = normalized(command);
+        let installed = self
+            .order
+            .install_full(slot.0, batch, &operations[..count])
+            .map_err(CanonicalBoundaryError::Install)?;
+        match installed {
+            Installed::Replay => Ok(OriginInstall::Replay),
+            Installed::Applied {
+                batch: actual,
+                results,
+            } if actual == batch && results.len() == count => {
+                // The decoded command pins the reservation throughout
+                // consumption and destruction of the entire results array.
+                for (offset, (position, result)) in positions.by_ref().zip(results).enumerate() {
+                    let position = position
+                        .bind(batch, offset)
+                        .map_err(|_| CanonicalBoundaryError::Position)?;
+                    let positioned = position
+                        .complete(batch, offset, result)
+                        .map_err(|_| CanonicalBoundaryError::Position)?;
+                    let encoded = positioned
+                        .encode()
+                        .map_err(|_| CanonicalBoundaryError::Encoding)?;
+                    replies.push(encoded).map_err(CanonicalBoundaryError::Wire)?;
+                }
+                drop(positions);
+                drop(decoded);
+                Ok(OriginInstall::Applied { batch, replies })
+            }
+            _ => Err(CanonicalBoundaryError::Position),
+        }
+    }
+
     fn try_install(
         &mut self,
         slot: Slot,
@@ -247,16 +368,7 @@ impl CanonicalNonOrigin {
             // MAX_BATCH is checked by the shared canonical parser. Borrow
             // keys/values from the immutable decoded command. No heap
             // operation descriptor array or origin reservation is needed.
-            let mut operations: [Operation<'_>; MAX_BATCH] =
-                std::array::from_fn(|_| Operation::Range {
-                    span: Span::Exact(b""),
-                    limit: 0,
-                    keys_only: false,
-                    count_only: true,
-                });
-            for (target, operation) in operations.iter_mut().zip(command.operations()) {
-                *target = operation;
-            }
+            let operations = normalized(&command);
             self.order
                 .install_discard(slot.0, batch, &operations[..count])
         } else {
@@ -269,6 +381,19 @@ impl CanonicalNonOrigin {
             Discarded::Applied(id) => NonOriginInstall::Applied(id),
         })
     }
+}
+
+fn normalized(command: &CommandBatch) -> [Operation<'_>; MAX_BATCH] {
+    let mut operations = std::array::from_fn(|_| Operation::Range {
+        span: Span::Exact(b""),
+        limit: 0,
+        keys_only: false,
+        count_only: true,
+    });
+    for (target, operation) in operations.iter_mut().zip(command.operations()) {
+        *target = operation;
+    }
+    operations
 }
 
 #[cfg(test)]
@@ -367,6 +492,86 @@ mod tests {
         );
         assert_eq!(owner.next_slot(), Slot(3));
         assert_eq!(owner.revision(), 3);
+    }
+
+    #[test]
+    fn origin_rejects_same_shape_swaps_and_pins_encoded_group() {
+        let policy = canonical_policy();
+        let mut owner = CanonicalApplication::new(policy).unwrap();
+        let value = SharedPayload::from_vec(vec![1; 32], 32).unwrap();
+        let put = |key| Operation::Put {
+            key,
+            value: &value,
+            prev_kv: true,
+        };
+        let command = CommandBatch::encode(&[put(b"a"), put(b"b")], policy.commands()).unwrap();
+        let swapped = CommandBatch::encode(&[put(b"b"), put(b"a")], policy.commands()).unwrap();
+        let total = crate::v16_reply_budget::command_position_charges(policy, &command)
+            .unwrap()
+            .iter()
+            .map(|charge| charge.total_bytes())
+            .sum();
+        let budget = ReplyBudget::new(total).unwrap();
+        let prepare = || PreparedOrigin::admit(policy, &budget, id(), command.payload().share());
+        assert!(matches!(
+            owner.try_install_origin(
+                Slot(0),
+                id(),
+                swapped.payload(),
+                policy.peer_descriptor(),
+                prepare().unwrap()
+            ),
+            Err(CanonicalBoundaryError::OriginMismatch)
+        ));
+        assert_eq!(owner.next_slot(), Slot(0));
+        assert_eq!(owner.revision(), 1);
+        let wrong = BatchId::new(crate::PeerId(1), crate::kv::RequestId { client: 1, sequence: 0 }, 1);
+        assert!(matches!(
+            owner.try_install_origin(
+                Slot(0),
+                wrong,
+                command.payload(),
+                policy.peer_descriptor(),
+                prepare().unwrap()
+            ),
+            Err(CanonicalBoundaryError::OriginMismatch)
+        ));
+        let OriginInstall::Applied { batch, replies } = owner.install_origin_decided(
+            Slot(0),
+            id(),
+            command.payload(),
+            policy.peer_descriptor(),
+            prepare().unwrap(),
+        ) else {
+            panic!("expected origin results");
+        };
+        assert_eq!(batch, id());
+        assert_eq!(owner.revision(), 3);
+        assert_eq!(replies.frames().len(), 2);
+        for frame in replies.frames() {
+            assert_eq!(u32::from_be_bytes(frame[..4].try_into().unwrap()) as usize, frame.len() - 4);
+        }
+        assert!(matches!(prepare(), Err(ReserveError::Busy)));
+        drop(replies);
+        // Local replay never emits a second result; group credit is returned.
+        assert!(matches!(
+            owner.install_origin_decided(
+                Slot(1),
+                id(),
+                command.payload(),
+                policy.peer_descriptor(),
+                prepare().unwrap()
+            ),
+            OriginInstall::Replay
+        ));
+        assert!(prepare().is_ok());
+        assert_eq!(owner.revision(), 3);
+        // Non-origin installs advance the very same global cursor.
+        assert_eq!(
+            owner.install_decided(Slot(2), None, None, policy.peer_descriptor()),
+            NonOriginInstall::Empty
+        );
+        assert_eq!(owner.next_slot(), Slot(3));
     }
 
     #[test]

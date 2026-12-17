@@ -4831,3 +4831,52 @@ performance or resource accounting changes. Do not consider the
 replacement qualified until the complete exact-source suite rejects
 it and the other 123 controls. No CloudLab rerun needed for a
 mutation-only correction.
+
+## V16b.3b.4c — shared canonical origin and non-origin owner (candidate)
+
+Parent 2bccdd108713677d7d6ad894e281c406aafeb80f. Audited its
+formal run 50087305220: 183 verified, 0 errors, source closure,
+124/124 proof mutations rejected, replacement mutation rejected
+with 182 verified and 1 error. Artifact 17131968406, SHA256
+1163af749e22c4c87679a538935350dd13392509d2d105cfa8090d19cbf4112b.
+Parent executable identical to d9e9b194 (Rust run 50084460833).
+This increment keeps the legacy point runtime unchanged.
+
+- CanonicalOrder::install_full checks actual Put lengths and invokes
+  the existing verified full installer on the same private
+  OrderedApplication used by install_discard. Proves preservation
+  of the logical field invariant. New proof mutant bypasses the
+  full-route field check; require 125 proof rejections.
+- CanonicalApplication (compatibility alias CanonicalNonOrigin) owns
+  exactly one immutable policy and application/cursor/replay set.
+  PreparedOrigin admits one original canonical body under a group
+  budget and pins its assigned BatchId/policy. No merge or split.
+  On decided origin work, compare complete immutable bytes, exact
+  batch identity and policy before installation (not merely shape).
+  Borrow normalized operations from the same admitted command.
+  Pair each actual full result with its original reserved position,
+  validate bounds and encode, then release decoded/position owners.
+  Replay produces no second reply. Both routes fail-stop on unexpected
+  boundary error; ordinary deterministic errors are encoded normally.
+- OriginReplies uses an exact-capacity encoded-frame owner array and
+  separate shared group credit, declared after frames so destruction
+  order is correct even after partial writes or cancellation. Borrowed
+  frames only, no raw allocation escape. Keep the decoded command pin
+  throughout destruction of the full-results array. Account for new
+  group-owner structs conservatively per position; existing
+  EncodedReply element units are used for that array. One group permit.
+- Tests reject same-shape swapped bytes and wrong BatchId before
+  slot advance, check reply framing, Busy while output is held,
+  credit release on output drop/replay, and alternating routes on
+  the same cursor. Actual writer integration remains open.
+
+Tradeoffs: byte equality and full origin result materialization cost
+CPU and retain full batch results during encode. No extra semaphore
+acquisition or synchronous writer I/O. Fixed stack descriptors and
+extra per-group owner overhead are conservatively accounted.
+No physical state/backing transfer guarantee, creation-time actual
+capacity theorem or live canonical network service yet. The caller
+must establish genuine order provenance, exact immutable body binding,
+negotiated peer identity, independently credited ingress, and correct
+recipient mapping. The adapter is not a replacement for the runtime
+router. No distributed throughput claim or performance threshold change.
