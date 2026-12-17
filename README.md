@@ -5033,3 +5033,23 @@ recovery/restart. Do not activate regular rabia-server for
 canonical traffic. Run these experiments only after exact CI is
 green. No measured throughput or accepted physical-resource
 milestone is claimed.
+
+
+### Verification evidence for this increment
+
+The non-origin scratch intermediate 2d4c830270b381b6caf328f7acbf47cd647bea7d
+completed the formal workflow 50093178610: 186 verified, 0 errors
+for the executable application, source closure passed, all 126
+negative proof mutations rejected, Coq and SMT passed. Evidence
+artifact 17134608310, SHA256
+5a2f8ef181d5a247c5ce31008d07944dd58b90f63f14ddefbc35ae58b1b31121.
+The runtime candidate 904540059832baae085cfd7ffca99f8961c01831
+uses the corrected import and formatting and adds the 3/5-replica
+TCP scenarios to the existing Rust library test gate. Rust workflow
+50095724098 completed Test debug successfully at inspection;
+formal workflow 50095724017 completed the positive executable
+application and accounting checks successfully. The remaining
+release, lint, regression and full mutation checks must be green
+before treating this exact executable as accepted. README-only
+follow-ups do not change this executable. No multi-host execution
+or physical-resource acceptance is implied by these CI results.
