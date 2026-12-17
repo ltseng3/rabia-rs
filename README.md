@@ -4971,3 +4971,65 @@ Input and pending metadata are bounded by queue/admission counts
 rather than a proved byte bound. Peer transport/retained history
 uses existing resource model. Further writer/pressure/catch-up
 testing and actual CloudLab evidence required.
+
+### Private canonical TCP smoke driver and initial integration correction
+
+Initial b20df760 passed the positive Verus gate/source closure,
+but Rust failed to build the new runtime module: MAX_BATCH was
+not imported; rustfmt also reported four wrapping differences.
+Apply the missing import and exact formatter diff. This is not
+a failed application theorem. Origin intermediate 1fc7008b
+passed 184 verified, 0 errors, all 125 mutants and source closure
+(formal 50092469425, artifact 17134857303); Rust formatting was
+not yet accepted there. Subsequent exact CI remains mandatory.
+
+checks/canonical_tcp_smoke.py exercises the actual private fixture
+processes, TCP peer transport and R16C client ingress. The
+independent Python expected-byte oracle checks metadata, key/value
+identity, same-shape operations, keys-only vs empty value, broad
+Range/DeleteRange, count-only and bounded Range, exact operations,
+128-op batch, ScanLimit at 129 keys, unchanged state on failure,
+TooLarge with subsequent success on the same connection, disconnect
+after first confirmed frame, malformed trailing bytes, and final
+ordered reads through all replicas. No ambiguous retry. Local mode
+starts and stops only its own subprocesses, captures logs on
+failure, and uses fresh loopback ports. The Rust library test invokes Python 3 with the currently built test
+binary for 3 replicas/1 lane and 5 replicas/4 lanes in both existing
+CI profiles (no workflow-file change required); optional --crash-one stops its own replica
+0 after a confirmed write, never restarts it. This is a finite
+process-history test, not an end-to-end linearizability/liveness
+proof or benchmark.
+
+Local (or single exclusive CloudLab host, pinned toolchain):
+```sh
+python3 checks/canonical_tcp_smoke.py --cargo "$HOME/.cargo/bin/cargo" --replicas 3 --lanes 1 --out /path/to/new/log-directory
+python3 checks/canonical_tcp_smoke.py --cargo "$HOME/.cargo/bin/cargo" --replicas 5 --lanes 4 --out /path/to/another/new/log-directory
+```
+
+For multi-host experiments, build the exact same test binary on
+each host with cargo +1.99.1 test --locked --release --lib --no-run
+--message-format=json (select compiler-artifact executable for
+rabia_rs, profile.test=true). Use the same fresh cluster config
+(peer/client addresses) and unique replica IDs, and launch the
+test binary directly:
+```sh
+RABIA_CANONICAL_TEST_CONFIG=/absolute/cluster.conf \
+RABIA_CANONICAL_TEST_ID=0 \
+RABIA_PIPELINE_LANES=4 RABIA_CONSENSUS_WORKERS=4 \
+RABIA_WEAK_MVC_ALL=0 RABIA_V16_POINT_BENCH=0 \
+RABIA_CANONICAL_TEST_REPLY_BYTES=67108864 RABIA_STATS=1 \
+"$TEST_BIN" --ignored --exact runtime::v16_canonical::tests::canonical_test_replica --nocapture
+```
+Use ID 1..N-1 on the other replicas, identical deterministic
+policy and lane configuration. Client:
+```sh
+python3 checks/canonical_tcp_smoke.py --remote-config /absolute/cluster.conf
+```
+Remote mode never starts/stops servers and assumes a fresh empty
+cluster, no concurrent unrelated clients, and default 64 MiB
+reply budget (or --skip-pressure). Preserve all logs and exact
+revision; stop only the fixture PIDs you started. No test of
+recovery/restart. Do not activate regular rabia-server for
+canonical traffic. Run these experiments only after exact CI is
+green. No measured throughput or accepted physical-resource
+milestone is claimed.
