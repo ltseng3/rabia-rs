@@ -129,6 +129,7 @@ pub(crate) const INLINE_VALUE_CAPACITY: usize = 8;
 
 // The length is structurally bounded; no verifier invariant attribute
 // or unchecked representation invariant is required.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum InlineLength {
     N0,
     N1,
@@ -192,6 +193,7 @@ impl InlineLength {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct InlineValue {
     bytes: [u8; 8],
     len: InlineLength,
@@ -239,6 +241,31 @@ impl InlineValue {
     }
 }
 
+// Independent point reply owner, never a borrow into the mutable index.
+#[derive(Debug, Eq, PartialEq)]
+pub(crate) enum PointValue {
+    Inline(InlineValue),
+    Heap(SharedPayload),
+}
+
+impl PointValue {
+    pub(crate) closed spec fn view(&self) -> Seq<u8> {
+        match self {
+            Self::Inline(value) => value.view(),
+            Self::Heap(value) => value.view(),
+        }
+    }
+
+    pub(crate) fn as_slice(&self) -> (out: &[u8])
+        ensures out@ == self.view(),
+    {
+        match self {
+            Self::Inline(value) => value.as_slice(),
+            Self::Heap(value) => value.as_slice(),
+        }
+    }
+}
+
 enum StoredValue {
     Inline(InlineValue),
     Heap(SharedPayload),
@@ -261,8 +288,18 @@ impl StoredValue {
         }
     }
 
-    // Existing full Entry and point reply interfaces remain shared owners.
-    // Inline bytes are copied only when an actual response/image needs them.
+    // Point replies own the bytes; no temporary heap owner for inline data.
+    fn share_point(&self) -> (out: PointValue)
+        ensures out.view() == self.view(),
+            (out is Inline) == (self is Inline),
+    {
+        match self {
+            Self::Inline(value) => PointValue::Inline(*value),
+            Self::Heap(value) => PointValue::Heap(value.share()),
+        }
+    }
+
+    // Full Entry/change images keep the original shared representation.
     fn share(&self) -> (out: SharedPayload)
         ensures out.view() == self.view(),
     {
@@ -586,7 +623,7 @@ pub enum Installed {
 /// application outcomes remain the witness of the verified transition.
 #[derive(Debug, Eq, PartialEq)]
 pub(crate) struct PointResult {
-    pub value: Option<SharedPayload>,
+    pub value: Option<PointValue>,
     pub change_count: usize,
     pub entry_count: usize,
 }
@@ -1209,11 +1246,25 @@ spec fn payload_bytes(value: Option<SharedPayload>) -> Option<Seq<u8>> {
     }
 }
 
+spec fn point_bytes(value: Option<PointValue>) -> Option<Seq<u8>> {
+    match value {
+        Some(value) => Some(value.view()),
+        None => None,
+    }
+}
+
+spec fn heap_point_value(value: Option<SharedPayload>) -> Option<PointValue> {
+    match value {
+        Some(value) => Some(PointValue::Heap(value)),
+        None => None,
+    }
+}
+
 spec fn compact_view(result: Result<PointResult, Error>)
     -> Result<(Option<Seq<u8>>, nat, nat), Error>
 {
     match result {
-        Ok(result) => Ok((payload_bytes(result.value),
+        Ok(result) => Ok((point_bytes(result.value),
             result.change_count as nat, result.entry_count as nat)),
         Err(error) => Err(error),
     }
@@ -1416,7 +1467,7 @@ impl Application {
         if self.limits.scan_entries == 0 { return Err(Error::ScanLimit); }
         charge_entry(0, key.len(), stored.value.as_slice().len(), self.limits.response_bytes)
             .ok_or(Error::ResponseLimit)?;
-        let value = if keep_value { Some(stored.value.share()) } else { None };
+        let value = if keep_value { Some(stored.value.share_point()) } else { None };
         Ok(PointResult { value, change_count: 0, entry_count: 1 })
     }
 
@@ -1545,7 +1596,7 @@ spec fn point_projection(full: Result<Applied, Error>, compact: Result<PointResu
         (Ok(applied), Ok(projected)) => {
             &&& projected.change_count as nat == applied.changes@.len()
             &&& projected.entry_count as nat == point_entries(applied.response)
-            &&& projected.value == if keep_value { point_value(applied.response) } else { None }
+            &&& projected.value == if keep_value { heap_point_value(point_value(applied.response)) } else { None }
         },
         _ => false,
     }
@@ -1606,6 +1657,10 @@ fn compact_point(full: Result<Applied, Error>, keep_value: bool)
             {
                 let _ = changes.pop();
             }
+            let value = match value {
+                Some(value) => Some(PointValue::Heap(value)),
+                None => None,
+            };
             (Ok(PointResult { value, change_count, entry_count }), changes)
         },
     }
@@ -2595,7 +2650,7 @@ impl Application {
         let stored = point_plan.stored;
         let (owned_key, response_value, entry_count) = match previous {
             Some((owned, old)) => {
-                let previous_value = if keep_value && prev_kv { Some(old.value.share()) } else { None };
+                let previous_value = if keep_value && prev_kv { Some(old.value.share_point()) } else { None };
                 (share_key(owned), previous_value, if prev_kv { 1usize } else { 0usize })
             },
             None => (own_key(key), None, 0usize),
@@ -2683,6 +2738,32 @@ mod tests {
         response_bytes: 4096,
         change_bytes: 4096,
     };
+
+    // Equality of logical outcomes, not representation tags. The original
+    // full-witness compact path still retains exact heap-owner equality.
+    fn logical_point(
+        result: &Result<PointResult, Error>,
+    ) -> Result<(Option<&[u8]>, usize, usize), Error> {
+        result.as_ref().map(|r| {
+            (r.value.as_ref().map(PointValue::as_slice), r.change_count, r.entry_count)
+        }).map_err(|error| *error)
+    }
+
+    fn assert_logical_installed(actual: &PointInstalled, expected: &PointInstalled) {
+        match (actual, expected) {
+            (
+                PointInstalled::Applied { batch: a, results: ar },
+                PointInstalled::Applied { batch: b, results: br },
+            ) => {
+                assert_eq!(a, b);
+                assert_eq!(ar.len(), br.len());
+                for (a, b) in ar.iter().zip(br) {
+                    assert_eq!(logical_point(a), logical_point(b));
+                }
+            }
+            _ => assert_eq!(actual, expected),
+        }
+    }
 
     fn batch(sequence: u64, incarnation: u64) -> BatchId {
         BatchId::new(
@@ -2926,7 +3007,7 @@ mod tests {
                             assert_eq!(
                                 b.value,
                                 if keep {
-                                    first.and_then(|entry| entry.value)
+                                    first.and_then(|entry| entry.value).map(PointValue::Heap)
                                 } else {
                                     None
                                 }
@@ -3004,7 +3085,7 @@ mod tests {
                                     prev_kv,
                                     keep_value,
                                 );
-                                assert_eq!(projected, expected);
+                                assert_eq!(logical_point(&projected), logical_point(&expected));
                                 assert_eq!(snapshot(&full), snapshot(&direct));
                                 assert_eq!(snapshot(&full), snapshot(&inline));
                             }
@@ -3153,7 +3234,7 @@ mod tests {
                             keep,
                         )
                         .unwrap();
-                    assert_eq!(actual, expected);
+                    assert_logical_installed(&actual, &expected);
                     assert_eq!(points.len(), ops.len());
                     assert!(points.iter().all(Option::is_none));
                     assert_eq!(
@@ -3342,7 +3423,7 @@ mod tests {
                 };
                 assert!(points[0].is_none());
                 let result = results.pop().unwrap();
-                assert_eq!(result, expected);
+                assert_eq!(logical_point(&result), logical_point(&expected));
                 let (_, stored) = direct.application.entries.get(&key).unwrap();
                 assert_eq!(
                     matches!(stored.value, StoredValue::Inline(_)),
@@ -3358,10 +3439,18 @@ mod tests {
                             .range(&Span::From(&[0]), 1, keys_only, count_only)
                     );
                 }
-                assert_eq!(
-                    full.exact_point_read(&key, keep),
-                    direct.application.exact_point_read(&key, keep)
-                );
+                let expected_read = full.exact_point_read(&key, keep);
+                let actual_read = direct.application.exact_point_read(&key, keep);
+                assert_eq!(logical_point(&actual_read), logical_point(&expected_read));
+                let actual_value = actual_read.unwrap().value;
+                if keep {
+                    assert_eq!(
+                        matches!(actual_value, Some(PointValue::Inline(_))),
+                        size <= INLINE_VALUE_CAPACITY
+                    );
+                } else {
+                    assert!(actual_value.is_none());
+                }
                 retained.push((result, expected));
             }
             // Exercise full Put and DeleteRange on an inline-populated
@@ -3377,7 +3466,7 @@ mod tests {
             );
             assert_eq!(snapshot(&full), snapshot(&direct.application));
             for (actual, expected) in retained {
-                assert_eq!(actual, expected);
+                assert_eq!(logical_point(&actual), logical_point(&expected));
             }
         }
     }

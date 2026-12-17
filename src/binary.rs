@@ -1,6 +1,7 @@
 use crate::binary_store::{BinaryStore, Blob};
 use crate::kv::{Operation, Response};
 use crate::payload::SharedPayload;
+use crate::v16_application::PointValue;
 use crate::wire::DecodeError;
 use std::ops::Range;
 
@@ -187,23 +188,24 @@ impl Default for ApplicationStore {
     }
 }
 
+// Keep the legacy Blob path intact. The ordered point path transfers its
+// independently owned inline/heap value without allocating or borrowing.
 #[derive(Debug)]
-pub(crate) struct AppliedValue(Option<Blob>);
+pub(crate) enum AppliedValue {
+    Legacy(Option<Blob>),
+    Point(Option<PointValue>),
+}
 
 impl AppliedValue {
-    pub(crate) fn from_payload(value: Option<SharedPayload>) -> Self {
-        Self(value.map(|body| {
-            let end = body.as_slice().len();
-            Blob::Shared {
-                body,
-                start: 0,
-                end,
-            }
-        }))
+    pub(crate) fn from_point(value: Option<PointValue>) -> Self {
+        Self::Point(value)
     }
 
     pub(crate) fn as_bytes(&self) -> Option<&[u8]> {
-        self.0.as_ref().map(Blob::bytes)
+        match self {
+            Self::Legacy(value) => value.as_ref().map(Blob::bytes),
+            Self::Point(value) => value.as_ref().map(PointValue::as_slice),
+        }
     }
 
     pub(crate) fn scalar(&self) -> Option<Response> {
@@ -226,7 +228,7 @@ impl ApplicationStore {
             ),
             Operation::Delete { key } => self.0.write(Blob::InlineKey(key.to_be_bytes()), None),
         };
-        AppliedValue(value)
+        AppliedValue::Legacy(value)
     }
 
     pub(crate) fn binary(&mut self, body: &SharedPayload, mut reply: impl FnMut(AppliedValue)) {
@@ -246,7 +248,7 @@ impl ApplicationStore {
                 2 => self.0.write(key, None),
                 _ => unreachable!("validated operation tag"),
             };
-            reply(AppliedValue(previous));
+            reply(AppliedValue::Legacy(previous));
         }
     }
 }

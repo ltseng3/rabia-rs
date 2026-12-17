@@ -230,7 +230,7 @@ pub(super) fn run(
                         shape[8] += u64::from(!local);
                     }
                     if local {
-                        replies.push(AppliedValue::from_payload(applied.value));
+                        replies.push(AppliedValue::from_point(applied.value));
                     }
                 }
                 executed += normalizer.points.len() as u64;
@@ -329,7 +329,7 @@ mod tests {
         assert!(normalizer.points.iter().all(Option::is_none));
         let replies: Vec<_> = results
             .into_iter()
-            .map(|r| AppliedValue::from_payload(r.unwrap().value))
+            .map(|r| AppliedValue::from_point(r.unwrap().value))
             .collect();
         assert_eq!(replies[0].as_bytes(), None);
         assert_eq!(replies[1].as_bytes(), Some(&[][..]));
