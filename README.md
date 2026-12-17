@@ -4335,3 +4335,125 @@ milestone remain open. Documentation-only evidence commit does
 not change the tested executable. Split descriptor storage,
 creation-time capacity, independent non-origin execution, field
 invariant composition and long-term backing transfer remain open.
+
+## V16b.3b.2a — bounded canonical adapter construction (candidate)
+
+Parent: 7e7e36254ff16721aaa94461e73e057c29f8aa3f (V16b.3b.1
+qualified executable 5e5bae4 plus CloudLab evidence). Initial implementation:
+637e7aa2d9ccec62ea219f76adb1c3599a47d344; follow-up in this
+documentation's commit tightens the byte-fill guarantee, adds injected
+failure and maximum-count controls, and applies the actual rustfmt diff.
+Branch dev/v16b-physical-resources. This is an independently reviewable
+adapter increment, **not completion of V16b.3b**.
+
+### Implementation and resource boundary
+
+- src/v16_wire.rs: add ordinary Rust exact_vec<T>. From an empty Vec,
+  try_reserve_exact(count), map refusal to WireError::Allocation, and
+  reject a non-ZST reported capacity different from count before
+  materializing elements. A successful constructor requests count
+  elements without speculative geometric growth and accepts only that
+  reported capacity. Do not claim hidden allocator overhead or
+  transient allocator slack during a rejected request is bounded.
+  Canonical decode uses it for parsed descriptors, retained descriptors
+  and independent Put bytes. The parser visits no more than the
+  validated count; complete validation still precedes materializing
+  independent values. Retain exactly input.len() bytes via push within
+  established spare capacity; do not rely on arbitrary bulk insertion
+  (Rust Vec guarantees no reallocation for push with spare capacity).
+  The encoded output similarly initializes through bounded push and
+  converts to Box<[u8]> only at equal length/capacity. See the Rust Vec
+  Guarantees section: https://doc.rust-lang.org/std/vec/struct.Vec.html#guarantees.
+  CommandBatch::encode's existing input-body builder, SharedPayload
+  Arc allocations, ingress and runtime queues remain outside this
+  new enforcement. No unsafe code.
+- command_reply_forms now stores at most MAX_BATCH=128 shapes on
+  the stack and returns the populated prefix length. Admission
+  computes checked PositionCharge records in a fixed Option array;
+  no heap shape/charge descriptors before the semaphore acquisition.
+  The separate command_position_charges diagnostic API may still
+  allocate its exact-sized result vector; it is not the admission path.
+  Fixed arrays bound per-attempt stack units, not concurrent task
+  stacks or total ingress memory. Keep old conservative scratch
+  terms until execution/backing lifetime invariants close.
+- src/v16_reply_budget.rs: ReservedPositions privately owns the
+  Vec IntoIter and then its independent ReplyCredit in destruction
+  order. Iterator, DoubleEndedIterator, ExactSizeIterator, FusedIterator
+  and pop allow consuming positions without exporting raw storage.
+  An exhausted iterator still owns its allocation/credit until drop.
+  Both legacy try_reserve_positions and AdmittedCommand::into_parts
+  now return the owner, not a Vec. Router must destroy drained owners
+  promptly; a new external container still needs its own accounting.
+  Charge size_of::<ReservedPositions>() conservatively per position
+  (including legacy position_bytes); preserve one semaphore acquisition
+  per group. One extra shared pin per group, not per operation.
+- ReserveError::Allocation and EncodeError::Allocation distinguish
+  local construction failure from structural invalidity and deterministic
+  application errors. Pre-order allocation refusal cancels the entire
+  admission; no partially decoded command escapes. Encoding allocation
+  failure retains the already-produced result/credit. No new recovery
+  or replay semantics. OOM at infallible Arc/Box allocations can still
+  abort the process; actual post-decision runtime fail-stop integration
+  remains a later gate. No claim that all allocation failures are
+  recoverable or that allocator failure is a replicated outcome.
+- No consensus/application semantics, wire bytes, peer policy, dependency
+  pins, proof entry points, source-closure exclusions or trusted sites
+  changed. Pinned vstd std_specs/vec.rs at
+  7d829946231d6413a398f6e4160cdfe951261dad models with_capacity,
+  try_reserve_exact and push in terms of sequence contents, not actual
+  capacity. No new trusted capacity spec or formal capacity theorem
+  is introduced. This is executable adapter enforcement using Rust's
+  documented allocation API. Application Range/Delete staging, result
+  vector allocation, bounded replica workspace, canonical installer
+  field invariant, cross-domain backing and actual router/writer
+  composition remain open.
+
+### Verification and tradeoffs
+
+Initial implementation 637e7aa2 passed 123 library tests in both profiles,
+89 Python harness tests, strict Clippy, TCP and pinned etcd oracle.
+Rustfmt rejected one line wrapping; fixed per log. Initial workflow
+50057818891 (Rust), 50057818871 (formal). Final exact-source CI must
+be checked before acceptance; no pending gate reported as passed.
+The follow-up adds two tests (four new tests overall):
+drained_position_storage_keeps_credit_until_destroyed;
+exact_allocation_refusal_never_calls_encoder (including usize::MAX
+capacity overflow); canonical_allocation_failures_preserve_credit_and_result
+(thread-local one-shot injection at position array, both decoded
+descriptor allocations, Put bytes and encoded output; no production
+hook); full_batch_admission_preserves_every_position (128 operations).
+Existing 118 formal mutations retained; no new theorem/contract to
+mutate in this adapter-only increment. The allocation tests are not
+formal heap proofs or real allocator OOM experiments.
+
+No measured throughput gain. Two pre-admission heap vectors replaced
+by bounded stack arrays, potentially cheaper at high request rates or
+Busy refusal; larger stack frames and zero-initialization may cost
+more at group size 1. Exact descriptor/value construction avoids
+speculative growth and iterator collection specialization; per-byte
+push may cost more than optimized memcpy/memset if not optimized by
+the compiler. Measure large values and broad response encoding before
+choosing a faster audited construction. The added group pin retains
+credit until iterator drop and adds small owner size/Arc traffic
+(one additional lifetime pin per group). The charge is conservatively
+increased, not reduced; keys-only, count-only and exact-delete savings
+remain evidence-driven next steps. No physical backing guarantee
+for previously existing arbitrary application state, no global RSS
+claim. No change to historical point-serving performance acceptance.
+
+### Quick local/CloudLab checks
+
+Use exact revision in a detached worktree on the existing exclusive
+host, with the pinned toolchain (node4 PATH may omit Cargo):
+```sh
+"$HOME/.cargo/bin/cargo" +1.99.1 test --locked --release --lib v16_reply_budget::tests:: -- --nocapture
+"$HOME/.cargo/bin/cargo" +1.99.1 test --locked --release --lib position_charge_diagnostic -- --nocapture
+"$HOME/.cargo/bin/cargo" +1.99.1 test --locked --release --lib v16_wire::tests:: -- --nocapture
+```
+The diagnostic adds actual type sizes for position owner and fixed
+charge/form arrays. Compare totals and layout against 5e5bae4;
+these are capacity/stack units, not actual peak memory or latency.
+Do not infer distributed throughput from the point adapter, which
+does not serve canonical responses. Next design must bound verified
+execution construction and per-replica workspace without expanding
+the trust boundary or changing ordered error priority.

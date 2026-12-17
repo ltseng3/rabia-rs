@@ -248,8 +248,8 @@ impl ReplyBudget {
         let total =
             position_bytes(transport_bytes, operation_count).ok_or(ReserveError::TooLarge)?;
         let reservation = self.try_reserve_group(limits, operation_count, total)?;
-        let mut positions = crate::v16_wire::exact_vec(operation_count)
-            .map_err(|_| ReserveError::Allocation)?;
+        let mut positions =
+            crate::v16_wire::exact_vec(operation_count).map_err(|_| ReserveError::Allocation)?;
         for _ in 0..operation_count {
             positions.push(UnboundReplyPosition {
                 credit: reservation.credit(),
@@ -751,12 +751,16 @@ fn encode_exact(
     Ok((buffer, len))
 }
 
+// Intentionally use push within known spare capacity, not bulk resize.
+#[allow(clippy::same_item_push)]
 fn encode_fixed<E>(
     bound: usize,
     encoder: impl FnOnce(&mut [u8]) -> Result<usize, E>,
 ) -> Result<(Box<[u8]>, usize), EncodeError<E>> {
     let mut buffer = crate::v16_wire::exact_vec(bound).map_err(|_| EncodeError::Allocation)?;
-    buffer.resize(bound, 0);
+    for _ in 0..bound {
+        buffer.push(0);
+    }
     // Length equals checked capacity: conversion does not reallocate.
     let mut buffer = buffer.into_boxed_slice();
     let len = encoder(&mut buffer).map_err(EncodeError::Encoder)?;
@@ -1035,7 +1039,93 @@ mod tests {
     }
 
     #[test]
+    fn canonical_allocation_failures_preserve_credit_and_result() {
+        let policy = canonical_policy();
+        let value = SharedPayload::from_vec(vec![7; 32], 32).unwrap();
+        let command = CommandBatch::encode(&[put(&value)], policy.commands()).unwrap();
+        let total = command_position_charges(policy, &command).unwrap()[0].total_bytes();
+        let budget = ReplyBudget::new(total).unwrap();
+
+        // Position array, parsed descriptors, retained descriptors, Put
+        // backing: fail each exact allocation independently before order.
+        for successes in 0..4 {
+            crate::v16_wire::fail_exact_vec_after(successes);
+            assert!(matches!(
+                budget.try_admit_command(policy, command.payload().share()),
+                Err(ReserveError::Allocation)
+            ));
+            assert_eq!(budget.permits.available_permits(), total);
+        }
+
+        let (decoded, mut positions) = budget
+            .try_admit_command(policy, command.payload().share())
+            .ok()
+            .unwrap()
+            .into_parts();
+        let mut app = Application::new(policy.application());
+        let result = app.apply(decoded.command().operations().next().unwrap());
+        let expected = crate::v16_wire::encoded_reply_len(&result).unwrap();
+        let pos = positions.next().unwrap().bind(batch(1), 0).ok().unwrap();
+        drop(positions);
+        drop(decoded);
+        drop(app);
+        let reply = pos.complete(batch(1), 0, result).ok().unwrap();
+        crate::v16_wire::fail_exact_vec_after(0);
+        let failure = reply.encode().err().unwrap();
+        assert_eq!(failure.error, EncodeError::Allocation);
+        assert_eq!(
+            crate::v16_wire::encoded_reply_len(&failure.reply.result),
+            Ok(expected)
+        );
+        assert_eq!(budget.permits.available_permits(), 0);
+        drop(failure);
+        assert_eq!(budget.permits.available_permits(), total);
+    }
+
+    #[test]
+    fn full_batch_admission_preserves_every_position() {
+        let policy = canonical_policy();
+        let ops: Vec<_> = (0..MAX_BATCH)
+            .map(|_| Operation::Range {
+                span: Span::Exact(b"k"),
+                limit: 0,
+                keys_only: false,
+                count_only: true,
+            })
+            .collect();
+        let command = CommandBatch::encode(&ops, policy.commands()).unwrap();
+        let total = command_position_charges(policy, &command)
+            .unwrap()
+            .iter()
+            .map(PositionCharge::total_bytes)
+            .sum();
+        let budget = ReplyBudget::new(total).unwrap();
+        let (decoded, mut positions) = budget
+            .try_admit_command(policy, command.payload().share())
+            .ok()
+            .unwrap()
+            .into_parts();
+        assert_eq!(decoded.command().operations().len(), MAX_BATCH);
+        assert_eq!(positions.len(), MAX_BATCH);
+        for _ in 0..MAX_BATCH {
+            drop(positions.next().unwrap());
+        }
+        assert!(positions.next().is_none());
+        drop(decoded);
+        assert_eq!(budget.permits.available_permits(), 0);
+        drop(positions);
+        assert_eq!(budget.permits.available_permits(), total);
+    }
+
+    #[test]
     fn position_charge_diagnostic() {
+        println!(
+            "v16_adapter_layout max_batch={} position_owner={} charge_stack={} form_stack={}",
+            MAX_BATCH,
+            size_of::<ReservedPositions>(),
+            size_of::<[Option<PositionCharge>; MAX_BATCH]>(),
+            size_of::<[ReplyForm; MAX_BATCH]>()
+        );
         // Illustrative wide policy only; not an activated runtime default.
         let policy = Policy::new(
             Limits {

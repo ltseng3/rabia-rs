@@ -59,11 +59,38 @@ pub enum WireError {
     Allocation,
 }
 
+#[cfg(test)]
+std::thread_local! {
+    static EXACT_VEC_FAILURE_AFTER: std::cell::Cell<Option<usize>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn fail_exact_vec_after(successes: usize) {
+    EXACT_VEC_FAILURE_AFTER.with(|slot| {
+        assert!(slot.replace(Some(successes)).is_none());
+    });
+}
+
 // Ordinary Rust resource guard, not a new Verus capacity specification.
 // On an empty non-ZST Vec, request exactly count elements and reject
 // reported allocator slack before materializing any elements. Callers
 // must never push more than count. Allocator metadata/RSS are excluded.
 pub(crate) fn exact_vec<T>(count: usize) -> Result<Vec<T>, WireError> {
+    #[cfg(test)]
+    if EXACT_VEC_FAILURE_AFTER.with(|slot| match slot.get() {
+        Some(0) => {
+            slot.set(None);
+            true
+        }
+        Some(n) => {
+            slot.set(Some(n - 1));
+            false
+        }
+        None => false,
+    }) {
+        return Err(WireError::Allocation);
+    }
     let mut values = Vec::new();
     values
         .try_reserve_exact(count)
@@ -200,7 +227,11 @@ impl Fields<Range<usize>> {
                         return Err(WireError::SizeLimit);
                     }
                     let mut owned = exact_vec(input.len())?;
-                    owned.extend_from_slice(input);
+                    // Vec's public no-growth guarantee applies to push
+                    // with spare capacity, not arbitrary bulk insertion.
+                    for byte in input {
+                        owned.push(*byte);
+                    }
                     SharedPayload::from_vec(owned, limit).ok_or(WireError::SizeLimit)?
                 },
                 prev_kv,
