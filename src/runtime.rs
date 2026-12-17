@@ -2041,7 +2041,7 @@ async fn serve_mode(
     // the previously qualified path unchanged.
     let canonical_pool = if canonical.is_some() {
         let bytes = setting_range("RABIA_CANONICAL_TEST_VALUE_BYTES", 0, 0, MAX_BYTE_SETTING)?;
-        (bytes != 0).then(|| BytePool::new(bytes))
+        (bytes != 0).then(|| BytePool::new_unique(bytes))
     } else {
         None
     };

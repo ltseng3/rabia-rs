@@ -1,7 +1,7 @@
 //! Capacity reservations for immutable binary bodies, including retained history.
 use crate::payload::{Payload, SharedPayload, fits_bytes};
 use std::{
-    collections::{HashMap, hash_map::RandomState},
+    collections::{HashMap, VecDeque, hash_map::RandomState},
     hash::BuildHasher,
     sync::{Arc, Mutex, Weak},
 };
@@ -13,12 +13,18 @@ pub(crate) struct BytePool {
     limit: usize,
     state: Mutex<State>,
     hash: RandomState,
+    unique: bool,
 }
 
 #[derive(Default)]
 struct State {
     charged: usize,
     live: HashMap<u64, Vec<Tracked>>,
+    unique_live: VecDeque<Tracked>,
+    sweep_visits: u64,
+    sweep_released: u64,
+    pressure_sweeps: u64,
+    pressure_ns: u64,
 }
 
 struct Tracked {
@@ -32,6 +38,22 @@ impl State {
             let owner = SharedPayload::upgrade(&entry.owner)?;
             (owner.as_slice() == bytes).then_some(owner)
         })
+    }
+
+    // Rotating bounded work, no hashing or scanning empty HashMap
+    // buckets. The caller never visits a live record twice in one pass.
+    fn sweep_unique(&mut self, maximum: usize) {
+        let count = maximum.min(self.unique_live.len());
+        self.sweep_visits = self.sweep_visits.saturating_add(count as u64);
+        for _ in 0..count {
+            let entry = self.unique_live.pop_front().unwrap();
+            if entry.owner.strong_count() == 0 {
+                self.charged -= entry.charge;
+                self.sweep_released = self.sweep_released.saturating_add(entry.charge as u64);
+            } else {
+                self.unique_live.push_back(entry);
+            }
+        }
     }
 
     fn collect(&mut self) {
@@ -57,6 +79,17 @@ impl BytePool {
             limit,
             state: Mutex::new(State::default()),
             hash: RandomState::new(),
+            unique: false,
+        })
+    }
+
+    /// Only for independent decoded value allocations, never body dedup.
+    pub(crate) fn new_unique(limit: usize) -> Arc<Self> {
+        Arc::new(Self {
+            limit,
+            state: Mutex::new(State::default()),
+            hash: RandomState::new(),
+            unique: true,
         })
     }
 
@@ -69,7 +102,7 @@ impl BytePool {
     /// allocation once; an incomplete prefix is not a representative sample.
     fn snapshot(&self, max_tracked: usize) -> Option<(bool, usize, usize, usize, usize)> {
         let state = self.state.try_lock().ok()?;
-        let mut entries = state.live.values().flatten();
+        let mut entries = state.live.values().flatten().chain(state.unique_live.iter());
         let mut live = 0;
         let mut expired = 0;
         let mut visited = 0;
@@ -100,12 +133,36 @@ impl BytePool {
             u8::from(complete),
             charged - live - expired
         );
+        if self.unique && let Ok(state) = self.state.try_lock() {
+            eprintln!(
+                "rabia_canonical_value_sweep unix_ns={unix_ns} tracked={} visits={} released_bytes={} pressure_sweeps={} pressure_ns={}",
+                state.unique_live.len(),
+                state.sweep_visits,
+                state.sweep_released,
+                state.pressure_sweeps,
+                state.pressure_ns
+            );
+        }
     }
 
     pub(crate) fn reserve(self: &Arc<Self>, capacity: usize) -> Option<Reservation> {
         let charge = capacity.checked_add(BODY_OVERHEAD)?;
         let mut state = self.state.lock().unwrap();
-        if !fits_bytes(state.charged, charge, self.limit) {
+        if self.unique {
+            // Constant normal-path work, including when the budget has
+            // ample room. A complete fallback on pressure preserves the
+            // previous reclamation opportunity before refusing admission.
+            state.sweep_unique(8);
+            if !fits_bytes(state.charged, charge, self.limit) {
+                let started = std::time::Instant::now();
+                let count = state.unique_live.len();
+                state.sweep_unique(count);
+                state.pressure_sweeps = state.pressure_sweeps.saturating_add(1);
+                state.pressure_ns = state.pressure_ns.saturating_add(
+                    started.elapsed().as_nanos().min(u64::MAX as u128) as u64,
+                );
+            }
+        } else if !fits_bytes(state.charged, charge, self.limit) {
             state.collect();
         }
         if !fits_bytes(state.charged, charge, self.limit) {
@@ -142,12 +199,17 @@ impl Reservation {
         }
         let owner = SharedPayload::from_vec(bytes, self.charge - BODY_OVERHEAD)?;
         let weak = owner.weak();
-        let identity = self.pool.hash.hash_one(weak.as_ptr());
         let mut state = self.pool.state.lock().unwrap();
-        state.live.entry(identity).or_default().push(Tracked {
+        let tracked = Tracked {
             owner: weak,
             charge: self.charge,
-        });
+        };
+        if self.pool.unique {
+            state.unique_live.push_back(tracked);
+        } else {
+            let identity = self.pool.hash.hash_one(tracked.owner.as_ptr());
+            state.live.entry(identity).or_default().push(tracked);
+        }
         self.charge = 0;
         Some(owner)
     }
@@ -158,6 +220,9 @@ impl Reservation {
     }
 
     fn publish_hashed(mut self, bytes: Vec<u8>, hash: u64) -> Option<SharedPayload> {
+        if self.pool.unique {
+            return None;
+        }
         if bytes.capacity() > self.charge - BODY_OVERHEAD {
             return None;
         }
@@ -213,7 +278,7 @@ mod tests {
 
     #[test]
     fn unique_value_charge_survives_transfer_and_equal_bytes() {
-        let pool = BytePool::new(2 * (BODY_OVERHEAD + 8));
+        let pool = BytePool::new_unique(2 * (BODY_OVERHEAD + 8));
         let a = pool.reserve(8).unwrap().publish_unique(vec![1; 8]).unwrap();
         let b = pool.reserve(8).unwrap().publish_unique(vec![1; 8]).unwrap();
         assert_ne!(a.weak().as_ptr(), b.weak().as_ptr());
@@ -227,6 +292,47 @@ mod tests {
         drop(response);
         assert!(pool.reserve(8).is_some());
         drop(c);
+    }
+
+    #[test]
+    fn unique_pool_rotates_live_owners_and_reclaims_churn_before_pressure() {
+        let unit = BODY_OVERHEAD + 8;
+        let pool = BytePool::new_unique(128 * unit);
+        let live: Vec<_> = (0..64)
+            .map(|_| pool.reserve(8).unwrap().publish_unique(vec![1; 8]).unwrap())
+            .collect();
+        for _ in 0..10000 {
+            let transient = pool.reserve(8).unwrap().publish_unique(vec![2; 8]).unwrap();
+            drop(transient);
+        }
+        let state = pool.state.lock().unwrap();
+        assert!(state.charged <= 80 * unit);
+        assert_eq!(state.pressure_sweeps, 0);
+        assert!(state.sweep_visits <= 8 * 10064);
+        assert!(state.sweep_released >= 9984 * unit as u64);
+        drop(state);
+        assert_eq!(live.len(), 64);
+        drop(live);
+        assert!(pool.reserve(8).is_some());
+    }
+
+    #[test]
+    fn unique_pool_pressure_fallback_finds_dead_owner_beyond_normal_quantum() {
+        let unit = BODY_OVERHEAD + 8;
+        let pool = BytePool::new_unique(32 * unit);
+        let mut live: Vec<_> = (0..32)
+            .map(|_| pool.reserve(8).unwrap().publish_unique(vec![1; 8]).unwrap())
+            .collect();
+        // Select an actual tail record (normal rotation order varies).
+        let tail = pool.state.lock().unwrap().unique_live.back().unwrap().owner.clone();
+        let index = live.iter().position(|v| v.weak().ptr_eq(&tail)).unwrap();
+        drop(tail);
+        drop(live.swap_remove(index));
+        let reservation = pool.reserve(8).unwrap();
+        assert_eq!(pool.state.lock().unwrap().pressure_sweeps, 1);
+        assert_eq!(pool.charged(), 32 * unit);
+        drop(reservation);
+        assert_eq!(pool.charged(), 31 * unit);
     }
 
     #[test]

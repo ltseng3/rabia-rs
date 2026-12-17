@@ -5540,3 +5540,39 @@ origin result materialization/encoding and broad workspace
 with proof controls. No production canonical activation,
 sustained performance acceptance or full physical proof.
 README-only evidence update.
+
+## V16b.3b.5c — amortized unique-value reclamation (candidate)
+
+Parent 510105ea212375ce8a6fb8c6d567ec724e3ae008 preserves the
+qualified shared-transport executable 9aafe3ea. The opted-in
+decoded-value domain now uses BytePool::new_unique: separate
+rotating VecDeque of weak owners, no content hashing or hash
+buckets for these allocations. On each reservation inspect at
+most eight records, reclaim only those with zero strong owners,
+rotate live records to the tail. Reclamation runs before
+pressure, so dead records need not accumulate to the capacity
+ceiling. When still insufficient, retain the previous complete
+reclamation opportunity (one full pass over the current deque)
+before refusal; never introduce an artificial refusal merely
+because eight visits were insufficient. Normal work is bounded,
+pressure fallback is NOT constant-time; its visits are bounded
+by tracked charged records. No change to local exhaustion/
+fail-stop policy or semantic limits. Body/content-deduplicating
+ingress/peer/history pools unchanged. Snapshot prefix includes
+both storage types. Opt-in counters report visits, reclaimed
+bytes, pressure-pass count/duration and record count, cumulative,
+not exclusive CPU or an exact allocation high-water. Timing only
+on pressure. Sampled snapshots may be busy/incomplete.
+
+Tests cover independent equal values, last-owner transfer,
+10,000 short-lived allocations alongside 64 live owners,
+and a pressure fallback reclaiming a tail record beyond the
+normal quantum. Existing body retention tests unchanged.
+Tradeoff: eight strong-count checks per value reservation
+and retained deque capacity; avoids hash work and expected
+large lazy sweeps in steady-state churn, but live-heavy workload
+can pay unnecessary visits and worst-case pressure scan remains.
+Metadata capacity/allocator slack not proved; fixed accounting
+allowance remains conservative, not an RSS bound. No proof or
+trust changes. Exact CI required; compare pool-on trials with
+the prior implementation under matched successful load.
