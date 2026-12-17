@@ -5205,3 +5205,38 @@ exclusive CPU time. Eprintln and pool scans perturb sampled runs;
 compare disabled and sampled trials separately. No allocation
 count, actual application Vec capacity enforcement or broad
 reusable scratch closure yet. Exact CI required.
+
+## V16b.6b — native closed-loop canonical exact-key load (candidate)
+
+src/bin/rabia-canonical-load.rs is an experimental Tokio generator
+for the private R16C fixture. No changes to the ordinary client,
+server mode, negotiated policy or consensus. One connection per
+logical client, one outstanding group, statically disjoint 16-byte
+keys per client and position, prepopulate before warmup, prebuild
+four command patterns using shared codec (no serialization in
+measured loop). Exact Range and no-prev Put; mixed alternates
+per-position parity and alternates group pattern after successful
+completion (including group=1). The independent strict reply
+parser checks frame kind, key/value bytes, metadata, count/more,
+monotonic per-connection revisions and exact per-key versions;
+rejects unexpected deterministic errors, malformed/trailing
+responses, mid-group refusals, timeouts/EOF without retry.
+Only explicit pre-order Busy/TooLarge counted as refusals;
+1ms backoff. Initialization retries Busy with bounded time.
+A fresh isolated cluster is required; no competing clients using
+the same load keys. This is not a general linearizability oracle.
+
+One common monotonic measurement interval per generator process.
+Group sent in interval and fully received by its end counts as
+completed; late completions reported separately, no ambiguous
+partial group accepted. Warmup-crossing groups excluded. Group
+latency histogram 25 us bins through 102.4 ms plus explicit
+overflow, pooled across clients; p50/p99 null if overflow.
+Report operation counts, not groups, for throughput and refusal
+metrics; latency is group round trip (all positions same send
+time, no per-position claim). Fixed histogram per connection,
+bounded 1024 clients/128 operations/4096 value bytes and capped
+duration; client memory/CPU may constrain throughput. Closed-loop
+data is not fixed offered load or coordinated-omission-corrected.
+Client parser and histogram unit tests included. No performance
+results claimed until exact-revision CI and CloudLab evidence.
