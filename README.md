@@ -5938,3 +5938,25 @@ to an opaque private field. Expose policy preservation through a
 closed specification accessor, and explicitly establish the equality
 inside CanonicalOrder::new. The contract still preserves the exact
 policy, and no executable path or trust boundary changes.
+
+### V16b.3c.2 — non-origin DeleteRange output workspace (candidate)
+
+Keep a separate owner-local DeleteScratch for empty change and previous-image
+descriptor vectors. Recycle only after successful broad DeleteRange; exact
+deletes and Put/Range do not consume it. Reuse only when the next preflight
+returns the same deletion count and previous-image projection, otherwise
+replace with the original count-sized requests. Error paths retire the taken
+scratch; empty broad deletes replace it with zero-capacity requests. The
+verified invariant records empty vectors and the prior deletion count bounded
+by scan/delete policy. Clear both vectors before retaining; two additional
+mutation controls independently remove those clears.
+
+The original scan/staging, policy checks, revision handling, ordered removals,
+change images and result contract remain unchanged. This does not recycle
+the preflight match vector, nor establish a physical allocator capacity
+bound. Retaining empty output descriptors trades owner-local memory between
+deletes for fewer allocation/free pairs in repeated same-shape workloads;
+variable deletion counts may yield little benefit. No extra payload copies.
+Add a real ordered non-origin test for repeated two-key deletion, stable
+output descriptor addresses, empty scratch and replacement after empty delete.
+Require exact Rust and formal CI including the new and prior mutation controls.

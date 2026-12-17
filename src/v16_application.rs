@@ -750,9 +750,24 @@ impl OrderedApplication {
 
 // Empty, owner-local descriptor allocations, independent of reply credit.
 // No key/value owner may survive in scratch between logical operations.
+struct DeleteScratch {
+    changes: Vec<Change>,
+    previous: Vec<Entry>,
+    deleted: usize,
+    prev_kv: bool,
+}
+
+impl DeleteScratch {
+    spec fn ready(&self, limits: Limits) -> bool {
+        self.changes@.len() == 0 && self.previous@.len() == 0
+        && self.deleted <= limits.scan_entries && self.deleted <= limits.delete_entries
+    }
+}
+
 struct DiscardScratch {
     changes: Option<Vec<Change>>,
     range: Option<(Vec<Entry>, usize)>,
+    delete: Option<DeleteScratch>,
 }
 
 impl DiscardScratch {
@@ -766,12 +781,16 @@ impl DiscardScratch {
                 && requested <= limits.response_bytes / 24,
             None => true,
         }
+        &&& match self.delete {
+            Some(storage) => storage.ready(limits),
+            None => true,
+        }
     }
 
     fn new(_limits: Limits) -> (out: Self)
         ensures out.ready(_limits),
     {
-        Self { changes: None, range: None }
+        Self { changes: None, range: None, delete: None }
     }
 }
 
@@ -2098,7 +2117,15 @@ impl Application {
                         (result, Some(requested))
                     }
                 },
-                _ => (self.execute(operation), None),
+                Operation::DeleteRange { span, prev_kv } => {
+                    if matches!(span, Span::Exact(_)) {
+                        (self.execute(operation), None)
+                    } else {
+                        let mut previous = None;
+                        std::mem::swap(&mut scratch.delete, &mut previous);
+                        (self.delete_range_reusing_outputs(span, *prev_kv, previous), None)
+                    }
+                },
             };
             proof {
                 assert(application_step(&past.last(), self, &operations@[offset as int], discarded));
@@ -2131,6 +2158,16 @@ impl Application {
                         if let Response::Range { mut entries, .. } = applied.response {
                             entries.clear();
                             scratch.range = Some((entries, requested));
+                        }
+                    }
+                },
+                (Operation::DeleteRange { span, prev_kv }, Ok(applied)) => {
+                    if !matches!(span, Span::Exact(_)) {
+                        if let Response::DeleteRange { deleted, mut previous } = applied.response {
+                            let mut changes = applied.changes;
+                            changes.clear();
+                            previous.clear();
+                            scratch.delete = Some(DeleteScratch { changes, previous, deleted, prev_kv: *prev_kv });
                         }
                     }
                 },
@@ -3697,6 +3734,20 @@ impl Application {
                 Ok(applied) => delete_range_success(old(self), final(self), span, prev_kv, applied),
             },
     {
+        self.delete_range_reusing_outputs(span, prev_kv, None)
+    }
+
+    fn delete_range_reusing_outputs(&mut self, span: &Span<'_>, prev_kv: bool,
+        scratch: Option<DeleteScratch>) -> (out: Result<Applied, Error>)
+        requires match scratch { Some(storage) => storage.ready(old(self).limits), None => true },
+        ensures
+            final(self).limits == old(self).limits,
+            match out {
+                Err(error) => final(self).model() == old(self).model()
+                    && old(self).delete_error(span, prev_kv, error),
+                Ok(applied) => delete_range_success(old(self), final(self), span, prev_kv, applied),
+            },
+    {
         let ghost source = self.entries@;
         let ghost before_state = self.model();
         let matches = self.plan_delete(span, prev_kv)?;
@@ -3731,8 +3782,13 @@ impl Application {
             assert(project(source.remove_keys(keys.to_set())) =~= expected.next.entries);
             assert(delete_plan_ok(source, staged, keys, expected, revision));
         }
-        let mut changes: Vec<Change> = Vec::with_capacity(deleted);
-        let mut previous: Vec<Entry> = Vec::with_capacity(if prev_kv { deleted } else { 0 });
+        // Same-size, same-projection reuse avoids retaining a larger shape.
+        // The staged preflight remains unchanged and owns its match images.
+        let (mut changes, mut previous) = match scratch {
+            Some(storage) if storage.deleted == deleted && storage.prev_kv == prev_kv =>
+                (storage.changes, storage.previous),
+            _ => (Vec::with_capacity(deleted), Vec::with_capacity(if prev_kv { deleted } else { 0 })),
+        };
         let mut pending = matches.into_iter();
         let mut index = 0;
         while index < deleted
@@ -4051,6 +4107,58 @@ mod tests {
             assert_eq!(requested, maximum);
             assert!(entries.iter().all(|e| e == &entry));
         }
+    }
+
+    #[test]
+    fn canonical_non_origin_reuses_delete_outputs_without_retaining_values() {
+        let mut owner = CanonicalOrder::new(LIMITS, 8, 32, MAX_BATCH);
+        let delete = [Operation::DeleteRange {
+            span: Span::From(b"a"),
+            prev_kv: true,
+        }];
+        let mut addresses = None;
+        for cycle in 0..2u64 {
+            let value = SharedPayload::from_vec(vec![cycle as u8; 16], 16).unwrap();
+            let puts = [
+                Operation::Put {
+                    key: b"a",
+                    value: &value,
+                    prev_kv: false,
+                },
+                Operation::Put {
+                    key: b"b",
+                    value: &value,
+                    prev_kv: false,
+                },
+            ];
+            owner
+                .install_discard(cycle * 2, Some(batch(cycle * 2 + 1, 1)), &puts)
+                .unwrap();
+            owner
+                .install_discard(
+                    cycle * 2 + 1,
+                    Some(batch(cycle * 2 + 2, 1)),
+                    &delete,
+                )
+                .unwrap();
+            let scratch = owner.scratch.delete.as_ref().unwrap();
+            assert!(scratch.changes.is_empty());
+            assert!(scratch.previous.is_empty());
+            assert_eq!(scratch.deleted, 2);
+            let actual = (scratch.changes.as_ptr(), scratch.previous.as_ptr());
+            if let Some(expected) = addresses {
+                assert_eq!(actual, expected);
+            }
+            addresses = Some(actual);
+        }
+        owner
+            .install_discard(4, Some(batch(5, 1)), &delete)
+            .unwrap();
+        let scratch = owner.scratch.delete.as_ref().unwrap();
+        assert_eq!(scratch.deleted, 0);
+        assert_eq!(scratch.changes.capacity(), 0);
+        assert_eq!(scratch.previous.capacity(), 0);
+        assert_eq!(owner.revision(), 7);
     }
 
     #[test]
