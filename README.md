@@ -2944,3 +2944,224 @@ p99 <=10 ms, <=80% busiest apply (<=400 ns/op at 2M; prefer
 300–350), zero unexpected rejects/unknowns/outbound/future drops/
 pool refusals and all exact-revision CI green; no changes to
 previous 1.3M regression gates or canonical activation criteria.
+
+## V16b.2c.5c–5d.1 — consuming value ownership and one reusable point buffer
+
+### Checkpoint and new evidence
+
+Preserve the combined Range/Put projection checkpoint
+`a95a36259c6ba05cda8d4d4cf9d6b0982bcf3e26`: Rust 49946394671
+and formal 49946394719 are green (130 Rust tests per debug/release
+profile plus separate growth, 80 Python tests, 124 verified
+application items, zero errors, 100 proof-rejected mutations,
+unchanged seven reviewed index diagnostics, SMT/Coq and
+541 etcd / 540 Rust / 24 resource-policy oracle cases).
+Range-only checkpoint `28fab6e188749218ee6fbf4360dc433f2065e02a`
+is green (120 verified application items, 96 proof mutations).
+Neither is a full canonical transport or durable service acceptance.
+
+The ten new trials used the same point protocol and capacity
+configuration as above, with stage sampling and pool snapshots off.
+C = 12 physical server cores / 6 peer workers; D = 16 / 8.
+Three replicas, two generators, 16 lanes, consensus/transport batch
+128/64, 384 clients, 50% writes, 64 keys of 4 bytes, 8-byte values,
+1 s warmup + 1 s drain gap + 5 s measurement, thread profiling on.
+Exact throughput from sum of client completions / 5; busiest apply
+CPU ns/client completion = max apply thread CPU percent * 1e7 /
+client completions/s. p99/p99.9 use the harness upper histogram bin
+(10 us); CPU denominator is not synchronized replica execution count.
+These are single short trials, not statistically qualified gains.
+
+| Revision / setup | Offered ops/s | Completed ops/s | Delivery | p99 ms | p99.9 ms | Peak apply % | Apply CPU ns/op | All server CPU us/op |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 5a C | 1,300,000 | 1,299,621.2 | 99.97% | 5.65 | 8.59 | 51.8 | 398.6 | 13.849 |
+| 5a C | 1,700,000 | 1,698,606.2 | 99.92% | 8.48 | 15.27 | 66.2 | 389.7 | 12.219 |
+| 5a C | 1,850,000 | 1,848,779.2 | 99.93% | 7.01 | 12.65 | 72.2 | 390.5 | 11.534 |
+| 5a C | 2,050,000 | 2,047,117.6 | 99.86% | 7.93 | 13.84 | 81.0 | 395.7 | 10.936 |
+| 5b C | 1,300,000 | 1,299,513.4 | 99.96% | 5.12 | 10.10 | 44.6 | 343.2 | 13.570 |
+| 5b C | 1,700,000 | 1,698,960.4 | 99.94% | 6.28 | 11.02 | 55.4 | 326.1 | 11.941 |
+| 5b C | 1,850,000 | 1,849,054.8 | 99.95% | 7.04 | 11.22 | 59.6 | 322.3 | 11.408 |
+| 5b C | 2,050,000 | 2,042,896.8 | 99.65% | 7.35 | 22.24 | 68.4 | 334.8 | 10.739 |
+| 5b D | 1,850,000 | 1,846,668.0 | 99.82% | 6.30 | 13.42 | 58.0 | 314.1 | 11.692 |
+| 5b D | 2,050,000 | 2,043,654.8 | 99.69% | 9.43 | 17.90 | 64.2 | 314.2 | 11.066 |
+
+Raw archives (SHA-256 of compressed bytes):
+- 20261217T010224Z-b638e256.tar.gz (5a C):
+  `195a753e73f7d6ba2904d08125340c7907ad585795a2c1bd076c78ce3e3b9fad`.
+- 20261217T010538Z-f10d4ce1.tar.gz (5b C):
+  `0a4fbe69ae8bf5b24f1d369818e5033be1390cb4f02fe704141cf6f970d2a0e5`.
+- 20261217T011242Z-c5650def.tar.gz (5b D):
+  `814a9f977f1f581fbc7667153034ed5762e4c8d0ee5e5626af5aaf64ca63b83a`.
+
+All ten manifests valid, intended committed revision/backend, matching
+three server binary hashes within each deployment, no omitted thread
+profiles or collection/cleanup errors, no unexpected rejected/unknown
+operations, outbound/future drops or retained-pool refusals in observed
+counters. Final applied/executed counts agreed per trial (not a state
+equivalence proof). Combined C/D rebuilds did not have identical hashes
+across deployments; no claim of reproducible builds. At 1.85M matched C,
+449 -> 390.5 -> 322.3 ns (2c -> 5a -> 5b): 13.0%, then 17.5%,
+28.2% overall less busiest apply cost. At 2.05M C, peak apply 94.4% ->
+81.0% -> 68.4%; p99 16.57 -> 7.93 -> 7.35 ms. Both specialized C
+trials deliver >99.6%, so the 0.2% difference in delivered throughput
+does not establish a capacity regression. 5b meets all numerical C
+minimums and the 350 ns engineering target in one trial. At D 2.05M,
+442 -> 314.2 ns, p99 11.95 -> 9.43 ms, peak apply lag 65 -> 14,
+future retained 355,480 -> 6,210, aggregate server CPU 11.00 ->
+11.066 us/op: no corresponding system-wide CPU savings claim.
+5a -> 5b C 2.05M pending 27 -> 14, apply lag 65 -> 15, future retained
+11,241 -> 4,222, but unsent 10,859 -> 31,463, catch-up slots 101 -> 120,
+p99.9 13.84 -> 22.24 ms. Repeated trials are needed to investigate
+remaining tail and generator effects. 5b D maximum sampled retained
+peer charge 612,340,100 bytes (~584 MiB), against 1 GiB. No safe
+history GC, no RSS conclusion. Do not extrapolate to full etcd,
+larger state or sustained load.
+
+### 5c — explicit ownership transfer (separately measurable)
+
+Previously Normalizer allocated an independent SharedPayload per Put,
+borrowed it in Operation::Put, prepare_put cloned it into Stored,
+and the normalizer dropped its temporary owner after the batch.
+The clone/drop pair transfers ownership using two atomic refcount
+updates even though the producer no longer needs that owner.
+At 2M client ops/s, 50% writes, 3 replicas, about 3M such writes/s
+across replicas would avoid about 6M updates/s (hypothetical work
+count, not measured cycles; actual workload, replays and failures vary).
+
+Add private PutInput::Borrowed / Owned. Both share the same existing
+prepare_put and commit_prepared_put; as_slice/view preserves bytes,
+into_owned proves the exact logical byte sequence. Borrowed input
+shares only after successful preflight, as before. Owned input moves
+the already independent SharedPayload directly into Stored after
+preflight; on failure it drops instead. No change to Payload,
+SharedPayload, weak pool tracking, value bytes, logical charge,
+key ownership or index. No weakening of checks. Previous/returned
+value owners still shared when needed; a delayed local reply must
+survive overwrite/delete. Full and borrowed compact installers and
+their original contracts are retained as references. Their public
+borrowed Put semantics remain unchanged.
+
+Add verified OwnedPoint, PointKey (validated command offsets or inline
+four-byte scalar), PointAction (Get/Put owning value/Delete),
+install_owned_point_slot and consuming batch loop. The point adapter
+only has these exact legacy shapes (Put/Delete prev_kv true); no
+canonical activation. PointKey::key_slice proves the returned key
+bytes match its offset/inline model. point_matches relates each
+original descriptor and immutable body to the corresponding original
+borrowed Operation by exact key/value bytes and flags. owned_point_step
+requires an actual matching operation witness and existing
+fast_point_step, including its independently constrained state and
+output and full outcome agreement. owned_point_steps witnesses the
+ordered state trace and one result per original position.
+owned_point_installation preserves the original cursor, log bound,
+batch cardinality, replay key, and state/seen transitions; on invalid
+envelope/replay/empty it leaves cells unchanged, on newly executed
+batch it leaves every cell vacant. No new theorem about distributed
+consensus or normalizer correctness: its precondition is populated
+cells with in-bounds offsets into the supplied immutable command,
+established by the actual serving parser/adapter, tested, not a
+formally verified parser-to-kernel refinement. No external body or
+assumption introduced. The loop takes each Option once in order
+and proves the untouched suffix and vacant prefix. A mutable slice
+rather than Vec prevents changing allocation/cardinality during install.
+All operation errors occupy a position and continue execution; old
+terminal adapter error policy unchanged. Replay leaves descriptors
+owned until adapter cleanup. Existing request validation before
+installation is not bypassed.
+
+The intermediate 5c control on dev/v16b-move-values preserves the
+two-vector architecture: drain the reused descriptor Vec into an
+owned operation Vec (one fresh vector per nonempty batch), moving
+values, then consume that slice. This changes descriptor representation
+and drop timing as well as reference counts; it is not an isolated
+hardware instruction benchmark. No unsafe/lifetime erasure, new
+dependency, wider TCB or pooled command-body pinning.
+
+### 5d.1 — eliminate the second normalization vector
+
+In src/runtime/v16_point.rs the Normalizer directly prepares
+Vec<Option<OwnedPoint>> with capacity MAX_BATCH, reused across
+slots. No Point/Key adapter type, drain conversion or separate
+operation Vec. Same RC01 Reader and full trailing/count/tag/size
+validation, policy fields and scalar count check. Only after complete
+preparation success is the same owned installer called with the
+current immutable body. Failed preparation clears all partially
+prepared descriptors and drops their independent value owners; a
+valid prefix is never installed. The reused vector is cleared
+after execution or replay and before the potentially blocking reply
+enqueue; no borrowed slice of a previous body remains. Stage 0
+covers normalization, stage 3 installation and per-op projection,
+stage 4 result processing and remaining owner disposal; shape sampled
+before consumption (same fields, not an allocation counter).
+The compact result Vec and local reply Vec remain; each nonempty
+independent Put still normally allocates Vec bytes plus Arc header/
+Payload. This is not a zero-allocation application or new RSS bound.
+
+Tradeoffs: Option cell/tag and offset fields occupy space and require
+taking each cell, but reuse removes one allocation and descriptor
+conversion pass per batch and moves instead of copying/refcounting.
+Clearing consumed cells retains the bounded descriptor allocation.
+Values now drop on failed operation earlier and old values may be
+released earlier on non-origin overwrite; both can affect allocator
+behavior/cache/timing. Original full API is kept; no separate
+authoritative map. In-place slice iteration is deliberately simple
+rather than unsafe drain/lifetime tricks. No performance claim for
+5c or 5d.1 yet. At full batches of 128, 2M completions/s implies
+roughly 15.6K batch-vector allocations per replica per second
+(~46.9K cluster) potentially avoided, not a measured allocation rate.
+Actual batch mix includes partial, empty and replayed batches.
+Read-only gains may be modest; writes still pay per-value allocations,
+B-tree lookups and key sharing, checks and previous reply owners.
+250 ns/op is exploratory, not a new approved acceptance threshold.
+At 250 ns, theoretical application utilization at 2M = 50%;
+end-to-end capacity may instead be limited by peer/ordering/client IO.
+
+Tests: matched borrowed and consuming mixed histories with both
+reply modes, scalar/binary alias, empty/4096B values, limit errors,
+slot/replay/empty/oversized envelopes, metadata snapshots, occupied/
+vacant input cells; weak-owner lifetime of moved values and delayed
+replies after overwrite/delete; failed Put drops its temporary
+owner. Runtime max-batch pointer/capacity reuse through install,
+replay and malformed trailing byte and empty command. Existing
+100 formal negative controls retained plus wrong owned prev_kv,
+wrong consuming position, wrong scalar key bytes, wrong owned
+value bytes, wrong binary slice range. All must be proof rejections,
+not parse/type failures. Ownership tests establish logical behavior
+and lifetimes, not measured atomic instruction counts.
+
+### Updated V16b.2c roadmap and qualification
+
+- 2c.1–4: green experimental checkpoint 3a17ed2 (compact materialization).
+- 2c.5a: green Range-only 28fab6e1.
+- 2c.5b: green a95a3625; numerical 2M/350 ns C target observed once.
+- 2c.5c: move value ownership; separate intermediate control.
+- 2c.5d.1: one reused descriptor/operation vector, current candidate.
+- 2c.5d.2: separately approved, verified application-specific
+  inline values after representation sizing and allocation/cache
+  experiments. Do not globally change SharedPayload (transport
+  weak-owner/backing-capacity tracking). Select threshold using
+  0/1/4/8/16/32/64/256/4096 bytes and 64/1K/16K/131K keys,
+  mixed inline/heap overwrites, limits, error/empty semantics.
+- 2c.5d.3: if needed, inline reply ownership through delayed/
+  partial writes; no weakening of resource reservations.
+- 2c.6: repeat/rotate matched trials, read/write/mixed/large-keyspace
+  controls, D-repeat regression, independent review and freeze.
+  Then 2b.3 (V16b.3) op-specific reservations/exact-size encoding
+  and full transport, not new consensus/trust or unsafe reclamation.
+
+Benchmark separately the 5b, 5c and 5d.1 exact CI-green commits in
+detached worktrees with the same checked-in C (primary) and D
+(diagnostic) suites. No controller limit or configuration change.
+Start with one C sweep and compare 1.3/1.7/1.85/2.05M; optionally
+D. Collect raw hashes and manifests, check all counters and
+thread CPU, stage 3+4 together if sampling; use 3 rotated
+repetitions (prefer 5 headline) before accepting. Do not increase
+retention budgets/duration blindly. Repeat the existing five-arm
+1.3M D-repeat and wider workload/mix controls. Previously approved
+1.3M regression gates and 2M C acceptance still apply: >=99%
+delivery, p99 <=10 ms, busiest apply <=80%, no unexpected rejection/
+unknown/drop/refusal, all exact revision proof and Rust gates green.
+350 ns/op target now observed; 300 preferred, 250 exploratory.
+No new performance result claimed. No inline value change in this
+candidate. Review proof contracts and actual runtime refinement
+before considering the milestone fully accepted.
