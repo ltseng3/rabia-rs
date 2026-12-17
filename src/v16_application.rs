@@ -661,6 +661,7 @@ impl OrderedApplication {
 
     pub fn new(limits: Limits) -> (out: Self)
         ensures out.model() == crate::v16_application_model::initial(),
+            out.application.limits == limits,
     {
         Self {
             application: Application::new(limits),

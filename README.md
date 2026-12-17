@@ -5920,3 +5920,14 @@ repeated broad Range, alternating limits, count-only and mixed
 point/Range workloads under matched policy and key population.
 No performance claim until measured. Require exact Rust and Verus
 CI, including all old controls and the new mutation.
+
+Initial workspace candidate 69ee77c5852bbeb14cde870e93d26bf44f0a07f1: Rust debug and release tests
+passed; formal run 50147958358 failed the application proof gate.
+Downloaded artifact 17160640515 and inspected trust.jsonl: the
+only unexpected diagnostic was CanonicalOrder::new's valid()
+postcondition. OrderedApplication::new returned an initial model
+but did not expose the preserved policy in its contract. Strengthen
+that constructor postcondition to state its actual policy equals
+its input limits, already ensured by Application::new. No executable
+change, no weakened invariant, and no trust allowlist change.
+Requalify this exact repair, including all mutation controls.
