@@ -12,6 +12,7 @@ import os
 from pathlib import Path
 import secrets
 import shlex
+import signal
 import socket
 import subprocess
 import time
@@ -27,21 +28,29 @@ MIB = 1024 * 1024
 
 
 def run(cmd, *, timeout=120, output=None):
+    # Own a new local process group so timeout/interrupt also stops
+    # the /usr/bin/time child, not just its wrapper. Never signal a
+    # preexisting process group or arbitrary remote process.
+    process = subprocess.Popen(cmd, cwd=ROOT, stdin=subprocess.DEVNULL,
+                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                               text=True, start_new_session=True)
     try:
-        result = subprocess.run(cmd, cwd=ROOT, stdin=subprocess.DEVNULL,
-                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                text=True, timeout=timeout)
-    except subprocess.TimeoutExpired as e:
+        raw, _ = process.communicate(timeout=timeout)
+    except BaseException:
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        raw, _ = process.communicate()
         if output is not None:
-            raw = e.stdout or b""
-            output.write_bytes(raw if isinstance(raw, bytes) else raw.encode())
+            output.write_text(raw)
         raise
     if output is not None:
-        output.write_text(result.stdout)
-    if result.returncode:
-        raise RuntimeError(f"{shlex.join(map(str, cmd))}: {result.returncode}\n"
-                           + result.stdout[-4000:])
-    return result.stdout
+        output.write_text(raw)
+    if process.returncode:
+        raise RuntimeError(f"{shlex.join(map(str, cmd))}: {process.returncode}\n"
+                           + raw[-4000:])
+    return raw
 
 
 def remote(host, command, *, timeout=30, output=None):

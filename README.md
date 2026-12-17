@@ -5340,3 +5340,28 @@ The client pays bounded per-Put patch work and retains up to
 64 KiB read buffer per connection; client CPU/RSS still needs
 measurement. This supersedes the constant-value limitation for
 write-bearing groups in the earlier candidate description.
+
+### Exact native generator process gate and controller controls
+
+Move the native client implementation to src/v16_load.rs, with
+a thin ordinary binary wrapper. This lets the ignored private
+fixture client subprocess use the exact same generator under
+Cargo's ordinary debug/release test gates without a nested Cargo
+build or a guessed stale executable. Add a fresh three-replica,
+four-lane, 4 MiB value-pool scenario (6 clients, group 4,
+256-byte values, mixed, one-second measurement). Require
+explicit PASS, positive completions, exact response/metadata
+validation and consistent histogram/counters. This is functional
+load smoke, not CI performance qualification. The ordinary
+server cannot activate the private server fixture.
+The controller adds unit tests for bounds, explicit PASS and
+accounting, non-mutating dry run, process-specific cleanup and
+partial timeout evidence. Local helper commands run in their
+own process group so timeout/interrupt kills their children
+(e.g. /usr/bin/time's generator), not just wrapper. Remote
+server processes remain separately watchdog-bounded and
+identity-cleaned. Applied prior exact rustfmt diff; initial
+aaa954f7 had 138 passing library tests in both profiles,
+the new real backing lifetime test and three TCP scenarios
+(including opt-in pool), strict Clippy and etcd passed, but
+rustfmt failed. No new proof obligations or trust changes.

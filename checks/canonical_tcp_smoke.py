@@ -302,8 +302,29 @@ def local(args, out):
                     if time.monotonic() >= deadline:
                         raise
                     time.sleep(0.05)
-        scenario(addrs, not args.skip_pressure,
-                 (lambda i: stop(processes[i])) if args.crash_one else None)
+        if args.native_load:
+            targets = ",".join(f"{host}:{port}" for host, port in addrs)
+            result = subprocess.run(
+                [str(binary), "--ignored", "--exact",
+                 "runtime::v16_canonical::tests::canonical_native_test_client", "--nocapture"],
+                cwd=ROOT, env=dict(env, RABIA_CANONICAL_NATIVE_ARGS=
+                                  f"{targets} 6 4 256 mixed 0 1 2"),
+                stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
+            (out / "native-client.txt").write_text(result.stdout + result.stderr)
+            assert result.returncode == 0, result.stdout + result.stderr
+            records = [json.loads(line) for line in result.stdout.splitlines()
+                       if line.startswith('{"result":"PASS"')]
+            assert len(records) == 1, result.stdout
+            row = records[0]
+            assert row["completed_ops"] > 0 and row["clients"] == 6
+            assert row["group"] == 4 and row["value_bytes"] == 256
+            assert row["attempted_ops"] == sum(row[k] for k in
+                ("completed_ops", "late_ops", "busy_ops", "too_large_ops"))
+            assert row["completed_ops"] == 4 * sum(row["group_histogram"])
+            print(json.dumps({k: v for k, v in row.items() if k != "group_histogram"}), flush=True)
+        else:
+            scenario(addrs, not args.skip_pressure,
+                     (lambda i: stop(processes[i])) if args.crash_one else None)
         for i in range(1 if args.crash_one else 0, args.replicas):
             assert processes[i].poll() is None, f"replica {i} stopped"
     except BaseException:
@@ -330,12 +351,15 @@ def main():
     parser.add_argument("--out", type=Path, help="new directory for local fixture logs")
     parser.add_argument("--remote-config", type=Path, help="already-running fresh private fixture")
     parser.add_argument("--skip-pressure", action="store_true", help="nondefault reply budget")
+    parser.add_argument("--native-load", action="store_true", help="CI native-client child scenario")
     parser.add_argument("--value-pool-mib", type=int, default=0,
                         help="opt-in local decoded backing domain")
     parser.add_argument("--crash-one", action="store_true", help="local majority-mode test only")
     args = parser.parse_args()
     if not 0 <= args.value_pool_mib <= 2048:
         parser.error("value pool outside bounded test range")
+    if args.native_load and (args.crash_one or args.remote_config or args.replicas != 3):
+        parser.error("native load smoke requires three local replicas without crash")
     if args.remote_config:
         if args.crash_one or args.out or args.binary or args.value_pool_mib:
             parser.error("remote mode does not launch, kill or collect remote processes")

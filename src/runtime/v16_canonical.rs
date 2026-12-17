@@ -469,13 +469,55 @@ mod tests {
             let status = std::process::Command::new("python3")
                 .arg(&driver)
                 .args([
-                    "--replicas", replicas, "--lanes", lanes, "--value-pool-mib", pool, "--binary",
+                    "--replicas",
+                    replicas,
+                    "--lanes",
+                    lanes,
+                    "--value-pool-mib",
+                    pool,
+                    "--binary",
                 ])
                 .arg(std::env::current_exe().unwrap())
                 .status()
                 .unwrap();
             assert!(status.success(), "canonical TCP smoke {replicas}/{lanes}");
         }
+    }
+
+    // Execute the exact library implementation used by the native binary
+    // in a child process against the same real TCP fixture used in CI.
+    #[test]
+    #[ignore = "private fixture client subprocess"]
+    fn canonical_native_test_client() {
+        let args: Vec<_> = std::env::var("RABIA_CANONICAL_NATIVE_ARGS")
+            .unwrap()
+            .split_whitespace()
+            .map(str::to_owned)
+            .collect();
+        println!();
+        crate::v16_load::run(&args).unwrap();
+    }
+
+    #[test]
+    fn canonical_native_load_process_smoke() {
+        let driver =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("checks/canonical_tcp_smoke.py");
+        let status = std::process::Command::new("python3")
+            .arg(driver)
+            .args([
+                "--replicas",
+                "3",
+                "--lanes",
+                "4",
+                "--value-pool-mib",
+                "4",
+                "--native-load",
+                "--binary",
+            ])
+            .arg(std::env::current_exe().unwrap())
+            .status()
+            .unwrap();
+        assert!(status.success(), "canonical native client process smoke");
     }
 
     #[tokio::test]

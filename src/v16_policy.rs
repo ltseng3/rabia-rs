@@ -390,13 +390,19 @@ impl CanonicalApplication {
                 let mut descriptor_bytes = 0usize;
                 if started.is_some() {
                     descriptor_bytes = results.capacity()
-                        * size_of::<Result<crate::v16_application::Applied, crate::v16_application::Error>>();
+                        * size_of::<
+                            Result<crate::v16_application::Applied, crate::v16_application::Error>,
+                        >();
                     for applied in results.iter().flatten() {
                         descriptor_bytes += applied.changes.capacity()
                             * size_of::<crate::v16_application::Change>();
                         let capacity = match &applied.response {
-                            crate::v16_application::Response::Range { entries, .. } => entries.capacity(),
-                            crate::v16_application::Response::DeleteRange { previous, .. } => previous.capacity(),
+                            crate::v16_application::Response::Range { entries, .. } => {
+                                entries.capacity()
+                            }
+                            crate::v16_application::Response::DeleteRange { previous, .. } => {
+                                previous.capacity()
+                            }
                             crate::v16_application::Response::Put { .. } => 0,
                         };
                         descriptor_bytes += capacity * size_of::<crate::v16_application::Entry>();
@@ -691,15 +697,29 @@ mod tests {
         owner.configure_fixture(Some(pool.clone()), 0);
         let value = SharedPayload::from_vec(vec![1; 32], 32).unwrap();
         let command = CommandBatch::encode(
-            &[Operation::Put { key: b"a", value: &value, prev_kv: false }],
+            &[Operation::Put {
+                key: b"a",
+                value: &value,
+                prev_kv: false,
+            }],
             policy.commands(),
-        ).unwrap();
-        let prepare = || UnassignedOrigin::admit_with_pool(
-            policy, &budget, command.payload().share(), Some(&pool),
-        );
+        )
+        .unwrap();
+        let prepare = || {
+            UnassignedOrigin::admit_with_pool(
+                policy,
+                &budget,
+                command.payload().share(),
+                Some(&pool),
+            )
+        };
         let prepared = prepare().unwrap().bind(id());
         let OriginInstall::Applied { replies, .. } = owner.install_origin_decided(
-            Slot(0), id(), command.payload(), policy.peer_descriptor(), prepared,
+            Slot(0),
+            id(),
+            command.payload(),
+            policy.peer_descriptor(),
+            prepared,
         ) else {
             panic!("expected origin Put");
         };
@@ -711,22 +731,40 @@ mod tests {
         assert_eq!(budget.used_bytes(), 0);
         let second = BatchId::new(
             crate::PeerId(1),
-            crate::kv::RequestId { client: 1, sequence: 0 },
+            crate::kv::RequestId {
+                client: 1,
+                sequence: 0,
+            },
             1,
         );
         assert!(matches!(
-            owner.try_install(Slot(1), Some(second), Some(command.payload().share()), policy.peer_descriptor()),
+            owner.try_install(
+                Slot(1),
+                Some(second),
+                Some(command.payload().share()),
+                policy.peer_descriptor()
+            ),
             Err(CanonicalBoundaryError::Wire(WireError::Allocation))
         ));
         assert_eq!(owner.next_slot(), Slot(1));
         assert_eq!(owner.revision(), 2);
         let delete = CommandBatch::encode(
-            &[Operation::DeleteRange { span: Span::Exact(b"a"), prev_kv: true }],
+            &[Operation::DeleteRange {
+                span: Span::Exact(b"a"),
+                prev_kv: true,
+            }],
             policy.commands(),
-        ).unwrap();
-        assert_eq!(owner.install_decided(
-            Slot(1), Some(second), Some(delete.payload().share()), policy.peer_descriptor(),
-        ), NonOriginInstall::Applied(second));
+        )
+        .unwrap();
+        assert_eq!(
+            owner.install_decided(
+                Slot(1),
+                Some(second),
+                Some(delete.payload().share()),
+                policy.peer_descriptor(),
+            ),
+            NonOriginInstall::Applied(second)
+        );
         assert!(pool.reserve(32).is_some());
         assert_eq!(pool.charged(), 0);
         assert_eq!(owner.revision(), 3);

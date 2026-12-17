@@ -36,6 +36,7 @@ mod sparse_decisions;
 pub mod v16_application;
 mod v16_index;
 mod v16_limits;
+pub mod v16_load;
 pub mod v16_policy;
 mod v16_prefix;
 pub mod v16_reply_budget;
