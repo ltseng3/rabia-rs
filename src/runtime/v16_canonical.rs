@@ -604,7 +604,14 @@ mod tests {
         let budget = Arc::new(ReplyBudget::new(1024 * 1024).unwrap());
         let (input, mut groups) = mpsc::channel(2);
         let (encoder, _work) = mpsc::channel(1);
-        let ingress = Ingress::new(&admission, input, policy, budget.clone(), None, Some(encoder));
+        let ingress = Ingress::new(
+            &admission,
+            input,
+            policy,
+            budget.clone(),
+            None,
+            Some(encoder),
+        );
         let command = CommandBatch::encode(
             &[Operation::Range {
                 span: Span::Exact(b"a"),
