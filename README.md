@@ -5240,3 +5240,10 @@ duration; client memory/CPU may constrain throughput. Closed-loop
 data is not fixed offered load or coordinated-omission-corrected.
 Client parser and histogram unit tests included. No performance
 results claimed until exact-revision CI and CloudLab evidence.
+
+Initial backing candidate 9f03cc8b passed both Rust test profiles,
+the etcd oracle and positive reviewed-index proof; Rust quality
+run 50103689212 failed exact rustfmt and a collapsible_if lint
+in sampled pool reporting. Apply the exact four formatting
+diffs and equivalent let-chain. No semantic or proof change.
+Full formal 50103689231 was running at first inspection.

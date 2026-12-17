@@ -258,7 +258,9 @@ impl Fields<Range<usize>> {
                         Some(reservation) => reservation
                             .publish_unique(owned)
                             .ok_or(WireError::Allocation)?,
-                        None => SharedPayload::from_vec(owned, limit).ok_or(WireError::SizeLimit)?,
+                        None => {
+                            SharedPayload::from_vec(owned, limit).ok_or(WireError::SizeLimit)?
+                        }
                     }
                 },
                 prev_kv,

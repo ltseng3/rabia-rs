@@ -404,7 +404,9 @@ impl CanonicalApplication {
                     let encoded: usize = replies.frames().map(<[u8]>::len).sum();
                     eprintln!(
                         "rabia_canonical_stage route=origin slot={} ops={count} apply_ns={apply_ns} encode_ns={} encoded_bytes={encoded} reserved_bytes={}",
-                        slot.0, encode_started.elapsed().as_nanos(), replies.reserved_bytes()
+                        slot.0,
+                        encode_started.elapsed().as_nanos(),
+                        replies.reserved_bytes()
                     );
                 }
                 Ok(OriginInstall::Applied { batch, replies })

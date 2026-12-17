@@ -2091,7 +2091,8 @@ async fn serve_mode(
         drop(input_rx);
         drop(reply_tx);
         let (input, rx) = mpsc::channel(queue);
-        let ingress = v16_canonical::Ingress::new(&admission, input, policy, budget, canonical_pool);
+        let ingress =
+            v16_canonical::Ingress::new(&admission, input, policy, budget, canonical_pool);
         let m = metrics.clone();
         worker("rabia-router", fault_tx.clone(), move || {
             io_runtime("rabia-router", 1)?.block_on(v16_canonical::run_router(

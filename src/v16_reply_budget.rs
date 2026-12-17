@@ -602,14 +602,15 @@ impl ReplyBudget {
             *slot = Some(PositionCharge::new(policy, *form).ok_or(ReserveError::TooLarge)?);
         }
         let positions = self.reserve_charges(&charges[..count])?;
-        let command = CommandBatch::decode_with_value_pool(body, policy.commands(), pool)
-            .map_err(|error| {
-            if error == WireError::Allocation {
-                ReserveError::Allocation
-            } else {
-                ReserveError::InvalidCommand
-            }
-        })?;
+        let command = CommandBatch::decode_with_value_pool(body, policy.commands(), pool).map_err(
+            |error| {
+                if error == WireError::Allocation {
+                    ReserveError::Allocation
+                } else {
+                    ReserveError::InvalidCommand
+                }
+            },
+        )?;
         if command.operations().len() != forms.len() {
             return Err(ReserveError::InvalidCommand);
         }

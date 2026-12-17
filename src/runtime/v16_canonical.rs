@@ -280,10 +280,9 @@ pub(super) fn run_application(
         if count != 0
             && metrics.v16_sample_every != 0
             && slot.0.is_multiple_of(metrics.v16_sample_every as u64)
+            && let Some(pool) = &value_pool
         {
-            if let Some(pool) = &value_pool {
-                pool.report_snapshot("canonical_values");
-            }
+            pool.report_snapshot("canonical_values");
         }
     }
     Err(invalid("canonical application channel closed"))
