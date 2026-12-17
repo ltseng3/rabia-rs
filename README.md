@@ -3371,8 +3371,29 @@ and size effects. The layout analogs do not measure actual
 16/32-byte candidate performance. The first 512-op CI smoke
 reported 110.32 ns/op heap vs 91.06 inline, much too short
 for performance attribution; no timing-based CI threshold.
-The final smoke uses 131072 operations per arm for 50/0/100%
-writes (one trial each on CI, still diagnostic only).
+The expanded smoke (b4a83b05e9584f4c5fa0f2c6d9fa67e684995ec0,
+Rust run 49963034549, pinned toolchain) used 131072 operations
+per arm, 64 prepopulated keys, 8-byte values, and reported:
+
+| Write mix | Heap control elapsed ns/op | Inline elapsed ns/op | Inline / heap cost |
+|---|---:|---:|---:|
+| 50% | 117.62 | 120.53 | +2.5% |
+| 0% | 53.24 | 78.38 | +47.2% |
+| 100% | 155.59 | 150.55 | -3.2% |
+
+For read-only the inline arm ran first; for the other mixes heap
+ran first. These are one short CI observation per mix, not
+CloudLab CPU measurements, and both arms use the new record
+layout. The measurements are consistent with the extra physical
+local-reply allocation cost; they do not isolate the allocator
+or prove causality. **No demonstrated performance win for 5d.2
+alone.** Do not freeze the representation as a performance
+checkpoint or skip the read-hit regression. 5d.3 should
+be separately evaluated to eliminate that conversion, then
+compare the combined implementation against green 5d.1 across
+working sets and sizes. If those results do not justify the
+wider record, retain 5d.1 or reconsider capacity. The 250 ns
+goal is exploratory.
 
 After exact-revision CI is green, run C and D capacity suites
 unchanged; compare to 5d.1 on matched hardware with rotated

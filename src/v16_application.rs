@@ -3412,7 +3412,9 @@ mod tests {
             for (keys_only, count_only) in [(false, false), (true, false), (false, true)] {
                 assert_eq!(
                     reference.range(&span, limit, keys_only, count_only),
-                    direct.application.range(&span, limit, keys_only, count_only)
+                    direct
+                        .application
+                        .range(&span, limit, keys_only, count_only)
                 );
             }
         }
