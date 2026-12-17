@@ -5883,3 +5883,30 @@ a proof that concurrent last-owner destruction has completed.
 The application Vec capacity contract and key/index/history
 allocation enforcement remain open. No new trusted assumption
 or claimed formal heap theorem. Exact Rust and proof CI required.
+
+### V16b.4a — exact-byte split/coalesce planner (candidate, not activated)
+
+Implement an allocation-free bounded RepackPlan over immutable original
+canonical bodies. Validate each complete source with the negotiated parser;
+record exact operation byte slices and original (group, offset). A planning
+window contains at most MAX_BATCH operations total, independently of how
+many source groups are admitted. Cut only between operations according to
+stricter count/byte caps, preserving flattened order. The output chunk
+synthesizes only the canonical header and copies the original raw operation
+bytes into exactly sized caller-owned storage; validate the finished bytes.
+No decoded value backing is cloned or reconstructed. Tests compare chunks
+byte-for-byte against independent normal encoding and check positional
+mapping, both caps, malformed trailing source bytes and window overflow.
+
+No runtime split or merge is activated. Before that, require reservation of
+all output bodies, exact original credit/recipient transfer, fresh BatchIds,
+registration before publication, and a mechanism that prevents later pieces
+of one client group overtaking earlier pieces on independent lanes. Each
+client result must map to its original offset, not the new chunk offset;
+never confuse wire grouping with transaction atomicity. Cancellation must
+not cancel ordered operations or release retained backing early. Reject or
+fallback atomically before publishing any piece. New physical copies require
+separate body credit, including overlap with input ownership. Plan metadata
+uses bounded stack space; revalidation/copy cost may offset batching gains.
+No throughput or end-to-end formal correspondence claim. Keep production
+canonical activation disabled and existing consensus/recovery unchanged.
