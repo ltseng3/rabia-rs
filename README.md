@@ -4880,3 +4880,36 @@ must establish genuine order provenance, exact immutable body binding,
 negotiated peer identity, independently credited ingress, and correct
 recipient mapping. The adapter is not a replacement for the runtime
 router. No distributed throughput claim or performance threshold change.
+
+### V16b.3b.3b — recycle one non-origin Put change descriptor across slots
+
+Parent 1fc7008b3d327b9d0b0dc1ae889ce1e5272b2305 (initial
+origin integration). CanonicalOrder now owns a private DiscardScratch
+with optional Vec<Change>, empty between operations and slots.
+It starts with no allocation, lazily requests a single Change slot
+on the first non-origin Put, and passes the array to the existing
+verified put_reusing_changes used by the point kernel. Successful
+Put consumes its full logical outcome and clears all Change owners
+before recycling the empty allocation. Failed Put may destroy it;
+the next Put requests a new single slot. Empty/replay/Range/Delete
+do not alter this scratch. Full origin install still uses the
+unmodified full outcome route. The older discard installer delegates
+with ephemeral scratch for its tests/other internal callers.
+The verified batch trace and all application outcomes remain exact;
+the private invariant includes scratch emptiness. Update the
+existing wrong-offset mutant to its actual lookup and add a mutant
+that leaves Change owners in the reusable array; require 126
+genuine proof rejections total. Add a test checking lazy allocation,
+empty descriptor storage, observed single capacity and same
+allocation address across successful Put, count-only Range and replay.
+
+Tradeoff: removes repeated single-change allocations on successful
+non-origin Put sequences (also across batches), preserves full
+state-dependent validation and adds no lock/credit wait. Retains
+one empty allocation per canonical owner; no retained keys/values
+from scratch. Failed Puts can lose reuse. This is a requested
+single-slot bound and an executable allocator-specific test, not
+a Verus theorem about reported Vec capacity. Broad Range/Delete
+workspace reuse, actual physical capacity enforcement and current
+state/history backing-transfer accounting still open. No latency or
+throughput measurements yet; no new assumptions or policy changes.

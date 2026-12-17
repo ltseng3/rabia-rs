@@ -743,6 +743,27 @@ impl OrderedApplication {
     }
 }
 
+// Empty, owner-local allocation for one Put change. The length
+// invariant prevents retaining any old key/value owners between slots.
+struct DiscardScratch {
+    changes: Option<Vec<Change>>,
+}
+
+impl DiscardScratch {
+    spec fn empty(&self) -> bool {
+        match self.changes {
+            Some(changes) => changes@.len() == 0,
+            None => true,
+        }
+    }
+
+    fn new() -> (out: Self)
+        ensures out.empty(),
+    {
+        Self { changes: None }
+    }
+}
+
 impl OrderedApplication {
     /// Non-origin application still executes every ordered operation,
     /// including deterministic failures. No local reply credit is needed.
@@ -753,13 +774,25 @@ impl OrderedApplication {
     ) -> (out: Result<Discarded, InstallError>)
         ensures discard_installation(old(self), final(self), slot, batch, operations@, max_batch, out),
     {
+        let mut scratch = DiscardScratch::new();
+        self.install_discard_slot_with_scratch(slot, batch, operations, max_batch, &mut scratch)
+    }
+
+    fn install_discard_slot_with_scratch(
+        &mut self, slot: u64, batch: Option<BatchId>,
+        operations: &[Operation<'_>], max_batch: usize, scratch: &mut DiscardScratch,
+    ) -> (out: Result<Discarded, InstallError>)
+        requires old(scratch).empty(),
+        ensures discard_installation(old(self), final(self), slot, batch, operations@, max_batch, out),
+            final(scratch).empty(),
+    {
         if max_batch < operations.len() { return Err(InstallError::BatchTooLarge); }
         match self.order.install(slot, batch, operations.is_empty()) {
             Err(error) => Err(InstallError::Slot(error)),
             Ok(Install::Empty) => Ok(Discarded::Empty),
             Ok(Install::Replay) => Ok(Discarded::Replay),
             Ok(Install::Execute(id)) => {
-                self.application.execute_discarded_batch(operations);
+                self.application.execute_discarded_batch(operations, scratch);
                 Ok(Discarded::Applied(id))
             },
         }
@@ -771,6 +804,7 @@ impl OrderedApplication {
 // or arbitrary Application constructor is exposed.
 pub(crate) struct CanonicalOrder {
     inner: OrderedApplication,
+    scratch: DiscardScratch,
     key_max: usize,
     value_max: usize,
     max_batch: usize,
@@ -785,6 +819,7 @@ pub(crate) enum CanonicalInstallError {
 impl CanonicalOrder {
     pub(crate) closed spec fn valid(&self) -> bool {
         fields_bounded(&self.inner.application, self.key_max, self.value_max)
+        && self.scratch.empty()
     }
 
     pub(crate) fn new(limits: Limits, key_max: usize, value_max: usize, max_batch: usize)
@@ -793,7 +828,7 @@ impl CanonicalOrder {
     {
         let inner = OrderedApplication::new(limits);
         proof { initial_fields_bounded(&inner.application, key_max, value_max); }
-        Self { inner, key_max, value_max, max_batch }
+        Self { inner, scratch: DiscardScratch::new(), key_max, value_max, max_batch }
     }
 
     pub(crate) fn revision(&self) -> i64 {
@@ -840,7 +875,8 @@ impl CanonicalOrder {
             return Err(CanonicalInstallError::InputBounds);
         }
         let ghost before = self.inner.application;
-        let result = self.inner.install_discard_slot(slot, batch, operations, self.max_batch);
+        let result = self.inner.install_discard_slot_with_scratch(
+            slot, batch, operations, self.max_batch, &mut self.scratch);
         proof {
             assert(preserves_batch_fields(&before, &self.inner.application, operations@));
             assert(fields_bounded(&before, self.key_max, self.value_max));
@@ -1996,8 +2032,10 @@ impl Application {
 
     // The ghost sequence witnesses every full outcome, while execution
     // retains only one result at a time. This is not a second apply engine.
-    fn execute_discarded_batch(&mut self, operations: &[Operation<'_>])
+    fn execute_discarded_batch(&mut self, operations: &[Operation<'_>], scratch: &mut DiscardScratch)
+        requires old(scratch).empty(),
         ensures
+            final(scratch).empty(),
             final(self).policy() == old(self).policy(),
             preserves_batch_fields(old(self), final(self), operations@),
             exists|trace: Seq<Application>, full: Seq<Result<Applied, Error>>|
@@ -2011,6 +2049,7 @@ impl Application {
         while offset < operations.len()
             invariant
                 offset <= operations.len(),
+                scratch.empty(),
                 self.policy() == initial.policy(),
                 trace[0] == initial, trace.last() == *self,
                 batch_steps(operations@.take(offset as int), outcomes, trace),
@@ -2018,8 +2057,21 @@ impl Application {
         {
             let ghost past = trace;
             let ghost prior = outcomes;
-            let discarded = self.execute(&operations[offset]);
+            let operation = &operations[offset];
+            let discarded = match operation {
+                Operation::Put { key, value, prev_kv } => {
+                    let mut previous = None;
+                    std::mem::swap(&mut scratch.changes, &mut previous);
+                    let changes = match previous {
+                        Some(changes) => changes,
+                        None => Vec::with_capacity(1),
+                    };
+                    self.put_reusing_changes(key, value, *prev_kv, changes, true)
+                },
+                _ => self.execute(operation),
+            };
             proof {
+                assert(application_step(&past.last(), self, &operations@[offset as int], discarded));
                 trace = past.push(*self);
                 outcomes = prior.push(discarded);
                 let next_ops = operations@.take(offset as int + 1);
@@ -2036,8 +2088,16 @@ impl Application {
                 };
                 assert(batch_steps(next_ops, outcomes, trace));
             }
-            // Explicit lifetime: no full results vector survives the loop.
-            let _discarded = discarded;
+            // Only a successful Put's empty descriptor allocation survives.
+            // An error may consume its temporary array; a later Put recreates
+            // one requested slot. Broad results never enter this workspace.
+            if matches!(operation, Operation::Put { .. }) {
+                if let Ok(applied) = discarded {
+                    let mut changes = applied.changes;
+                    changes.clear();
+                    scratch.changes = Some(changes);
+                }
+            }
             offset += 1;
         }
         proof {
@@ -3928,6 +3988,37 @@ mod tests {
             assert_eq!(requested, maximum);
             assert!(entries.iter().all(|e| e == &entry));
         }
+    }
+
+    #[test]
+    fn canonical_non_origin_reuses_put_descriptor_across_slots() {
+        let mut owner = CanonicalOrder::new(LIMITS, 8, 32, MAX_BATCH);
+        let value = SharedPayload::from_vec(vec![3; 8], 8).unwrap();
+        let put = [Operation::Put {
+            key: b"a",
+            value: &value,
+            prev_kv: true,
+        }];
+        let count = [Operation::Range {
+            span: Span::From(b"a"),
+            limit: 0,
+            keys_only: false,
+            count_only: true,
+        }];
+        assert!(owner.scratch.changes.is_none());
+        owner.install_discard(0, Some(batch(1, 1)), &put).unwrap();
+        let storage = owner.scratch.changes.as_ref().unwrap();
+        assert!(storage.is_empty());
+        assert_eq!(storage.capacity(), 1);
+        let address = storage.as_ptr();
+        owner.install_discard(1, Some(batch(2, 1)), &count).unwrap();
+        owner.install_discard(2, Some(batch(3, 1)), &put).unwrap();
+        owner.install_discard(3, Some(batch(3, 1)), &put).unwrap();
+        let storage = owner.scratch.changes.as_ref().unwrap();
+        assert!(storage.is_empty());
+        assert_eq!(storage.as_ptr(), address);
+        assert_eq!(owner.revision(), 3);
+        assert_eq!(owner.next_slot(), 4);
     }
 
     #[test]
