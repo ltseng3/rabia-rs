@@ -2091,12 +2091,10 @@ impl Application {
             // Only a successful Put's empty descriptor allocation survives.
             // An error may consume its temporary array; a later Put recreates
             // one requested slot. Broad results never enter this workspace.
-            if matches!(operation, Operation::Put { .. }) {
-                if let Ok(applied) = discarded {
-                    let mut changes = applied.changes;
-                    changes.clear();
-                    scratch.changes = Some(changes);
-                }
+            if let (Operation::Put { .. }, Ok(applied)) = (operation, discarded) {
+                let mut changes = applied.changes;
+                changes.clear();
+                scratch.changes = Some(changes);
             }
             offset += 1;
         }

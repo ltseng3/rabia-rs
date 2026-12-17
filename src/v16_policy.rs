@@ -183,6 +183,33 @@ pub struct PreparedOrigin {
     batch: BatchId,
 }
 
+/// A complete admitted body awaiting the router's single BatchId assignment.
+pub(crate) struct UnassignedOrigin {
+    admitted: AdmittedCommand,
+    policy: Policy,
+}
+
+impl UnassignedOrigin {
+    pub(crate) fn admit(
+        policy: Policy,
+        budget: &ReplyBudget,
+        body: SharedPayload,
+    ) -> Result<Self, ReserveError> {
+        Ok(Self {
+            admitted: budget.try_admit_command(policy, body)?,
+            policy,
+        })
+    }
+
+    pub(crate) fn bind(self, batch: BatchId) -> PreparedOrigin {
+        PreparedOrigin {
+            admitted: self.admitted,
+            policy: self.policy,
+            batch,
+        }
+    }
+}
+
 impl PreparedOrigin {
     pub fn admit(
         policy: Policy,
@@ -190,11 +217,7 @@ impl PreparedOrigin {
         batch: BatchId,
         body: SharedPayload,
     ) -> Result<Self, ReserveError> {
-        Ok(Self {
-            admitted: budget.try_admit_command(policy, body)?,
-            policy,
-            batch,
-        })
+        Ok(UnassignedOrigin::admit(policy, budget, body)?.bind(batch))
     }
 
     pub fn body(&self) -> &SharedPayload {
@@ -208,7 +231,10 @@ impl PreparedOrigin {
 
 pub enum OriginInstall {
     Replay,
-    Applied { batch: BatchId, replies: OriginReplies },
+    Applied {
+        batch: BatchId,
+        replies: OriginReplies,
+    },
 }
 
 /// Inactive canonical application boundary. The caller owns the independent
@@ -338,7 +364,9 @@ impl CanonicalApplication {
                     let encoded = positioned
                         .encode()
                         .map_err(|_| CanonicalBoundaryError::Encoding)?;
-                    replies.push(encoded).map_err(CanonicalBoundaryError::Wire)?;
+                    replies
+                        .push(encoded)
+                        .map_err(CanonicalBoundaryError::Wire)?;
                 }
                 drop(positions);
                 drop(decoded);
@@ -525,7 +553,14 @@ mod tests {
         ));
         assert_eq!(owner.next_slot(), Slot(0));
         assert_eq!(owner.revision(), 1);
-        let wrong = BatchId::new(crate::PeerId(1), crate::kv::RequestId { client: 1, sequence: 0 }, 1);
+        let wrong = BatchId::new(
+            crate::PeerId(1),
+            crate::kv::RequestId {
+                client: 1,
+                sequence: 0,
+            },
+            1,
+        );
         assert!(matches!(
             owner.try_install_origin(
                 Slot(0),
@@ -549,7 +584,10 @@ mod tests {
         assert_eq!(owner.revision(), 3);
         assert_eq!(replies.frames().len(), 2);
         for frame in replies.frames() {
-            assert_eq!(u32::from_be_bytes(frame[..4].try_into().unwrap()) as usize, frame.len() - 4);
+            assert_eq!(
+                u32::from_be_bytes(frame[..4].try_into().unwrap()) as usize,
+                frame.len() - 4
+            );
         }
         assert!(matches!(prepare(), Err(ReserveError::Busy)));
         drop(replies);

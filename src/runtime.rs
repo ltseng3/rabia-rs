@@ -4,6 +4,7 @@
 mod binary_reply;
 mod idle_alarm;
 mod peer_queue;
+mod v16_canonical;
 mod v16_point;
 mod v16_profile;
 
@@ -1826,7 +1827,17 @@ fn io_runtime(name: &str, threads: usize) -> io::Result<tokio::runtime::Runtime>
 }
 /// Independent scheduling domains. The binary treats any owner failure as
 /// process-terminal; no worker is restarted with lost volatile state.
-pub async fn serve(mut c: Cluster, own: PeerId) -> io::Result<()> {
+pub async fn serve(c: Cluster, own: PeerId) -> io::Result<()> {
+    serve_mode(c, own, None).await
+}
+
+// The private canonical test fixture is the only caller supplying a
+// canonical policy. The normal server cannot activate it.
+async fn serve_mode(
+    mut c: Cluster,
+    own: PeerId,
+    canonical: Option<crate::v16_policy::Policy>,
+) -> io::Result<()> {
     let node = c
         .nodes
         .get(own.0 as usize)
@@ -1834,11 +1845,29 @@ pub async fn serve(mut c: Cluster, own: PeerId) -> io::Result<()> {
         .clone();
     c.weak_mvc_all = setting_range("RABIA_WEAK_MVC_ALL", 0, 0, 1)? == 1;
     let ordered_point = setting_range("RABIA_V16_POINT_BENCH", 0, 0, 1)? == 1;
-    c.policy = ordered_point.then(v16_point::policy);
+    if canonical.is_some() && ordered_point {
+        return Err(invalid("cannot combine canonical and point backends"));
+    }
+    c.policy = canonical.or_else(|| ordered_point.then(v16_point::policy));
     let policy = c.policy;
+    let canonical_budget = if canonical.is_some() {
+        Some(Arc::new(
+            crate::v16_reply_budget::ReplyBudget::new(setting_range(
+                "RABIA_CANONICAL_TEST_REPLY_BYTES",
+                64 * 1024 * 1024,
+                1,
+                MAX_BYTE_SETTING,
+            )?)
+            .ok_or(invalid("canonical reply budget"))?,
+        ))
+    } else {
+        None
+    };
     eprintln!(
         "EXPERIMENT application_backend={}",
-        if ordered_point {
+        if canonical.is_some() {
+            "v16-canonical-test-only"
+        } else if ordered_point {
             "v16-ordered-point"
         } else {
             "v15-fingerprint"
@@ -2008,19 +2037,27 @@ pub async fn serve(mut c: Cluster, own: PeerId) -> io::Result<()> {
         })?;
     }
     drop(merge_tx);
+    let canonical_pending = canonical.map(|_| v16_canonical::pending_map());
     let m = metrics.clone();
-    let apply_reply = reply_tx.clone();
-    worker("rabia-apply", fault_tx.clone(), move || {
-        if let Some(policy) = policy {
-            v16_point::run(app_rx, apply_reply, m, origin, policy)
-        } else {
-            application_loop(app_rx, apply_reply, m, origin)
-        }
-    })?;
-    let m = metrics.clone();
-    worker("rabia-reply", fault_tx.clone(), move || {
-        reply_loop(reply_rx, &m)
-    })?;
+    if let (Some(policy), Some(pending)) = (canonical, canonical_pending.clone()) {
+        worker("rabia-apply", fault_tx.clone(), move || {
+            v16_canonical::run_application(app_rx, pending, m, origin, policy)
+        })?;
+        drop(reply_rx);
+    } else {
+        let apply_reply = reply_tx.clone();
+        worker("rabia-apply", fault_tx.clone(), move || {
+            if let Some(policy) = policy {
+                v16_point::run(app_rx, apply_reply, m, origin, policy)
+            } else {
+                application_loop(app_rx, apply_reply, m, origin)
+            }
+        })?;
+        let m = metrics.clone();
+        worker("rabia-reply", fault_tx.clone(), move || {
+            reply_loop(reply_rx, &m)
+        })?;
+    }
     let merger = Merger {
         lanes,
         buffer: MergeBuffer::new(window),
@@ -2039,32 +2076,52 @@ pub async fn serve(mut c: Cluster, own: PeerId) -> io::Result<()> {
         merger.run(merge_rx)
     })?;
     let peer_routes = Arc::new(workers.clone());
-    let router = Router {
-        workers,
-        reply: reply_tx,
-        origin,
-        lanes,
-        batch_size,
-        wait,
-        metrics: metrics.clone(),
-        sequence: 0,
-        pending: Vec::with_capacity(batch_size),
-        binary: BinaryPending::default(),
-        binary_target,
-        retained: admission.retained.clone(),
-        continuations: tokio::task::JoinSet::new(),
-        opened: None,
-    };
-    worker("rabia-router", fault_tx.clone(), move || {
-        io_runtime("rabia-router", 1)?.block_on(router.run(input_rx))
-    })?;
-    worker("rabia-client", fault_tx.clone(), move || {
-        io_runtime("rabia-client-io", client_workers)?.block_on(client_service(
-            node.client,
-            admission,
-            connections,
-        ))
-    })?;
+    if let (Some(policy), Some(pending), Some(budget)) =
+        (canonical, canonical_pending, canonical_budget)
+    {
+        drop(input_rx);
+        drop(reply_tx);
+        let (input, rx) = mpsc::channel(queue);
+        let ingress = v16_canonical::Ingress::new(&admission, input, policy, budget);
+        let m = metrics.clone();
+        worker("rabia-router", fault_tx.clone(), move || {
+            io_runtime("rabia-router", 1)?.block_on(v16_canonical::run_router(
+                rx, workers, pending, m, origin, lanes, policy,
+            ))
+        })?;
+        worker("rabia-client", fault_tx.clone(), move || {
+            io_runtime("rabia-client-io", client_workers)?.block_on(
+                v16_canonical::client_service(node.client, ingress, connections),
+            )
+        })?;
+    } else {
+        let router = Router {
+            workers,
+            reply: reply_tx,
+            origin,
+            lanes,
+            batch_size,
+            wait,
+            metrics: metrics.clone(),
+            sequence: 0,
+            pending: Vec::with_capacity(batch_size),
+            binary: BinaryPending::default(),
+            binary_target,
+            retained: admission.retained.clone(),
+            continuations: tokio::task::JoinSet::new(),
+            opened: None,
+        };
+        worker("rabia-router", fault_tx.clone(), move || {
+            io_runtime("rabia-router", 1)?.block_on(router.run(input_rx))
+        })?;
+        worker("rabia-client", fault_tx.clone(), move || {
+            io_runtime("rabia-client-io", client_workers)?.block_on(client_service(
+                node.client,
+                admission,
+                connections,
+            ))
+        })?;
+    }
     worker("rabia-peer", fault_tx, move || {
         io_runtime("rabia-peer-io", peer_workers)?.block_on(peer_service(
             c,

@@ -4913,3 +4913,61 @@ a Verus theorem about reported Vec capacity. Broad Range/Delete
 workspace reuse, actual physical capacity enforcement and current
 state/history backing-transfer accounting still open. No latency or
 throughput measurements yet; no new assumptions or policy changes.
+
+## V16b.4a — private TCP integration fixture (candidate; normal service disabled)
+
+Parent 2d4c830270b381b6caf328f7acbf47cd647bea7d passed the
+positive application proof, both Rust profiles (134 library tests),
+TCP/etcd and source closure at inspection; full mutation gate still
+running. Initial origin 1fc7008b and scratch 2d4c8302 had rustfmt
+violations in new adapter; scratch also had collapsible_if lint.
+Apply exact formatting and use equivalent tuple pattern for scratch
+clear; preserve its negative control anchor.
+
+The new runtime/v16_canonical.rs is a private, explicitly test-only
+activation route through serve_mode(Some(policy)). Normal public
+serve always passes None: no environment variable enables the
+canonical backend in rabia-server. The ignored canonical_test_replica
+unit-test entry can run on each exclusive experiment host; fixed
+semantic policy K=64,V=4096, scan/delete=128, response=512 KiB,
+change=1 MiB, body=1 MiB, max operations=128. Test-only ingress
+magic is 00 00 R16C, then u32 body length + exact V16 command;
+R16 result frames include their u32 length. Group-level pre-order
+refusal is length=1/tag 3 Busy or 4 TooLarge. Invalid frames close
+the connection. No automatic retry of ambiguous outcomes. Legacy
+scalar and RC01 transports remain separate and unchanged.
+
+Actual peer service, policy descriptor checks, lane workers, Orderer,
+and Merger/global slot queue are reused; no new consensus or
+recovery semantics. One whole validated group per consensus batch:
+pre-reserve retained body, operation/byte admission, bounded input
+queue and reply credit; create UnassignedOrigin, router consumes
+it into PreparedOrigin at sequence assignment; validate complete
+final bytes/count/identity before registering and publishing.
+No split/coalesce or legacy binary merge. A private pending map
+bounded by admission operation credits couples body, assigned ID,
+reply sender and credit. Mutex is held only for insertion/removal,
+not application/encoding/await. One authoritative CanonicalApplication
+uses origin install for local registrations and discard for nonlocal
+decisions, including empty/replay. Unexpected unregistered first
+local application or wrong slot/body is process-terminal, never
+an invented result. A canceled receiver does not cancel ordered work.
+Origin reply group transfers to one oneshot; bounded stack iovecs
+write the complete already-ready FIFO, advance on partial writes,
+fail on zero, drop group on timeout or connection failure. Unit test
+uses real Tokio duplex short writes, timeout and broken pipe to check
+wire bytes and reservation reuse. No lock or writer wait in apply.
+
+Scope: this is a test executable route using the actual runtime,
+not authorization to enable general serving; V16b.3b actual
+application capacity enforcement, broad workspace reuse, current-state
+backing transfer and integrated physical accounting remain open.
+Do not claim end-to-end refinement, production readiness, or
+distributed performance acceptance. Extra group pending-map lock,
+whole-body validation, no merge, full-result materialization and
+encoding on application owner can limit high-throughput tests;
+one group permit, no per-position queue, no writer semaphore wait.
+Input and pending metadata are bounded by queue/admission counts
+rather than a proved byte bound. Peer transport/retained history
+uses existing resource model. Further writer/pressure/catch-up
+testing and actual CloudLab evidence required.

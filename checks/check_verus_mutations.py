@@ -274,7 +274,7 @@ CASES=[
      "#[trigger] fields_bounded(before, key_max, value_max)\n        && input_fields_bounded(operations, key_max, value_max)\n        ==> fields_bounded(after, key_max, value_max)",
      "#[trigger] fields_bounded(before, key_max, value_max)\n        ==> fields_bounded(after, key_max, value_max)"),
     ("v16_discard_scratch_retains_change_owners", "v16_application.rs",
-     "changes.clear();\n                    scratch.changes = Some(changes);",
+     "changes.clear();\n                scratch.changes = Some(changes);",
      "scratch.changes = Some(changes);"),
     ("v16_canonical_full_ignores_field_check", "v16_application.rs",
      "operations: &[Operation<'_>]) -> (out: Result<Installed, CanonicalInstallError>)\n        requires old(self).valid(),\n        ensures final(self).valid(),\n    {\n        if !put_batch_fields_fit(operations, self.key_max, self.value_max) {",
