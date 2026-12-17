@@ -4531,3 +4531,55 @@ V16b.3b.2a passes exact-source CI and local smoke; independent
 review, application construction, workspace, canonical installer,
 cross-domain ownership and live fail-stop integration still open.
 This evidence-only README commit does not change executable source.
+
+## V16b.3b.2b — explicit bounded application entry growth (candidate)
+
+Parent 4a08af5129e6e17ec3c63d02f0a18dac6b959a3a. The
+V16b.3b.2a qualified executable is bbe6595f99ae6b6f346b21d76731400670a81f03.
+This increment modifies the actual verified full application Range
+response and DeleteRange staging vectors, not the point benchmark
+adapter. Introduce bounded_entry_push inside the existing audited
+verus! block. Track requested capacity independently of Vec internals:
+start at zero, grow only when the requested capacity is exhausted,
+double with checked-by-construction clipping to maximum (first
+element requests one). Allocate a new Vec with requested target and
+move the existing entries in order using push within requested
+capacity, then append the new entry. No backing clone or speculative
+unbounded geometric growth; at growth old and new arrays coexist.
+Requested capacity never exceeds the computed shape/byte count cap.
+Range uses shape.responses clipped by response_bytes/24; DeleteRange
+staging uses shape.scratch_entries clipped by change_bytes/24.
+Count-only, empty and failed-before-materialization operations allocate
+no result/staging array. Exact spans request at most one. Existing
+error priority and mutation order are unchanged: each logical
+charge and count check precedes materialization; delete preflight
+still finishes before any authoritative deletion.
+
+The helper's internal contract proves sequence preservation and
+requested-capacity bounds, not allocator physical capacity.
+The loop invariants tie the cap to the same executable reply_shape
+and accumulated logical bytes, with minimum 24B per entry.
+Retain all existing public theorem statements and trust sites.
+Two additional proof mutations target failure to grow at the clipped
+boundary and dropping an entry during relocation; acceptance requires
+proof rejection (not parser or type failure). No new trusted spec,
+unsafe code, proof exclusion or application error.
+
+Tradeoff: explicit bounded growth requests may cause more allocations
+for small broad responses (1,2,4,... rather than Vec's typical first
+allocation of four). Moving descriptors can cost more than allocator
+in-place realloc, but avoids relying on its growth policy. Exact reads
+and deletes avoid generic spare request. Existing conservative
+PositionCharge remains unchanged; at a growth step two requested
+arrays can coexist (bounded by twice maximum). Vec::with_capacity
+may report more capacity than requested; pinned Verus models only
+contents, and actual capacity checks/allocator metadata and OOM
+fail-stop integration are not yet established for this verified path.
+Infallible allocations may abort. Do not interpret this as a physical
+heap theorem. No measured latency or throughput claim. Remaining
+V16b.3b gates: actual capacity enforcement boundary, independent
+non-origin workspace, canonical installer field invariant, backing
+transfers and integrated qualification. Preserve the full application
+outcomes for future transactions/MVCC; no consensus or wire change.
+CI must verify the exact revision, existing 118 and two new mutations,
+source closure and Rust/etcd gates. This candidate is not qualified.

@@ -2857,6 +2857,50 @@ spec fn put_error(
     }
 }
 
+// Grow only on demand, with a policy-bounded requested capacity. The
+// pinned Vec specification models contents, not allocator capacity.
+// Moving entries through push preserves their owners without cloning.
+fn bounded_entry_push(
+    mut entries: Vec<Entry>, requested: usize, maximum: usize, entry: Entry,
+) -> (out: (Vec<Entry>, usize))
+    requires entries@.len() <= requested, requested <= maximum,
+        entries@.len() < maximum,
+    ensures out.0@ == entries@.push(entry), out.0@.len() <= out.1,
+        requested <= out.1, out.1 <= maximum,
+{
+    if entries.len() < requested {
+        entries.push(entry);
+        return (entries, requested);
+    }
+    let target = if requested == 0 { 1 }
+        else if requested > maximum - requested { maximum }
+        else { requested + requested };
+    assert(requested < target && target <= maximum);
+    let count = entries.len();
+    let ghost prior = entries@;
+    let mut pending = entries.into_iter();
+    let mut next = Vec::with_capacity(target);
+    let mut i = 0;
+    while i < count
+        invariant
+            i <= count, count == prior.len(), count < target,
+            next@ == prior.take(i as int),
+            vstd::std_specs::iter::IteratorSpec::remaining(&pending) == prior.skip(i as int),
+        decreases count - i,
+    {
+        let item = pending.next().unwrap();
+        next.push(item);
+        proof {
+            assert(item == prior[i as int]);
+            assert(prior.take(i as int + 1) =~= prior.take(i as int).push(item));
+        }
+        i += 1;
+    }
+    proof { assert(next@ =~= prior); }
+    next.push(entry);
+    (next, target)
+}
+
 impl Application {
     pub closed spec fn policy(&self) -> Limits {
         self.limits
@@ -2935,13 +2979,21 @@ impl Application {
     {
         if span.start().is_empty() { return Err(Error::InvalidSpan); }
         if limit < 0 { return Err(Error::InvalidLimit); }
+        let shape = reply_shape(ReplyForm::Range {
+            exact: matches!(span, Span::Exact(_)), limit, keys_only, count_only,
+        }, self.limits);
+        let maximum = min_reply_count(shape.responses, self.limits.response_bytes / 24);
+        let mut requested = 0;
         let mut entries = Vec::new();
         let mut response_bytes = 0;
         let mut count = 0;
         let mut scan = self.matching(span);
         let ghost all = scan@;
-        proof { range_key_prefix(self.model(), span.model(), scan_keys(all), limit as int,
-            result_len(all.len() as int, limit as int, false)); }
+        proof {
+            if span is Exact { exact_scan_bound(self, span); }
+            range_key_prefix(self.model(), span.model(), scan_keys(all), limit as int,
+                result_len(all.len() as int, limit as int, false));
+        }
         loop
             invariant
                 crate::v16_application_model::span_valid(span.model()),
@@ -2957,6 +3009,13 @@ impl Application {
                 count <= all.len(), count <= self.limits.scan_entries,
                 scan@ == all.skip(count as int),
                 entries@.len() == result_len(count as int, limit as int, count_only),
+                shape == shape_of(ReplyForm::Range {
+                    exact: span is Exact, limit, keys_only, count_only,
+                }, self.limits),
+                span is Exact ==> all.len() <= 1,
+                maximum as nat == min_count(shape.responses as nat, (self.limits.response_bytes / 24) as nat),
+                entries@.len() <= requested, requested <= maximum,
+                24 * entries@.len() <= response_bytes,
                 response_bytes == entry_bytes(entries@), response_bytes <= self.limits.response_bytes,
                 response_bytes == scanned_bytes(all.take(entries@.len() as int), keys_only),
                 forall|i: int| 0 <= i < entries@.len() ==> projected_entry(#[trigger] entries@[i], all[i], keys_only),
@@ -2997,7 +3056,15 @@ impl Application {
                 response_bytes = next_bytes;
                 let ghost before = entries@;
                 let entry = stored.entry(key, keys_only);
-                entries.push(entry);
+                proof {
+                    assert(entries@.len() < shape.responses);
+                    assert(24 * (entries@.len() + 1) <= response_bytes);
+                    assert(entries@.len() < self.limits.response_bytes / 24);
+                    assert(entries@.len() < maximum);
+                }
+                let grown = bounded_entry_push(entries, requested, maximum, entry);
+                entries = grown.0;
+                requested = grown.1;
                 proof {
                     assert(index == before.len());
                     assert(entries@.drop_last() =~= before);
@@ -3052,12 +3119,20 @@ impl Application {
         },
     {
         if span.start().is_empty() { return Err(Error::InvalidSpan); }
+        let shape = reply_shape(ReplyForm::DeleteRange {
+            exact: matches!(span, Span::Exact(_)), prev_kv,
+        }, self.limits);
+        let maximum = min_reply_count(shape.scratch_entries, self.limits.change_bytes / 24);
+        let mut requested = 0;
         let mut matches = Vec::new();
         let mut change_bytes = 0;
         let mut response_bytes = 0;
         let mut scan = self.matching(span);
         let ghost all = scan@;
-        proof { range_key_prefix(self.model(), span.model(), scan_keys(all), 0, all.len() as int); }
+        proof {
+            if span is Exact { exact_scan_bound(self, span); }
+            range_key_prefix(self.model(), span.model(), scan_keys(all), 0, all.len() as int);
+        }
         loop
             invariant
                 crate::v16_application_model::span_valid(span.model()),
@@ -3073,6 +3148,13 @@ impl Application {
                 matches@.len() <= all.len(),
                 matches@.len() <= self.limits.scan_entries,
                 matches@.len() <= self.limits.delete_entries,
+                shape == shape_of(ReplyForm::DeleteRange {
+                    exact: span is Exact, prev_kv,
+                }, self.limits),
+                span is Exact ==> all.len() <= 1,
+                maximum as nat == min_count(shape.scratch_entries as nat, (self.limits.change_bytes / 24) as nat),
+                matches@.len() <= requested, requested <= maximum,
+                24 * matches@.len() <= change_bytes,
                 scan@ == all.skip(matches@.len() as int),
                 change_bytes == entry_bytes(matches@), change_bytes <= self.limits.change_bytes,
                 change_bytes == scanned_bytes(all.take(matches@.len() as int), false),
@@ -3111,7 +3193,16 @@ impl Application {
             }
             let ghost before = matches@;
             let entry = stored.entry(key, false);
-            matches.push(entry);
+            proof {
+                assert(matches@.len() < all.len());
+                assert(matches@.len() < shape.scratch_entries);
+                assert(24 * (matches@.len() + 1) <= change_bytes);
+                assert(matches@.len() < self.limits.change_bytes / 24);
+                assert(matches@.len() < maximum);
+            }
+            let grown = bounded_entry_push(matches, requested, maximum, entry);
+            matches = grown.0;
+            requested = grown.1;
             proof {
                 assert(matches@.drop_last() =~= before);
                 assert(matches@.last() == entry);
