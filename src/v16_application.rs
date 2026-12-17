@@ -1973,7 +1973,9 @@ impl Application {
             final(self).model() == put_point_model(old(self), key@, value.view(), prev_kv),
             compact_view(out) == put_point_view(old(self), key@, value.view(), prev_kv, keep_value),
     {
-        let PreparedPut { previous, stored } = self.prepare_put(key, value, prev_kv)?;
+        let point_plan = self.prepare_put(key, value, prev_kv)?;
+        let previous = point_plan.previous;
+        let stored = point_plan.stored;
         let (owned_key, response_value, entry_count) = match previous {
             Some((owned, old)) => {
                 let previous_value = if keep_value && prev_kv { Some(old.value.share()) } else { None };
@@ -2012,7 +2014,9 @@ impl Application {
     {
         let ghost before_state = self.model();
         let ghost before_entries = self.entries@;
-        let PreparedPut { previous: old, stored } = self.prepare_put(key, value, prev_kv)?;
+        let plan = self.prepare_put(key, value, prev_kv)?;
+        let old = plan.previous;
+        let stored = plan.stored;
         let revision = stored.mod_revision;
         let (owned_key, before) = match old {
             Some((key, stored)) => (share_key(key), Some(stored.entry(key, false))),
