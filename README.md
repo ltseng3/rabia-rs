@@ -4252,3 +4252,86 @@ initially. Measure full position/group reservation, actual backing
 and scratch high-water and group lifetime before optimizing credits.
 Retain 23e6471d as the measured point-serving reference. No new
 approved performance thresholds or consensus/recovery changes.
+
+### V16b.3b.1 — exact CI and CloudLab smoke evidence (2026-12-17)
+
+Tested source: 5e5bae4c0c7c43e944aeb5205430c7ae9701960d.
+The first implementation commit's debug/release tests and Clippy
+passed; rustfmt rejected two test formatting lines. The exact
+formatter diff was applied in 5e5bae4. Both final workflows passed:
+Rust 50051671106, formal 50051671141. Inspected raw final Verus
+job 154299395997: 167 verified, 0 errors; source closure passed;
+118 distinct REJECTED (proof error) mutation lines, no unexpected
+acceptance. Evidence artifact 17114204609:
+https://github.com/ltseng3/rabia-rs/actions/runs/50051671141/artifacts/17114204609
+SHA256 0cd8f54ffe1a7257d7b3403b0c3038a9f46be9cec50a6809f5299ebab1937bd2.
+Rust job 154299396111, etcd oracle job 154299395440, Coq job
+154299396471 and SMT job 154299396499 succeeded. The lifetime
+tests are executable evidence, not a new formal ownership theorem;
+the proposed reversed-field-order runtime negative control has
+not been run independently.
+
+Owner supplied CloudLab archive
+v16b3b-smoke-5e5bae4c0c7c-20261217T124513Z.tar.gz,
+SHA256 6300b7bbb11984aeb6b8c30a079f19569e73d5d08ac5c0df48db85d5d57aefff.
+Node4: Xeon E5-2650 v2, 16 physical cores/32 threads, 62 GiB RAM,
+52 GB free disk; Rust/Cargo 1.99.1. Detached exact revision,
+clean status. The shell lacked rustup on PATH; use the existing
+"$HOME/.cargo/bin/cargo" +1.99.1 rather than installing a distro
+toolchain. Commands:
+```sh
+"$HOME/.cargo/bin/cargo" +1.99.1 test --locked --release --lib v16_reply_budget::tests:: -- --nocapture
+"$HOME/.cargo/bin/cargo" +1.99.1 test --locked --release --lib position_charge_diagnostic -- --nocapture
+```
+14/14 tests passed (0.04s harness elapsed; not per-operation
+timing), diagnostic 1/1 passed; both command statuses 0.
+Illustrative policy K=64,V=4096, scan/delete=128,
+R=512 KiB,C=1 MiB. Raw calculated charge units (bytes):
+
+| Shape | Response | Change | Backing | Scratch | Frame | Total |
+|---|---:|---:|---:|---:|---:|---:|
+| count-only | 0 | 0 | 0 | 4592 | 30 | 5414 |
+| exact | 4184 | 0 | 4216 | 4976 | 4223 | 18775 |
+| range-limit-4 | 16736 | 0 | 16864 | 4976 | 16802 | 56554 |
+| range-all | 524288 | 0 | 539648 | 16880 | 525470 | 1619366 |
+| keys-only | 11264 | 0 | 539648 | 16880 | 11934 | 592806 |
+| put-no-prev | 0 | 8368 | 8432 | 5488 | 18 | 23994 |
+| put-prev | 4184 | 8368 | 12648 | 5488 | 4211 | 36587 |
+| delete-exact | 0 | 4184 | 4216 | 39600 | 29 | 49717 |
+| delete-all-prev | 524288 | 535552 | 1079296 | 1137136 | 525469 | 3843493 |
+
+Other charged units account for the difference between the displayed
+components and total. These are computed reservations, not observed
+allocator consumption, live occupancy, peak RSS or throughput.
+At 384 simultaneous homogeneous 64-op groups, exact Range demands
+440.039 MiB, Put without prev 562.359 MiB, Put with prev 857.508 MiB,
+keys-only 13893.891 MiB, broad Delete with prev 90081.867 MiB.
+50/50 exact Range/Put without prev demands 501.199 MiB.
+At an illustrative 512 MiB budget, only 446 exact, 349 Put without
+prev, 229 Put with prev, 14 keys-only, 5 broad Range or 2 broad
+Delete with prev homogeneous groups fit. These are projections,
+not a runtime budget default or an observed admission bottleneck.
+A 64-op group may also be subject to separate command byte limits.
+
+Next design: prioritize enforcing construction and separating
+replica-local reusable execution scratch from origin reply credits.
+Keys-only backing is 91.0% of total because full-value backing is
+charged per response image despite keys-only projection. Verify
+actual backing ownership before reducing this term. Exact Delete
+scratch is 79.7% of total; investigate single-entry staging and
+avoid unnecessary generic capacity allowances. Count-only Range
+still charges maximum input value allowance; distinguish actual
+decoded inputs from scratch, with immutable canonical validation.
+Do not reduce any charge until its backing/temporary invariant is
+enforced. Keep one permit per group and preserve policy/error
+semantics. Next diagnostic should compare actual bounded construction
+and per-replica scratch high-water against reservations under matched
+point, projected Range and broad Delete workloads. No new distributed
+benchmark or performance acceptance threshold at this checkpoint.
+
+V16b.3b.1 ownership correction has passing exact-source CI and
+CloudLab local smoke; independent review and full physical-resource
+milestone remain open. Documentation-only evidence commit does
+not change the tested executable. Split descriptor storage,
+creation-time capacity, independent non-origin execution, field
+invariant composition and long-term backing transfer remain open.
