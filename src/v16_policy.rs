@@ -5,7 +5,7 @@ use crate::v16_application::{
     CanonicalInstallError, CanonicalOrder, Discarded, Installed, Limits, Operation, Span,
 };
 use crate::v16_reply_budget::{
-    AdmittedCommand, BudgetedCommand, OriginReplies, ReplyBudget, ReserveError, ReservedPositions,
+    AdmittedCommand, OriginReplies, ReplyBudget, ReserveError, ReservedPositions,
 };
 use crate::v16_wire::{CommandBatch, CommandLimits, WireError, reply_max_bytes, validate_command};
 use crate::{MAX_BATCH, Slot, binary};
@@ -250,11 +250,11 @@ pub enum OriginInstall {
 
 /// A full installed outcome, never a second executable command. Field
 /// order keeps results and their array credited even if the queue is
-/// destroyed or encoding fails. No independent result escape.
+/// destroyed or encoding fails. The decoded command is retired before
+/// handoff: installed results own their backing independently.
 pub(crate) struct PendingOriginResults {
     results: Vec<Result<crate::v16_application::Applied, crate::v16_application::Error>>,
     positions: ReservedPositions,
-    decoded: BudgetedCommand,
     batch: BatchId,
     slot: Slot,
     apply_ns: Option<u128>,
@@ -272,13 +272,12 @@ impl PendingOriginResults {
         let Self {
             results,
             mut positions,
-            decoded,
             batch,
             slot,
             apply_ns,
         } = self;
-        // A separately declared pin must outlive iterator destruction
-        // on every error return; decoded and positions remain live here.
+        // The position iterator and reply group independently pin credit
+        // until all consumed and unconsumed results have been destroyed.
         let count = results.len();
         let encode_started = apply_ns.map(|_| std::time::Instant::now());
         let mut descriptor_bytes = 0usize;
@@ -314,7 +313,6 @@ impl PendingOriginResults {
                 .map_err(CanonicalBoundaryError::Wire)?;
         }
         drop(positions);
-        drop(decoded);
         if let (Some(apply_ns), Some(encode_started)) = (apply_ns, encode_started) {
             let encoded: usize = replies.frames().map(<[u8]>::len).sum();
             eprintln!(
@@ -493,13 +491,19 @@ impl CanonicalApplication {
         if positions.len() != count {
             return Err(CanonicalBoundaryError::Position);
         }
-        let operations = normalized(command);
-        let started = self.sample(slot);
-        let installed = self
-            .order
-            .install_full(slot.0, batch, &operations[..count])
-            .map_err(CanonicalBoundaryError::Install)?;
-        let apply_ns = started.map(|t| t.elapsed().as_nanos());
+        let (installed, apply_ns) = {
+            let operations = normalized(command);
+            let started = self.sample(slot);
+            let installed = self
+                .order
+                .install_full(slot.0, batch, &operations[..count])
+                .map_err(CanonicalBoundaryError::Install)?;
+            (installed, started.map(|t| t.elapsed().as_nanos()))
+        };
+        // The verified installer returns owned results, not references to
+        // decoded operands. Retire the input before transferring work to
+        // the encoder. Positions still pin the complete reply reservation.
+        drop(decoded);
         match installed {
             Installed::Replay => Ok(DeferredOrigin::Replay),
             Installed::Applied {
@@ -509,7 +513,6 @@ impl CanonicalApplication {
                 Ok(DeferredOrigin::Applied(PendingOriginResults {
                     results,
                     positions,
-                    decoded,
                     batch,
                     slot,
                     apply_ns,
@@ -848,6 +851,77 @@ mod tests {
         assert!(pool.reserve(32).is_some());
         assert_eq!(pool.charged(), 0);
         assert_eq!(owner.revision(), 3);
+    }
+
+    #[test]
+    fn deferred_rejected_put_retires_decoded_backing_before_completion() {
+        let baseline = canonical_policy();
+        let policy = Policy::new(
+            Limits {
+                change_bytes: 0,
+                ..baseline.application()
+            },
+            baseline.commands(),
+        )
+        .unwrap();
+        let pool = crate::byte_pool::BytePool::new_unique(crate::byte_pool::BODY_OVERHEAD + 32);
+        let budget = ReplyBudget::new(1024 * 1024).unwrap();
+        let mut owner = CanonicalApplication::new(policy).unwrap();
+        owner.configure_fixture(Some(pool.clone()), 0);
+        let value = SharedPayload::from_vec(vec![42; 32], 32).unwrap();
+        let command = CommandBatch::encode(
+            &[Operation::Put {
+                key: b"a",
+                value: &value,
+                prev_kv: false,
+            }],
+            policy.commands(),
+        )
+        .unwrap();
+        let prepared = UnassignedOrigin::admit_with_pool(
+            policy,
+            &budget,
+            command.payload().share(),
+            Some(&pool),
+        )
+        .unwrap()
+        .bind(id());
+        let charge = budget.used_bytes();
+        assert!(charge > 0);
+        assert!(pool.reserve(32).is_none());
+        let DeferredOrigin::Applied(work) = owner.install_origin_results(
+            Slot(0),
+            id(),
+            command.payload(),
+            policy.peer_descriptor(),
+            prepared,
+        ) else {
+            panic!("expected deferred error");
+        };
+        assert_eq!(owner.next_slot(), Slot(1));
+        assert_eq!(owner.revision(), 1);
+        assert_eq!(
+            work.results.as_slice(),
+            &[Err(crate::v16_application::Error::ChangeLimit)]
+        );
+        // The rejected Put has no state or result owner. Its decoded
+        // backing can be collected before the encoder consumes the work.
+        assert!(pool.reserve(32).is_some());
+        assert_eq!(pool.charged(), 0);
+        assert_eq!(budget.used_bytes(), charge);
+        let mut expected = [0; 512];
+        let length = crate::v16_wire::encode_reply(
+            &Err(crate::v16_application::Error::ChangeLimit),
+            &mut expected,
+        )
+        .unwrap();
+        let OriginInstall::Applied { replies, .. } = work.encode() else {
+            panic!("expected encoded error");
+        };
+        assert_eq!(replies.frames().next().unwrap(), &expected[..length]);
+        assert_eq!(budget.used_bytes(), charge);
+        drop(replies);
+        assert_eq!(budget.used_bytes(), 0);
     }
 
     #[test]
