@@ -4793,3 +4793,41 @@ remain pre-activation gates.
 #### V16b.3b.4b follow-up: verification and lint correction
 
 The policy-boundary candidate `85e33d0` passed 132 Rust tests in both debug and release, including the child-process fail-stop test, TCP tests, and the etcd oracle. Its formatting and Clippy gates failed (formatting in the new adapter and a collapsible nested input-check conditional). The Verus source-closure gate passed, but the positive Range loop verification exhausted its solver resource limit; this is a failed proof run, not evidence of a counterexample or a successful proof. The follow-up replaces the nested conditional with an equivalent match, retains the oversize-input mutation, applies the formatter corrections, and isolates the sequence-projection/entry-charge extension in a proved helper. No change to proof limits, trusted sites, application semantics or capacity policy. The follow-up is a candidate until all exact-revision CI gates pass. The earlier fully qualified executable checkpoints are `6ab3297` (169 items/120 mutants) and `ec994d7` (173 items/122 mutants). No network activation, full reusable workspace, allocator-level capacity guarantee or end-to-end resource proof is claimed.
+
+#### V16b.3b.4b — repair ineffective field-induction mutation
+
+Exact candidate d9e9b1946fe1210f67c1e64dfe00f73ea0e6259d:
+Rust workflow 50084460833 passed (including etcd oracle); formal
+workflow 50084460979 passed SMT, Coq, source closure and positive
+application verification (183 verified, 0 errors). The mutation
+gate failed: 123/124 proof rejections. The sole accepted mutant
+was v16_batch_field_induction_skips_step, exit 0, 183 verified,
+0 errors. Raw failed job 154413615077 and preserved evidence:
+https://github.com/ltseng3/rabia-rs/actions/runs/50084460979/artifacts/17131558247
+SHA256 28bd0046e6d8735c20a01fbafab0ffec391bb2d3dab9b0ee0f94fcda153d1faa.
+
+The mutation deleted a proof-only call to step_fields_bounded but
+left the actual inductive assertion, trace relation and contracts
+unchanged. SMT still proved the obligation. This is an ineffective
+negative control, not an observed violation of executable semantics.
+Replace only this newly introduced control with
+v16_batch_field_preservation_ignores_input_bounds, which mutates
+the preservation relation to omit the bounded-Put-input antecedent.
+The resulting universal preservation claim is false: e.g. an empty
+application, key_max=1, value_max=1, a valid one-byte key and
+two-byte Put value, with generous application byte limits, produces
+a successful Put that violates the claimed value bound. The ordinary
+Application accepts such inputs; only the canonical owner enforces
+negotiated maxima. The original relation must remain conditional.
+The independent executable mutant v16_canonical_input_accepts_oversize
+also remains, and was rejected in the prior run.
+
+Only checks/check_verus_mutations.py and README.md change in this
+correction. All original 118 controls and all other new controls
+remain intact; 124 total, same rejection criterion (nonzero exit
+with genuine Verus proof error), same toolchain and resource limits.
+No executable code, actual theorem, assumptions, source closure,
+performance or resource accounting changes. Do not consider the
+replacement qualified until the complete exact-source suite rejects
+it and the other 123 controls. No CloudLab rerun needed for a
+mutation-only correction.

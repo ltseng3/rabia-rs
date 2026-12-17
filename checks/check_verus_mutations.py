@@ -268,9 +268,11 @@ CASES=[
      "let discarded = self.execute(&operations[0]);"),
     ("v16_discarded_install_loses_replay", "v16_application.rs",
      "Ok(Install::Replay) => Ok(Discarded::Replay),", "Ok(Install::Replay) => Ok(Discarded::Empty),"),
-    ("v16_batch_field_induction_skips_step", "v16_application.rs",
-     "step_fields_bounded(&trace[j], &trace[j + 1], &operations[j],\n            outcomes[j], key_max, value_max);",
-     "assert(true);"),
+    # Removing a proof-only lemma call can leave a provable obligation.
+    # Instead require the false claim that arbitrary Put inputs preserve bounds.
+    ("v16_batch_field_preservation_ignores_input_bounds", "v16_application.rs",
+     "#[trigger] fields_bounded(before, key_max, value_max)\n        && input_fields_bounded(operations, key_max, value_max)\n        ==> fields_bounded(after, key_max, value_max)",
+     "#[trigger] fields_bounded(before, key_max, value_max)\n        ==> fields_bounded(after, key_max, value_max)"),
     ("v16_canonical_input_accepts_oversize", "v16_application.rs",
      "Operation::Put { key, value, .. } => key.len() <= key_max && value.as_slice().len() <= value_max,",
      "Operation::Put { key, .. } => key.len() <= key_max,"),
