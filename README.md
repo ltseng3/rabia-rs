@@ -5960,3 +5960,12 @@ variable deletion counts may yield little benefit. No extra payload copies.
 Add a real ordered non-origin test for repeated two-key deletion, stable
 output descriptor addresses, empty scratch and replacement after empty delete.
 Require exact Rust and formal CI including the new and prior mutation controls.
+
+Range checkpoint 904d3008cce6204b2f51c4188fb2e8f1b6638734 passed
+Rust debug/release tests and the executable application proof gate;
+Rust quality run 50148865055 rejected two test formatting lines and
+two style lints in the verified discard routine. Apply the exact
+rustfmt edits and narrowly permit only manual_unwrap_or_default and
+collapsible_if on that routine to retain explicit proof-bearing
+branches/constructors. No verification bypass or behavior change.
+Re-run exact-revision qualification.

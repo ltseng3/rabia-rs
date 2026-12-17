@@ -2065,6 +2065,8 @@ impl Application {
 
     // The ghost sequence witnesses every full outcome, while execution
     // retains only one result at a time. This is not a second apply engine.
+    // Explicit matches/branches keep the proof-bearing code in pinned Verus's verified subset.
+    #[allow(clippy::manual_unwrap_or_default, clippy::collapsible_if)]
     fn execute_discarded_batch(&mut self, operations: &[Operation<'_>], scratch: &mut DiscardScratch)
         requires old(scratch).ready(old(self).limits),
         ensures
@@ -4246,7 +4248,9 @@ mod tests {
             keys_only: true,
             count_only: false,
         }];
-        owner.install_discard(4, Some(batch(5, 1)), &limited).unwrap();
+        owner
+            .install_discard(4, Some(batch(5, 1)), &limited)
+            .unwrap();
         let (storage, requested) = owner.scratch.range.as_ref().unwrap();
         assert!(storage.is_empty());
         assert_eq!(*requested, 1);
@@ -4256,7 +4260,9 @@ mod tests {
             prev_kv: false,
         }];
         drop(value);
-        owner.install_discard(5, Some(batch(6, 1)), &delete).unwrap();
+        owner
+            .install_discard(5, Some(batch(6, 1)), &delete)
+            .unwrap();
         assert_eq!(weak.strong_count(), 0);
         assert_eq!(owner.revision(), 5);
         assert_eq!(owner.next_slot(), 6);
