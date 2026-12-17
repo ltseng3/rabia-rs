@@ -253,7 +253,14 @@ pub(super) fn run(
         let install_start = Stages::next(sample);
         let local = batch.is_some_and(|id| id == origin.batch(id.sequence));
         let installed = application
-            .install_owned_point_slot(slot.0, batch, &mut operations, body, crate::MAX_BATCH, local)
+            .install_owned_point_slot(
+                slot.0,
+                batch,
+                &mut operations,
+                body,
+                crate::MAX_BATCH,
+                local,
+            )
             .map_err(|e| io::Error::other(format!("ordered point install: {e:?}")))?;
         let install_stage = match &installed {
             PointInstalled::Empty => 1,

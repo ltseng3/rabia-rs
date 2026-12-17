@@ -725,7 +725,7 @@ impl OrderedApplication {
         &mut self,
         slot: u64,
         batch: Option<BatchId>,
-        operations: &mut Vec<Option<OwnedPoint>>,
+        operations: &mut [Option<OwnedPoint>],
         body: &[u8],
         max_batch: usize,
         keep_value: bool,
@@ -848,7 +848,7 @@ impl Application {
         }
     }
 
-    fn execute_owned_point_batch(&mut self, points: &mut Vec<Option<OwnedPoint>>,
+    fn execute_owned_point_batch(&mut self, points: &mut [Option<OwnedPoint>],
         body: &[u8], keep_value: bool) -> (out: Vec<Result<PointResult, Error>>)
         requires valid_owned_points(old(points)@, body@),
         ensures final(self).policy() == old(self).policy(),
