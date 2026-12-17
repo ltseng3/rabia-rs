@@ -4133,3 +4133,122 @@ fault and distributed oracle tests during V16b.4–6. Retain
 original V15b.6 matched 1.3M gates and 2M diagnostics; no
 new approved threshold. Independent correctness review and
 the physical resource gate above remain before freeze.
+
+## V16b.3b.1 — reply ownership and destruction order (candidate)
+
+Source base: adb03ee3a867b0d415847f8612da8430f434ea31
+(reviewed V16b.3). Implementation commit:
+332ef31aac211045b247d84b677b11e623545ced. Development branch:
+dev/v16b-physical-resources. The owner approved fail-stop for
+unexpected unrecoverable post-order physical/invariant failures,
+rather than a replicated application error, skipping or re-executing
+a possibly applied operation. This increment does not yet install
+that policy in the network application owner; canonical serving is
+still inactive.
+
+### Ownership correction and audit
+
+Rust destroys struct fields in declaration order. Previously
+PositionedReply and PositionMismatch declared their reservation before
+the result; on last-owner cancellation the semaphore could return
+credit before response/change vectors and their retained payloads
+finished destruction. Declare the result before the position in both.
+PositionMismatch now exposes only borrowed result/position access
+(the reason remains public); external code cannot consume these two
+owners independently. The internal test can still exercise a
+completion retry without re-executing the application. Real
+post-order identity/resource-invariant faults must not use this as a
+recovery protocol.
+
+AdmittedCommand now drops its entire position Vec before its
+BudgetedCommand, which pins the group while the array is destroyed.
+BudgetedCommand already drops the decoded command before credit.
+UnboundReplyPosition owns credit and only scalar/Copy descriptors;
+ReservedReplyPosition contains the unbound owner. PositionedEncodeFailure
+and EncodeFailure retain the entire reply wrapper. BudgetedReply and
+EncodedReply already declare their result/buffer before credit.
+Successful encoding explicitly drops the logical result before
+moving the existing permit pin into EncodedReply. Encoding failure
+drops the temporary buffer and returns the original wrapper.
+No new semaphore acquisition, clone, allocation, copy or per-op
+synchronization on the production path. No wire format or application,
+consensus, deterministic policy, dependency or proof changes.
+
+Scope: intact wrappers, cancellation of queued local results,
+encoding success/failure, position/shape mismatch, and encoded owner
+destruction. The split into_parts API and legacy position Vec still
+require a group pin while destroying descriptor-array storage or a
+separate storage charge; element credits alone cannot cover the
+array's final deallocation. Document that caller obligation rather
+than claim full lifetime enforcement. Future live router/writer must
+close it with coupled consuming ownership, and separately account for
+queue storage, partial/zero-progress writes, cancellation, and
+transfers to current state and history. Backing shared with another
+domain is not necessarily freed when a reply drops. No claim of a
+physical allocation bound, actual writer fault coverage, or global
+runtime refinement.
+
+### Targeted tests and verification
+
+Add two tests in src/v16_reply_budget.rs. The positioned lifetime
+test creates a real application result with a heap-backed value,
+drops all other strong owners, and checks a Weak<Payload> at the
+last ReplyCredit destructor immediately before the semaphore permit
+is returned. It covers a closed oneshot receiver, identity mismatch,
+resource-bound mismatch, encoding-bound failure, and successful
+encoding followed by simulated partial consumption/cancellation.
+The admitted-command test checks independent decoded-value
+destruction. The thread-local observation hook is test-only and
+does not alter struct size or production execution. It checks
+payload destruction, not allocator/Arc-header deallocation or
+Vec allocator slack; it is not a formal lifetime theorem or
+distributed writer test. Restoring the original field order should
+fail the positioned lifetime test. Existing proof mutations are
+unchanged (118 required); no new theorem/contract is introduced.
+
+Exact implementation CI:
+https://github.com/ltseng3/rabia-rs/actions/runs/50051209282
+(Rust) and
+https://github.com/ltseng3/rabia-rs/actions/runs/50051209290
+(formal). These runs were not yet complete when this entry was
+written; consult the exact final revision's workflows for acceptance.
+The historical 167 verified items and 118 proof controls are not
+new candidate measurements. Preserve the reviewed seven index
+diagnostics, pinned Rust 1.99.1 / Verus 0.2026.10.18.7d82994,
+source closure and original proofs.
+
+### Performance and quick CloudLab diagnostics
+
+No new measured performance claim. The field-order fix should
+have negligible cost; explicit logical-result destruction may shift
+when a shared backing's last reference is released, without adding
+an extra free or permit acquisition. Field layout may change
+compiler padding, so measure actual PositionCharge on the host;
+the test hook does not change the layout. The point-serving adapter
+does not exercise this canonical reservation path. Do not run a
+large distributed matrix merely to measure this change. Use the
+pinned toolchain in a detached worktree on an exclusive host:
+
+```sh
+git fetch origin dev/v16b-physical-resources
+CANDIDATE=$(git rev-parse origin/dev/v16b-physical-resources)
+git worktree add --detach "../rabia-v16b3b-${CANDIDATE:0:12}" "$CANDIDATE"
+cd "../rabia-v16b3b-${CANDIDATE:0:12}"
+set -o pipefail
+OUT="$HOME/v16b3b-smoke-${CANDIDATE:0:12}-$(date -u +%Y%m%dT%H%M%SZ)"
+mkdir -p "$OUT"
+{ git rev-parse HEAD; rustc --version; cargo --version; uname -a; lscpu; df -h .; } 2>&1 | tee "$OUT/environment.txt"
+cargo test --locked --release --lib v16_reply_budget::tests:: -- --nocapture 2>&1 | tee "$OUT/reply-budget.txt"
+cargo test --locked --release --lib position_charge_diagnostic -- --nocapture 2>&1 | tee "$OUT/charges.txt"
+tar -czf "$OUT.tar.gz" -C "$(dirname "$OUT")" "$(basename "$OUT")"
+sha256sum "$OUT.tar.gz"
+```
+
+Next: enforce chargeable allocations at construction (not
+post-allocation capacity checks), close independent per-replica
+execution workspace and ordered field-invariant composition, then
+integrate live canonical serving. Keep the one-per-group permit
+initially. Measure full position/group reservation, actual backing
+and scratch high-water and group lifetime before optimizing credits.
+Retain 23e6471d as the measured point-serving reference. No new
+approved performance thresholds or consensus/recovery changes.
