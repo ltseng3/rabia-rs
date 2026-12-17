@@ -1997,6 +1997,189 @@ spec fn result_len(count: int, limit: int, count_only: bool) -> int {
     if count_only { 0 } else if limit == 0 || count <= limit { count } else { limit }
 }
 
+// V16b.3: exact R16 frame size, not the amount of logical application
+// data. Keep presence (including empty values) in the wire-size model.
+spec fn wire_entry_size(entry: Entry) -> nat {
+    image_bytes(entry) + 5 + if entry.value.is_some() { 4nat } else { 0nat }
+}
+
+spec fn wire_entries_size(entries: Seq<Entry>) -> nat
+    decreases entries.len(),
+{
+    if entries.len() == 0 { 0 }
+    else { wire_entries_size(entries.drop_last()) + wire_entry_size(entries.last()) }
+}
+
+pub(crate) closed spec fn reply_wire_size(result: Result<Applied, Error>) -> nat {
+    match result {
+        Err(_) => 10,
+        Ok(applied) => match applied.response {
+            Response::Range { entries, .. } => 30 + wire_entries_size(entries@),
+            Response::Put { previous } => 18 + match previous {
+                Some(entry) => wire_entry_size(entry), None => 0nat,
+            },
+            Response::DeleteRange { previous, .. } => 29 + wire_entries_size(previous@),
+        },
+    }
+}
+
+fn wire_entry_len(entry: &Entry) -> (out: Option<usize>)
+    ensures match out {
+        Some(n) => n as nat == wire_entry_size(*entry),
+        None => wire_entry_size(*entry) > usize::MAX,
+    },
+{
+    let key = key_bytes(&entry.key).len();
+    let value = match &entry.value {
+        Some(value) => value.as_slice().len().checked_add(4)?,
+        None => 0,
+    };
+    key.checked_add(value)?.checked_add(29)
+}
+
+fn wire_entries_len(entries: &[Entry]) -> (out: Option<usize>)
+    ensures match out {
+        Some(n) => n as nat == wire_entries_size(entries@),
+        None => wire_entries_size(entries@) > usize::MAX,
+    },
+{
+    let mut size = 0usize;
+    let mut i = 0usize;
+    while i < entries.len()
+        invariant i <= entries.len(), size as nat == wire_entries_size(entries@.take(i as int)),
+        decreases entries.len() - i,
+    {
+        proof {
+            assert(entries@.take(i as int + 1).drop_last() =~= entries@.take(i as int));
+            assert(entries@.take(i as int + 1).last() == entries@[i as int]);
+            reveal_with_fuel(wire_entries_size, 2);
+        }
+        let Some(n) = wire_entry_len(&entries[i]) else {
+            proof { wire_size_monotone(entries@, i as int + 1); }
+            return None;
+        };
+        let Some(next) = size.checked_add(n) else {
+            proof { wire_size_monotone(entries@, i as int + 1); }
+            return None;
+        };
+        size = next;
+        i += 1;
+    }
+    proof { assert(entries@.take(i as int) =~= entries@); }
+    Some(size)
+}
+
+proof fn wire_size_monotone(entries: Seq<Entry>, n: int)
+    requires 0 <= n <= entries.len(),
+    ensures wire_entries_size(entries.take(n)) <= wire_entries_size(entries),
+    decreases entries.len() - n,
+{
+    if n == entries.len() {
+        assert(entries.take(n) =~= entries);
+    } else {
+        assert(entries.drop_last().take(n) =~= entries.take(n));
+        wire_size_monotone(entries.drop_last(), n);
+    }
+}
+
+/// Used by the actual canonical encoder before allocating its output buffer.
+pub(crate) fn reply_encoded_len(result: &Result<Applied, Error>) -> (out: Option<usize>)
+    ensures match out {
+        Some(n) => n as nat == reply_wire_size(*result) && n >= 4
+            && n as int - 4 <= u32::MAX,
+        None => reply_wire_size(*result) > usize::MAX
+            || reply_wire_size(*result) > u32::MAX as nat + 4,
+    },
+{
+    let size = match result {
+        Err(_) => 10usize,
+        Ok(applied) => match &applied.response {
+            Response::Range { entries, .. } => 30usize.checked_add(wire_entries_len(entries.as_slice())?)?,
+            Response::Put { previous } => match previous {
+                Some(entry) => 18usize.checked_add(wire_entry_len(entry)?)?,
+                None => 18,
+            },
+            Response::DeleteRange { previous, .. } => 29usize.checked_add(wire_entries_len(previous.as_slice())?)?,
+        },
+    };
+    assert(size >= 4);
+    if size - 4 > u32::MAX as usize { None } else { Some(size) }
+}
+
+// A position's logical output cardinality depends only on the operation
+// shape and policy, never the admission-time map or revision.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct ReplyShape {
+    pub(crate) responses: usize,
+    pub(crate) changes: usize,
+    pub(crate) images: usize,
+    pub(crate) scratch_entries: usize,
+    pub(crate) fixed: usize,
+    pub(crate) keys_only: bool,
+}
+
+spec fn min_count(a: nat, b: nat) -> nat { if a <= b { a } else { b } }
+
+spec fn span_cap(span: &Span<'_>, count: nat) -> nat {
+    if span is Exact { min_count(1, count) } else { count }
+}
+
+spec fn shape_of(operation: &Operation<'_>, limits: Limits) -> ReplyShape {
+    match operation {
+        Operation::Range { span, limit, keys_only, count_only } => {
+            let scan = span_cap(span, limits.scan_entries as nat);
+            let n = if *count_only || *limit < 0 { 0nat }
+                else if *limit == 0 { scan } else { min_count(scan, *limit as nat) };
+            ReplyShape { responses: n as usize, changes: 0, images: 0,
+                scratch_entries: 0, fixed: 30, keys_only: *keys_only }
+        },
+        Operation::Put { prev_kv, .. } =>
+            ReplyShape { responses: if *prev_kv { 1 } else { 0 }, changes: 1, images: 2,
+                scratch_entries: 0, fixed: 18, keys_only: false },
+        Operation::DeleteRange { span, prev_kv } => {
+            let n = span_cap(span, min_count(limits.scan_entries as nat, limits.delete_entries as nat));
+            ReplyShape { responses: if *prev_kv { n as usize } else { 0 },
+                changes: n as usize, images: n as usize, scratch_entries: n as usize,
+                fixed: 29, keys_only: false }
+        },
+    }
+}
+
+fn min_reply_count(a: usize, b: usize) -> (out: usize)
+    ensures out as nat == min_count(a as nat, b as nat),
+{
+    if a <= b { a } else { b }
+}
+
+fn reply_span_cap(span: &Span<'_>, count: usize) -> (out: usize)
+    ensures out as nat == span_cap(span, count as nat),
+{
+    if matches!(span, Span::Exact(_)) { min_reply_count(1, count) } else { count }
+}
+
+pub(crate) fn reply_shape(operation: &Operation<'_>, limits: Limits) -> (out: ReplyShape)
+    ensures out == shape_of(operation, limits),
+{
+    match operation {
+        Operation::Range { span, limit, keys_only, count_only } => {
+            let scan = reply_span_cap(span, limits.scan_entries);
+            let n = if *count_only || *limit < 0 { 0 }
+                else if *limit != 0 && (*limit as u128) < scan as u128 { *limit as usize }
+                else { scan };
+            ReplyShape { responses: n, changes: 0, images: 0,
+                scratch_entries: 0, fixed: 30, keys_only: *keys_only }
+        },
+        Operation::Put { prev_kv, .. } =>
+            ReplyShape { responses: if *prev_kv { 1 } else { 0 }, changes: 1, images: 2,
+                scratch_entries: 0, fixed: 18, keys_only: false },
+        Operation::DeleteRange { span, prev_kv } => {
+            let n = reply_span_cap(span, min_reply_count(limits.scan_entries, limits.delete_entries));
+            ReplyShape { responses: if *prev_kv { n } else { 0 },
+                changes: n, images: n, scratch_entries: n, fixed: 29, keys_only: false }
+        },
+    }
+}
+
 spec fn image_bytes(entry: Entry) -> nat {
     entry.key_view().len() + entry.logical().value.len() + 24
 }
