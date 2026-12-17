@@ -841,13 +841,12 @@ fn put_batch_fields_fit(operations: &[Operation<'_>], key_max: usize, value_max:
                 #[trigger] put_fields_bounded(&operations@[j], key_max, value_max),
         decreases operations.len() - i,
     {
-        if let Operation::Put { key, value, .. } = &operations[i] {
-            if key.len() > key_max || value.as_slice().len() > value_max {
-                assert(!put_fields_bounded(&operations@[i as int], key_max, value_max));
-                return false;
-            }
-        }
-        assert(put_fields_bounded(&operations@[i as int], key_max, value_max));
+        let fits = match &operations[i] {
+            Operation::Put { key, value, .. } => key.len() <= key_max && value.as_slice().len() <= value_max,
+            _ => true,
+        };
+        assert(fits == put_fields_bounded(&operations@[i as int], key_max, value_max));
+        if !fits { return false; }
         i += 1;
     }
     true
@@ -3155,6 +3154,30 @@ proof fn range_growth_room(shape: ReplyShape, limits: Limits, exact: bool,
     assert(produced < limits.response_bytes / 24);
 }
 
+// Isolate sequence extension and its accounting from the cursor loop.
+proof fn append_projected_entry(prior: Seq<Entry>, next: Seq<Entry>,
+    all: Seq<(Seq<u8>, Stored)>, entry: Entry, keys_only: bool)
+    requires
+        next == prior.push(entry), prior.len() < all.len(),
+        forall|i: int| 0 <= i < prior.len() ==> projected_entry(#[trigger] prior[i], all[i], keys_only),
+        projected_entry(entry, all[prior.len() as int], keys_only),
+    ensures
+        forall|i: int| 0 <= i < next.len() ==> projected_entry(#[trigger] next[i], all[i], keys_only),
+        entry_bytes(next) == entry_bytes(prior) + image_bytes(entry),
+{
+    assert(next.drop_last() =~= prior);
+    assert(next.last() == entry);
+    reveal_with_fuel(entry_bytes, 2);
+    assert forall|i: int| 0 <= i < next.len() implies projected_entry(#[trigger] next[i], all[i], keys_only) by {
+        if i < prior.len() {
+            assert(next[i] == prior[i]);
+        } else {
+            assert(i == prior.len());
+            assert(next[i] == entry);
+        }
+    }
+}
+
 // Grow only on demand, with a policy-bounded requested capacity. The
 // pinned Vec specification models contents, not allocator capacity.
 // Moving entries through push preserves their owners without cloning.
@@ -3366,9 +3389,8 @@ impl Application {
                 requested = grown.1;
                 proof {
                     assert(index == before.len());
-                    assert(entries@.drop_last() =~= before);
-                    assert(entries@.last() == entry);
-                    reveal_with_fuel(entry_bytes, 2);
+                    assert(projected_entry(entry, all[index], keys_only));
+                    append_projected_entry(before, entries@, all, entry, keys_only);
                 }
             }
 

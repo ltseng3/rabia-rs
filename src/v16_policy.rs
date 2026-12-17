@@ -1,7 +1,9 @@
 //! Deterministic V16 policy to compare across peers before enabling a backend.
 use crate::batch::BatchId;
 use crate::payload::SharedPayload;
-use crate::v16_application::{CanonicalInstallError, CanonicalOrder, Discarded, Limits, Operation, Span};
+use crate::v16_application::{
+    CanonicalInstallError, CanonicalOrder, Discarded, Limits, Operation, Span,
+};
 use crate::v16_wire::{CommandBatch, CommandLimits, WireError, reply_max_bytes, validate_command};
 use crate::{MAX_BATCH, Slot, binary};
 
@@ -216,7 +218,10 @@ impl CanonicalNonOrigin {
         match self.try_install(slot, batch, body, peer_descriptor) {
             Ok(outcome) => outcome,
             Err(error) => {
-                eprintln!("fatal canonical non-origin install at slot {}: {error:?}", slot.0);
+                eprintln!(
+                    "fatal canonical non-origin install at slot {}: {error:?}",
+                    slot.0
+                );
                 std::process::exit(70);
             }
         }
@@ -382,9 +387,7 @@ mod tests {
             .output()
             .unwrap();
         assert_eq!(result.status.code(), Some(70));
-        assert!(
-            String::from_utf8_lossy(&result.stderr).contains("PolicyMismatch")
-        );
+        assert!(String::from_utf8_lossy(&result.stderr).contains("PolicyMismatch"));
     }
 
     #[test]

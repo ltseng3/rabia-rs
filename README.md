@@ -4789,3 +4789,7 @@ local logical empty-state/checked-step composition for this
 non-origin route, not parser refinement, recovery, actual physical
 workspace reuse, cross-domain backing or origin delivery. These
 remain pre-activation gates.
+
+#### V16b.3b.4b follow-up: verification and lint correction
+
+The policy-boundary candidate `85e33d0` passed 132 Rust tests in both debug and release, including the child-process fail-stop test, TCP tests, and the etcd oracle. Its formatting and Clippy gates failed (formatting in the new adapter and a collapsible nested input-check conditional). The Verus source-closure gate passed, but the positive Range loop verification exhausted its solver resource limit; this is a failed proof run, not evidence of a counterexample or a successful proof. The follow-up replaces the nested conditional with an equivalent match, retains the oversize-input mutation, applies the formatter corrections, and isolates the sequence-projection/entry-charge extension in a proved helper. No change to proof limits, trusted sites, application semantics or capacity policy. The follow-up is a candidate until all exact-revision CI gates pass. The earlier fully qualified executable checkpoints are `6ab3297` (169 items/120 mutants) and `ec994d7` (173 items/122 mutants). No network activation, full reusable workspace, allocator-level capacity guarantee or end-to-end resource proof is claimed.
