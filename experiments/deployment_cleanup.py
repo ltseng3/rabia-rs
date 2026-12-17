@@ -96,7 +96,8 @@ def check_inactive(target, refs, mounts):
     for pid, fields in refs:
         if any(deployment in field for field in fields):
             raise RuntimeError(f"deployment referenced by live process {pid}: {deployment}")
-    if any(m == str(target) or m.startswith(str(target) + "/") for m in mounts):
+    if any(m == deployment or m == str(target) or m.startswith(str(target) + "/")
+           for m in mounts):
         raise RuntimeError(f"mount at or below target: {target}")
 
 
