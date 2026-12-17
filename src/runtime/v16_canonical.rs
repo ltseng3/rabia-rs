@@ -2,6 +2,7 @@
 //! Reuses the actual peer workers, Orderer, Merger and global application
 //! queue. One original client body is one immutable consensus batch.
 use super::*;
+use crate::MAX_BATCH;
 use crate::v16_policy::{
     CanonicalApplication, NonOriginInstall, OriginInstall, Policy, PreparedOrigin, UnassignedOrigin,
 };
@@ -173,7 +174,9 @@ pub(super) async fn run_router(
             .await
             .map_err(io::Error::other)?;
         metrics.submitted_batches.fetch_add(1, Ordering::Relaxed);
-        metrics.submitted_ops.fetch_add(count as u64, Ordering::Relaxed);
+        metrics
+            .submitted_ops
+            .fetch_add(count as u64, Ordering::Relaxed);
         metrics
             .binary_submitted_body_bytes
             .fetch_add(bytes as u64, Ordering::Relaxed);
@@ -230,7 +233,10 @@ pub(super) fn run_application(
                         registration.prepared,
                     );
                     match outcome {
-                        OriginInstall::Applied { batch: actual, replies } if actual == batch => {
+                        OriginInstall::Applied {
+                            batch: actual,
+                            replies,
+                        } if actual == batch => {
                             executed += count as u64;
                             // Cancellation does not cancel ordered application.
                             // Failed send destroys the encoded group and credit.
@@ -257,7 +263,9 @@ pub(super) fn run_application(
             }
             _ => return Err(invalid("noncanonical merged decision")),
         }
-        metrics.applied.store(owner.next_slot().0, Ordering::Relaxed);
+        metrics
+            .applied
+            .store(owner.next_slot().0, Ordering::Relaxed);
         metrics.executed.store(executed, Ordering::Relaxed);
     }
     Err(invalid("canonical application channel closed"))
