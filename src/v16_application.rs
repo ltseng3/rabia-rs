@@ -683,7 +683,7 @@ proof fn exact_point_agrees_with_full(before: &Application, key: &[u8], keep_val
                 let (pairs, i) = choose|pairs: Seq<(Seq<u8>, Stored)>, i: int|
                     scan_is_model(before, &span, pairs) && 0 <= i < pairs.len()
                     && i < before.limits.scan_entries && i < 1
-                    && scanned_bytes(pairs.take(i + 1), false) > before.limits.response_bytes;
+                    && #[trigger] scanned_bytes(pairs.take(i + 1), false) > before.limits.response_bytes;
                 assert(i == 0);
                 assert(scan_keys(pairs).to_set().contains(pairs[0].0)) by {
                     assert(scan_keys(pairs)[0] == pairs[0].0);
