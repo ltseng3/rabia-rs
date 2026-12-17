@@ -656,6 +656,41 @@ mod tests {
     }
 
     #[test]
+    fn position_charge_diagnostic() {
+        // Illustrative wide policy only; not an activated runtime default.
+        let policy = Policy::new(
+            Limits {
+                scan_entries: 128,
+                delete_entries: 128,
+                response_bytes: 512 * 1024,
+                change_bytes: 1024 * 1024,
+            },
+            CommandLimits {
+                batch_bytes: 8192,
+                operations: MAX_BATCH,
+                key_bytes: 64,
+                value_bytes: 4096,
+            },
+        ).unwrap();
+        for (name, form) in [
+            ("count-only", ReplyForm::Range { exact: false, limit: 0, keys_only: false, count_only: true }),
+            ("exact", ReplyForm::Range { exact: true, limit: 0, keys_only: false, count_only: false }),
+            ("range-limit-4", ReplyForm::Range { exact: false, limit: 4, keys_only: false, count_only: false }),
+            ("range-all", ReplyForm::Range { exact: false, limit: 0, keys_only: false, count_only: false }),
+            ("keys-only", ReplyForm::Range { exact: false, limit: 0, keys_only: true, count_only: false }),
+            ("put-no-prev", ReplyForm::Put { prev_kv: false }),
+            ("put-prev", ReplyForm::Put { prev_kv: true }),
+            ("delete-exact", ReplyForm::DeleteRange { exact: true, prev_kv: false }),
+            ("delete-all-prev", ReplyForm::DeleteRange { exact: false, prev_kv: true }),
+        ] {
+            let c = PositionCharge::new(policy, form).unwrap();
+            println!("v16_position_charge shape={name} response={} changes={} backing={} scratch={} frame={} total={}",
+                c.response_bytes, c.change_bytes, c.backing_bytes, c.scratch_bytes, c.frame_bytes, c.total);
+            assert!(c.total >= c.frame_bytes);
+        }
+    }
+
+    #[test]
     fn canonical_charges_distinguish_operation_shape_and_preserve_credit() {
         let policy = canonical_policy();
         let value = SharedPayload::from_vec(vec![0, 255, 1], 3).unwrap();

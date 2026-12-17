@@ -2484,7 +2484,9 @@ proof fn images_charge_bounds(entries: Seq<Entry>, key_max: usize, value_max: us
         assert(image_bytes(last) >= 24);
         assert(wire_entry_size(last) <= image_bytes(last) + if keys_only { 5nat } else { 9nat });
         assert(prefix.len() + 1 == entries.len());
-        assert(prefix.len() * cap + cap == entries.len() * cap) by(nonlinear_arith);
+        vstd::arithmetic::mul::lemma_mul_is_distributive_add_other_way(cap as int, prefix.len() as int, 1);
+        vstd::arithmetic::mul::lemma_mul_basics_4(cap as int);
+        assert(prefix.len() * cap + cap == entries.len() * cap);
     }
 }
 
@@ -2651,8 +2653,8 @@ pub(crate) proof fn step_reply_logical_bound(before: &Application, after: &Appli
         assert(images.len() <= bound.shape.images);
         let response_cap = key_max as nat + if shape.keys_only { 24nat } else { value_max as nat + 24 };
         let image_cap = key_max as nat + value_max as nat + 24;
-        assert(replies.len() * response_cap <= bound.shape.responses as nat * response_cap) by(nonlinear_arith);
-        assert(images.len() * image_cap <= bound.shape.images as nat * image_cap) by(nonlinear_arith);
+        vstd::arithmetic::mul::lemma_mul_inequality(replies.len() as int, bound.shape.responses as int, response_cap as int);
+        vstd::arithmetic::mul::lemma_mul_inequality(images.len() as int, bound.shape.images as int, image_cap as int);
         assert(entry_bytes(replies) <= bound.response_bytes);
         assert(entry_bytes(images) <= bound.change_bytes);
         if let Response::Put { previous } = applied.response {
