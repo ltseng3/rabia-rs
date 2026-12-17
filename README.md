@@ -4658,3 +4658,62 @@ context. No proof-resource threshold or trust audit changes.
 The prior 8ffd32fa Rust log confirmed 127 debug and release library
 tests including both new tests, TCP, Clippy and etcd passed; rustfmt
 rejected a test line break (corrected here per exact diff).
+
+### V16b.3b.4a — compose logical field invariant at both batch installers
+
+The corrected single-result candidate ec994d7a10577ba0275f36f9de5a3d7a2c75f4d9
+passed the positive reviewed-index application proof at initial
+inspection (formal 50080839106); full suite pending. This follow-up
+adds an inductive proof over each actual batch trace. The private
+input_fields_bounded predicate quantifies over Put fields; the
+recursive trace_fields_at lemma invokes the existing verified
+step_fields_bounded at each offset from the field-bounded initial
+state. batch_preserves_fields discharges the conditional preservation
+relation for any pair of key/value maxima. The existing full and
+discarding execution loops invoke it on their actual full outcome
+witnesses; their installer contracts include preservation, including
+unchanged-state empty, replay and error cases. No existing contract
+weakened. New proof mutant omits the induction step; require 123/123
+proof-rejected mutations on the exact source. These are logical length
+bounds, not capacity or backing invariants. The actual canonical
+runtime still needs a policy-pinned owner, validated inputs, proof of
+caller premises and a recovery/snapshot invariant; not active serving.
+
+### V16b.3b.5a — remove only structurally absent value backing charges
+
+CloudLab 5e5bae4/bbe6595 evidence motivated this adapter accounting
+change. For keys-only Range response images, charge key maximum
+plus all prior owner overhead, not a nonexistent value's maximum.
+The actual verified Stored::entry branches to None without calling
+StoredValue::share when keys_only; the verified range success
+relation and executable completion guard require that projection.
+Change images and Delete staging remain fully charged. Separately
+remove the decoded-input value-byte term only for non-Put forms:
+the actual canonical decoder constructs independent value owners
+only in Fields::Put, while read/delete span bounds borrow the
+immutable ingress body (separately credited by its caller). Retain
+all other scratch, descriptor, logical, frame and key charges.
+No hit-rate, deduplication, existing-state value-capacity or allocator
+slack discount. This is an absence-of-owner reduction, not a general
+physical allocation theorem or transfer of backing to history.
+
+Two runtime tests compare negotiated value maxima for projected,
+count-only, full Range and Put forms, and ensure a full-value result
+cannot pass keys-only completion; failure retains result and credit.
+Keep existing shape/limit matrix and negative controls. Predicted
+for the previous illustrative K=64,V=4096 policy at bbe6595 layout:
+count-only -4096 B/op; exact full Range -4096 B/op; broad keys-only
+-528384 B/op (128*4096 response backing plus 4096 decoded input);
+Put unchanged. Actual platform diagnostic required, not measured
+performance. Conservative exact Delete and broad staging allowances
+remain until workspace and backing lifetimes are enforced.
+
+Tradeoffs: simple shape-dependent arithmetic at admission; no added
+semaphore acquisition, synchronization, wire/policy changes or
+consensus semantics. Potentially much higher modeled keys-only
+admission utilization, but no measured throughput/latency or actual
+RSS reduction. Cross-domain ownership transfer into current state,
+future MVCC history/watch and retained command bodies remains open.
+Actual fixed/reusable workspace and creation-time reported capacity
+checks within verified application remain open. Do not activate
+canonical serving or mark the complete physical gate passed.

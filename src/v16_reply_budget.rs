@@ -325,19 +325,34 @@ impl PositionCharge {
         let owner_bytes =
             size_of::<crate::payload::Payload>().checked_add(4 * size_of::<usize>())?;
         let backing_per_image = backing.checked_add(owner_bytes)?;
+        // A keys-only Range never calls StoredValue::share for a
+        // response image. Charge key backing and all owner overhead;
+        // change and staged images still require full value backing.
+        let response_backing = if shape.keys_only {
+            fields.key_bytes.checked_add(owner_bytes)?
+        } else {
+            backing_per_image
+        };
         let backing_bytes = shape
             .responses
-            .checked_add(shape.images)?
-            .checked_mul(backing_per_image)?;
+            .checked_mul(response_backing)?
+            .checked_add(shape.images.checked_mul(backing_per_image)?)?;
+        // Only decoded Put has an independent value owner; Range and
+        // Delete bounds borrow the already-accounted immutable body.
+        let decoded_value_bytes = if matches!(form, ReplyForm::Put { .. }) {
+            fields.value_bytes
+        } else {
+            0
+        };
         // Delete preflight stages full images. Range has an output Vec;
-        // count one additional item buffer for growth/handoff. Also charge
-        // one independent decoded input per position (including read bounds).
+        // count one additional item buffer for growth/handoff. Retain
+        // all other conservative scratch and descriptor allowances.
         let scratch_bytes = item_capacity(shape.scratch_entries)?
             .checked_mul(size_of::<Entry>().checked_add(backing_per_image)?)?
             .checked_add(response_capacity.checked_mul(size_of::<Entry>())?)?
             .checked_add(change_capacity.checked_mul(size_of::<Change>())?)?
             .checked_add(fields.key_bytes.checked_mul(2)?)?
-            .checked_add(fields.value_bytes)?
+            .checked_add(decoded_value_bytes)?
             .checked_add(size_of::<Operation<'_>>())?
             .checked_add(crate::v16_wire::command_position_scratch_bytes())?
             .checked_add(size_of::<PositionCharge>())?
@@ -1114,6 +1129,90 @@ mod tests {
         drop(decoded);
         assert_eq!(budget.permits.available_permits(), 0);
         drop(positions);
+        assert_eq!(budget.permits.available_permits(), total);
+    }
+
+    #[test]
+    fn projected_and_count_only_ranges_omit_absent_value_backing() {
+        let base = canonical_policy();
+        let larger = Policy::new(
+            base.application(),
+            CommandLimits {
+                value_bytes: 256,
+                ..base.commands()
+            },
+        )
+        .unwrap();
+        let delta = larger.commands().value_bytes - base.commands().value_bytes;
+        for count_only in [false, true] {
+            let form = ReplyForm::Range {
+                exact: false,
+                limit: 0,
+                keys_only: true,
+                count_only,
+            };
+            let small = PositionCharge::new(base, form).unwrap();
+            let big = PositionCharge::new(larger, form).unwrap();
+            assert_eq!(small.backing_bytes, big.backing_bytes);
+            assert_eq!(small.scratch_bytes, big.scratch_bytes);
+            assert_eq!(small.total, big.total);
+        }
+        let full = ReplyForm::Range {
+            exact: true,
+            limit: 0,
+            keys_only: false,
+            count_only: false,
+        };
+        let small = PositionCharge::new(base, full).unwrap();
+        let big = PositionCharge::new(larger, full).unwrap();
+        assert_eq!(big.backing_bytes - small.backing_bytes, delta);
+        assert_eq!(small.scratch_bytes, big.scratch_bytes);
+        let put = ReplyForm::Put { prev_kv: false };
+        let small = PositionCharge::new(base, put).unwrap();
+        let big = PositionCharge::new(larger, put).unwrap();
+        assert_eq!(big.scratch_bytes - small.scratch_bytes, delta);
+        assert_eq!(big.backing_bytes - small.backing_bytes, 2 * delta);
+    }
+
+    #[test]
+    fn keys_only_reservation_rejects_full_value_output() {
+        let policy = canonical_policy();
+        let value = SharedPayload::from_vec(vec![9; 32], 32).unwrap();
+        let projected = Operation::Range {
+            span: Span::Exact(b"k"),
+            limit: 0,
+            keys_only: true,
+            count_only: false,
+        };
+        let command = CommandBatch::encode(&[projected], policy.commands()).unwrap();
+        let total = command_position_charges(policy, &command).unwrap()[0].total_bytes();
+        let budget = ReplyBudget::new(total).unwrap();
+        let (decoded, mut positions) = budget
+            .try_admit_command(policy, command.payload().share())
+            .ok()
+            .unwrap()
+            .into_parts();
+        let mut app = Application::new(policy.application());
+        app.apply(Operation::Put {
+            key: b"k",
+            value: &value,
+            prev_kv: false,
+        })
+        .unwrap();
+        let result = app.apply(Operation::Range {
+            span: Span::Exact(b"k"),
+            limit: 0,
+            keys_only: false,
+            count_only: false,
+        });
+        let position = positions.next().unwrap().bind(batch(1), 0).ok().unwrap();
+        drop(positions);
+        drop(decoded);
+        let failure = position.complete(batch(1), 0, result).err().unwrap();
+        assert_eq!(failure.reason, PositionFailure::ResourceBound);
+        assert!(failure.result().is_ok());
+        assert_eq!(budget.permits.available_permits(), 0);
+        drop(failure);
         assert_eq!(budget.permits.available_permits(), total);
     }
 

@@ -690,6 +690,7 @@ impl OrderedApplication {
     ) -> (out: Result<Installed, InstallError>)
         ensures
             final(self).application.policy() == old(self).application.policy(),
+            preserves_batch_fields(&old(self).application, &final(self).application, operations@),
             match out {
                 Err(error) => final(self).model() == old(self).model()
                     && final(self).order.cursor() == old(self).order.cursor()
@@ -777,6 +778,7 @@ pub(crate) closed spec fn discard_installation(
     outcome: Result<Discarded, InstallError>,
 ) -> bool {
     &&& after.application.policy() == before.application.policy()
+    &&& preserves_batch_fields(&before.application, &after.application, operations)
     &&& match outcome {
         Err(error) => after.model() == before.model()
             && after.order.cursor() == before.order.cursor()
@@ -1887,6 +1889,7 @@ impl Application {
     fn execute_discarded_batch(&mut self, operations: &[Operation<'_>])
         ensures
             final(self).policy() == old(self).policy(),
+            preserves_batch_fields(old(self), final(self), operations@),
             exists|trace: Seq<Application>, full: Seq<Result<Applied, Error>>|
                 #[trigger] batch_steps(operations@, full, trace)
                 && trace[0] == *old(self) && trace.last() == *final(self),
@@ -1929,6 +1932,7 @@ impl Application {
         }
         proof {
             assert(operations@.take(offset as int) =~= operations@);
+            batch_preserves_fields(operations@, outcomes, trace);
             assert(exists|history: Seq<Application>, full: Seq<Result<Applied, Error>>|
                 #[trigger] batch_steps(operations@, full, history)
                 && history[0] == initial && history.last() == *self);
@@ -1939,6 +1943,7 @@ impl Application {
         ensures
             out@.len() == operations@.len(),
             final(self).policy() == old(self).policy(),
+            preserves_batch_fields(old(self), final(self), operations@),
             exists|trace: Seq<Application>| #[trigger] batch_steps(operations@, out@, trace)
                 && trace[0] == *old(self) && trace.last() == *final(self),
     {
@@ -1978,6 +1983,7 @@ impl Application {
         }
         proof {
             assert(operations@.take(i as int) =~= operations@);
+            batch_preserves_fields(operations@, results@, trace);
             assert(exists|history: Seq<Application>| #[trigger] batch_steps(operations@, results@, history)
                 && history[0] == initial && history.last() == *self);
         }
@@ -2475,6 +2481,50 @@ pub(crate) proof fn step_fields_bounded(before: &Application, after: &Applicatio
             },
         },
     }
+}
+
+// Inductive composition over the very trace returned by the full and
+// non-origin batch loops. No arbitrary prestate is declared field-bounded.
+spec fn input_fields_bounded(operations: Seq<Operation<'_>>, key_max: usize, value_max: usize) -> bool {
+    forall|i: int| 0 <= i < operations.len() ==>
+        #[trigger] put_fields_bounded(&operations[i], key_max, value_max)
+}
+
+spec fn preserves_batch_fields(before: &Application, after: &Application, operations: Seq<Operation<'_>>) -> bool {
+    forall|key_max: usize, value_max: usize|
+        #[trigger] fields_bounded(before, key_max, value_max)
+        && input_fields_bounded(operations, key_max, value_max)
+        ==> fields_bounded(after, key_max, value_max)
+}
+
+proof fn trace_fields_at(operations: Seq<Operation<'_>>, outcomes: Seq<Result<Applied, Error>>,
+    trace: Seq<Application>, index: int, key_max: usize, value_max: usize)
+    requires batch_steps(operations, outcomes, trace),
+        0 <= index <= operations.len(),
+        fields_bounded(&trace[0], key_max, value_max),
+        input_fields_bounded(operations, key_max, value_max),
+    ensures fields_bounded(&trace[index], key_max, value_max),
+    decreases index,
+{
+    if index > 0 {
+        trace_fields_at(operations, outcomes, trace, index - 1, key_max, value_max);
+        step_fields_bounded(&trace[index - 1], &trace[index], &operations[index - 1],
+            outcomes[index - 1], key_max, value_max);
+    }
+}
+
+proof fn batch_preserves_fields(operations: Seq<Operation<'_>>, outcomes: Seq<Result<Applied, Error>>,
+    trace: Seq<Application>)
+    requires batch_steps(operations, outcomes, trace),
+    ensures preserves_batch_fields(&trace[0], &trace.last(), operations),
+{
+    assert(trace.last() == trace[operations.len() as int]);
+    assert forall|key_max: usize, value_max: usize|
+        #[trigger] fields_bounded(&trace[0], key_max, value_max)
+        && input_fields_bounded(operations, key_max, value_max)
+        implies fields_bounded(&trace.last(), key_max, value_max) by {
+        trace_fields_at(operations, outcomes, trace, operations.len() as int, key_max, value_max);
+    };
 }
 
 proof fn exact_scan_bound(before: &Application, span: &Span<'_>)
