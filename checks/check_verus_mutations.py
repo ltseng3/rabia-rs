@@ -209,7 +209,7 @@ CASES=[
     ("v16_fast_range_loses_value", "v16_application.rs",
      "let value = if keep_value { Some(stored.value.share()) } else { None };", "let value = None;"),
     ("v16_fast_batch_wrong_position", "v16_application.rs",
-     "self.execute_fast_point(&operations[index], keep_value, scratch)", "self.execute_fast_point(&operations[0], keep_value, scratch)"),
+     "self.execute_fast_point(&operations[index], keep_value)", "self.execute_fast_point(&operations[0], keep_value)"),
     ("v16_fast_put_omits_commit", "v16_application.rs",
      "self.commit_prepared_put(owned_key, stored);\n        Ok(PointResult", "Ok(PointResult"),
     ("v16_fast_put_wrong_change_count", "v16_application.rs",

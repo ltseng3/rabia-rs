@@ -2679,3 +2679,268 @@ completion), preferably 300–350 ns, p99 <=10 ms, no unexpected
 rejections/unknowns/drop/refusals; the previously approved 1.3M
 regression gates remain. These are diagnostic point-workload goals,
 not acceptance of canonical V16, full etcd, or durability.
+
+## V16b.2c.5a–b — direct verified point projections (candidate)
+
+### Measured evidence from the V16b.2c checkpoint
+
+Preserve `3a17ed289979bef83b5b572b3a14b6ae86d1bc1b` as the green
+experimental 2M checkpoint. Rust 49935585775 and formal 49935585901
+completed successfully: 128 Rust tests per build profile (plus separate
+growth), 80 Python tests, 114 verified application items, zero errors,
+92 proof-rejected mutations, original SMT/Coq, exactly seven reviewed
+index diagnostics, and oracle 541 etcd / 540 Rust / 24 resource cases.
+The checkpoint is not a production/full-V16 acceptance.
+
+The following five-second, single-repetition point trials used 4-byte
+keys, 8-byte values, 64 keys, 50% writes, 3 replicas, 2 generators,
+16 lanes, 4 consensus and client workers, consensus/transport batch
+128/64, 384 clients, 500 us batch wait, 4 rounds, application window
+64, majority, 1 s recovery, 1 s warmup and 1 s drain gap before
+measurement, 1 GiB retained client and peer budgets, 256 MiB peer
+queue. C has 12 physical server cores / 6 peer workers; D has 16/8.
+Existing thread CPU profiling on; point-stage sampling off except
+where noted. C stdout: 20261217T000210Z-644c61bd (archive SHA-256
+ea8155492c1c2fd38eafbbb8bb212cc2dec7ae7af13923914ca9c3667234f043,
+owner reported; raw archive not supplied). D and sampled C/D archives
+were supplied and inspected.
+
+| Setup | Offered ops/s | Completed ops/s | Delivery | p99 ms | Busiest apply CPU | CPU ns/client completion | Future drops |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Before C | 1,700,000 | 1,671,086 | 98.30% | 18.01 | 94.2% | 564 | 0 |
+| Before C | 1,850,000 | 1,716,896 | 92.81% | 27.02 | 98.6% | 574 | 438 |
+| Before C | 2,050,000 | 1,828,528 | 89.20% | 22.22 | 99.6% | 545 | 0 |
+| Before D | 1,850,000 | 1,760,768 | 95.18% | 20.79 | 98.0% | 557 | 0 |
+| Before D | 2,050,000 | 1,881,141 | 91.76% | 26.60 | 98.8% | 525 | 1,086 |
+| 2c C | 1,300,000 | 1,299,465 | 99.96% | 6.27 | 58.0% | 446 | 0 |
+| 2c C | 1,700,000 | 1,697,902 | 99.88% | 8.98 | 74.0% | 436 | 0 |
+| 2c C | 1,850,000 | 1,845,792 | 99.77% | 9.98 | 82.8% | 449 | 0 |
+| 2c C | 2,050,000 | 1,982,099 | 96.69% | 16.57 | 94.4% | 476 | 0 |
+| 2c D | 1,850,000 | 1,843,098 | 99.63% | 11.04 | 78.0% | 423 | 0 |
+| 2c D | 2,050,000 | 2,034,913 | 99.26% | 11.95 | 90.0% | 442 | 0 |
+| 2c C sampled | 1,300,000 | 1,299,533 | 99.96% | 6.39 | 57.6% | 443 | 0 |
+| 2c C sampled | 1,850,000 | 1,844,533 | 99.70% | 9.11 | 81.6% | 442 | 0 |
+| 2c C sampled | 2,050,000 | 1,940,172 | 94.64% | 19.23 | 97.2% | 501 | 400 |
+| 2c D sampled | 1,300,000 | 1,299,408 | 99.95% | 5.82 | 59.6% | 459 | 0 |
+| 2c D sampled | 1,850,000 | 1,846,320 | 99.80% | 10.75 | 77.2% | 418 | 0 |
+| 2c D sampled | 2,050,000 | 2,036,738 | 99.35% | 12.06 | 91.4% | 449 | 0 |
+
+Numbers rounded for display. CPU ns/client completion uses the busiest
+replica's measurement-window thread CPU divided by client completions/s,
+not synchronized counts of individual application executions. At 1.7M
+matched C, apply cost fell ~23%, p99 halved, future messages retained
+468,600 -> 12,653, unsent 124,006 -> 7,924, peak apply lag 65 -> 9,
+peak pending 82 -> 13 and catch-up slots 248 -> 99. At 2.05M matched D,
+throughput improved 8.2%, p99 26.60 -> 11.95 ms (-55%), p99.9
+46.25 -> 31.17 ms, CPU cost ~16% lower, unsent 825,121 -> 70,399,
+future retained 796,990 -> 355,480, catch-up slots 1,028 -> 200
+and future drops 1,086 -> 0. Peak apply lag still reached 65.
+The D sampled repeat delivered 2,036,738 ops/s, p99 12.06 ms,
+p99.9 24.39 ms. The two D 2M observations differ by 0.09% in throughput
+and 0.92% in p99; that is not a statistical instrumentation-overhead
+estimate. C sampled at 2.05M delivered less and had 400 future count
+drops, so do not infer zero overhead. All new 2c trials had zero
+unexpected rejections, unknown outcomes, outbound drops or retained-pool
+refusals in the available samples. Final D off high-rate counts matched
+12,163,501 executions / 148,114 slots per replica; equal counters
+are not a proof of equal state. Legacy C at 2.05M was 2,045,399 ops/s,
+p99 6.69 ms and apply 25.6% (192 future count drops); 2c D is within
+0.51% of its throughput with higher resource use and latency.
+The 2M numerical target is demonstrated twice, not a sustained
+or repeated matched performance acceptance.
+
+Raw evidence identifiers (SHA-256 of supplied compressed bytes):
+
+- 20261217T001812Z-15bbfcb9.tar.gz:
+  `9daa2c7fb3b2a3900033727ec3a1f87a81a005078ccabeb4176bdd3062bb9659`.
+- 20261217T002853Z-05feb0d7.tar.gz:
+  `62cddeaa5de157323da7bb2cbb202d24474c357acf0007af9646128858392c63`.
+- 20261217T003119Z-a3a3d601.tar.gz:
+  `f39664e28f1cc6cb77f2a80ac800191dda992b030a4e655bcb6113c016154ab3`.
+
+For sampled stages, select first and last cumulative ordered_apply
+and shape records per node inside [manifest.start_ns +
+(warmup_seconds + drain_gap_seconds)*1e9, begin + duration_seconds*1e9].
+Sum stage-counter differences across the three nodes; divide by sum
+of differences in shape[0:3] (sampled operation instances, not distinct
+client requests). Do not divide by cumulative totals since startup.
+C sampled 147,264 / 211,776 / 221,568 = 580,608; D sampled
+152,448 / 209,280 / 226,368 = 588,096. About half reads and half
+puts, no deletes in those samples, precisely two-thirds non-origin
+in aggregate. Timers measure elapsed time; sampling is not guaranteed
+random and includes instrumentation/scheduling effects.
+
+| Sampled ns/op | Before 1.3M (8/4) | C 1.3M | C 1.85M | C 2.05M | D 1.3M | D 1.85M | D 2.05M |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Normalize (0) | 122.36 | 91.19 | 97.04 | 92.70 | 89.07 | 83.77 | 86.19 |
+| Empty install (1) | 0.87 | 0.88 | 0.50 | 0.34 | 0.84 | 0.61 | 0.48 |
+| Replay (2) | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| Applied install (3) | 286.90 | 277.05 | 279.63 | 302.53 | 295.12 | 270.84 | 284.57 |
+| Output (4) | 106.37 | 45.69 | 45.38 | 51.69 | 49.01 | 44.52 | 47.32 |
+| Reply enqueue (5) | 12.62 | 7.83 | 7.94 | 8.49 | 6.34 | 5.42 | 5.98 |
+| Total | 529.12 | 422.63 | 430.48 | 455.76 | 440.38 | 405.16 | 424.54 |
+
+Stage 3+4 must be compared together after 2c (projection moved into
+installation). At 1.85M C/D, stages 3+4 account for 325.01/315.36
+ns or 75.5%/77.8% of stage elapsed. Stage 3 alone is ~65–67%.
+Before and after 1.3M profiles differ in resources and sampling
+interval; matched C/D capacity results are stronger attribution
+evidence. At 2.05M C node 0 was the slowest (97.2% apply, 387.5
+ns stage 3+4); D node 2 was the slowest (91.4%, 346.2 ns
+stage 3+4, ~35.7% local vs 32.3%/32.0%); no evidence of a
+permanently slow replica or proof that origin share is causal.
+D uses ~7.46/16 cores at 2.035M; application is the sequential
+bottleneck, not aggregate core availability.
+
+Sampled C final known identities/replica 61,579/87,115/92,044;
+D 61,669/87,357/95,572. All final uninstalled, conflict and identity
+capacity-failure counts zero. Maximum retained peer body charge in
+D sampled 1.85M 548,164,248 bytes (~523 MiB) against 1 GiB;
+not an RSS measurement or safe reclamation proof. Keep identity,
+consensus, limits and application window unchanged.
+
+### Implementation, proof and tradeoffs
+
+The original full `install_slot` and full-witness compact
+`install_point_slot` and their existing specifications remain.
+`src/v16_application.rs` adds a separately specified
+`install_fast_point_slot` using the same verified ApplicationOrder,
+cursor/slot limit, BatchId replay key, cardinality checks and
+positional loop. `fast_point_installation` witnesses a complete
+ordered state trace via `fast_point_steps`. `compact_view`
+and `full_point_view` compare the result status, value **bytes**
+(not allocation identity), logical change cardinality and response
+entry cardinality. For specialized shapes the postcondition pins the
+state transition and deterministic output independently, and also
+requires agreement with every full outcome satisfying the existing
+`application_step`. Thus the universal agreement is not the sole
+contract and cannot make an arbitrary result correct by vacuity.
+For unspecialized shapes it still witnesses an actual full verified
+outcome and its original compact projection. No new trusted Vec
+specification or ghost representation assumption is introduced.
+
+**5a — exact Range.** The serving adapter invokes the new installer
+instead of the old compact one. Only nonempty exact keys with
+limit=1, keys_only=false, count_only=false take the new direct
+path; empty exact keys, other limits, flags, intervals, prefixes,
+and DeleteRange fall back to the full verified implementation.
+`exact_point_read` uses the existing reviewed ByteIndex::get,
+handles missing key (including scan budget zero), checks scan limit
+then the full key/value/24-byte logical image charge even if
+non-origin, and shares a value only for local delivery. No response
+Vec, Entry, key clone, or remote value clone for that shape. Empty
+values remain Some(empty). `exact_point_agrees_with_full`
+derives agreement from exact singleton/empty matching, existing
+range_success and range_error including the response-limit witness.
+The read does not mutate any state. No changes to exact-count
+semantics for general Range.
+
+The Range-only code is independently available at
+`28fab6e188749218ee6fbf4360dc433f2065e02a` on
+`dev/v16b-range-specialize`. Its Put path still constructs full
+changes using the 2c recycled scratch. This permits attributing
+Range versus Put improvements separately. Check exact-revision
+CI before using any candidate.
+
+**5b — Put.** Extract the existing preflight into `prepare_put`,
+shared by both full and specialized paths. It preserves the precise
+original error order: empty key, revision counter, previous
+change charge, requested previous response charge, version counter,
+new + previous change charge. It returns the borrowed old entry
+and authoritative new Stored with revision/create/mod/version
+and value, proven against the abstract Put transition.
+`commit_prepared_put` performs the one authoritative insertion
+and revision update, shared by both. Full Put still constructs the
+original previous Entry and Change before/after images, preserving
+its existing output theorem and one-element Vec (or 2c recycling
+when requested). `put_point` instead retains only the old value if
+both prev_kv and keep_value are true, plus exact logical entry
+and change counts. It needs no response Entry, before/after Entry,
+change Vec, or previous-value share on non-origin. This applies to
+origin too because the **experimental RC01/scalar point protocol**
+returns only that value; no canonical reply or watch consumer is
+activated. The same error checks run even when no output value
+is retained. `put_point_model`, `put_point_view` and
+`put_point_agrees_with_full` establish exact model/error and
+projected-outcome agreement with the original `put_success` and
+`put_error`; full logical changes are the original before/after
+images, not new physical event objects. The new serving path no
+longer carries a recyclable Put scratch (the full reference path
+still does). Non-Put/Range fallback continues producing full
+outcomes. A failed operation still occupies its original position,
+does not mutate state, and does not truncate batch execution.
+No logical request deduplication, watch delivery, transaction,
+MVCC history or new replay rule is implied.
+
+This is an intentional additional refinement of the existing
+point adapter, not a replacement for full API semantics. In future,
+watch/MVCC/durability consumers may need change images regardless of
+origin. Use the full path or prove their own compact event
+representation and credit accounting before activation; origin
+identity alone must not determine whether events are needed.
+The representation of Entry, Change, Applied, payloads and the
+reviewed index remains unchanged. Full Put now crosses a preflight
+helper boundary (compiler inlining/copy costs must be measured,
+not assumed). The fast installer adds proof/code complexity and
+a second verified dispatch path; the original is an independent
+reference and differential test oracle. The new proof does not
+claim global distributed trace refinement, a verified binary
+normalizer, full etcd compatibility or durable linearizability.
+No changes to the trusted six index forwarders/opaque iterator,
+proof source lock, original reference proofs, wire/admission policy,
+consensus, identity, queue bounds, or dependencies.
+
+New tests: full, compact and specialized installers on the same
+mixed histories and metadata snapshots; replay/empty/wrong slot,
+batch-kind and oversize; exact hit/miss/empty key/value under scan
+and response limits, both output ownership modes; Put with absent
+and present keys, prev_kv and keep_value flags, response/change
+bounds, revision and version exhaustion. New proof mutations target
+exact hit count, scan limit, retained value, fast batch operation
+position, missing Put commit, wrong change count, lost previous
+value and inverted prev_kv. Existing 92 mutations retained (100
+total on combined candidate, 96 on Range-only); update only the
+fast-position mutation's anchor to match the final scratch-free
+function. Require proof rejection, not parser/type failure.
+No relaxed gate or waived negative control.
+
+### Performance hypotheses and acceptance plan
+
+The healthy-load busiest apply CPU is 418–449 ns/op; 350 ns
+requires 68–99 ns less, 300 ns requires 118–149 ns less. At 2M
+completed, 400/350/300 ns implies 80%/70%/60% of a core.
+At the 2.05M offered 99%-delivery point (2,029,500 completions/s),
+80% requires <=394.2 ns/op. At D sampled 1.85M, ~315 ns of
+stage elapsed lies in installation + output; saving ~68 ns is
+~22% of that elapsed cost, **not** a measured achievable CPU
+reduction. Half the operations are exact reads; about two-thirds
+are remote. Avoiding read Vec/Entry and remote refcount work and
+Put physical change/previous images is a plausible lever; allocation
+counts and hardware cycles have not been measured directly.
+A new key still allocates its key and independent value owner;
+B-tree lookup/insertion, normalization, batch result Vec,
+payload allocations, and deterministic checks remain. The 64-key
+working set is unusually hot. Do not extrapolate to larger keys,
+range scans, 4KiB values, transactions or durable writes.
+No new CloudLab result for 5a or 5b yet.
+
+For initial probes run on node4 in separate detached committed
+worktrees for the 2c checkpoint, Range-only commit above and
+combined candidate (use the exact CI-green SHA). All retain the
+same 2.2M controller cap and checked-in C/D suites. Run
+`python3 experiments/run.py --replicas 3 --suite experiments/suites/v16-point-capacity-c.json`
+and D equivalent. Dry-run first. C 1.3M/1.7M/1.85M/2.05M is
+the primary acceptance configuration; D 1.85M/2.05M is capacity
+diagnostic. Compare stages 3+4, synchronized thread CPU and
+all correctness/pressure counters. For diagnostics repeat with
+sample_every=128 (same suite except local sampling, no pool snapshot).
+Keep raw archives, exact source and binary hashes and rotate the
+three revision order for >=3 repetitions (prefer 5 headline).
+Include prior 1.3M D-repeat regression and read/write/mixed/large
+working-set controls; do not accept an optimization based only
+on the 64-key point capacity trial. Respect retention caps before
+extending duration. Initial target 2M completed with >=99% delivery,
+p99 <=10 ms, <=80% busiest apply (<=400 ns/op at 2M; prefer
+300–350), zero unexpected rejects/unknowns/outbound/future drops/
+pool refusals and all exact-revision CI green; no changes to
+previous 1.3M regression gates or canonical activation criteria.

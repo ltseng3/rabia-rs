@@ -806,11 +806,9 @@ impl Application {
         Ok(PointResult { value, change_count: 0, entry_count: 1 })
     }
 
-    fn execute_fast_point(&mut self, operation: &Operation<'_>, keep_value: bool,
-        scratch: Vec<Change>) -> (out: (Result<PointResult, Error>, Vec<Change>))
-        requires scratch@.len() == 0,
-        ensures out.1@.len() == 0,
-            fast_point_step(old(self), final(self), operation, out.0, keep_value),
+    fn execute_fast_point(&mut self, operation: &Operation<'_>, keep_value: bool)
+        -> (out: Result<PointResult, Error>)
+        ensures fast_point_step(old(self), final(self), operation, out, keep_value),
     {
         match operation {
             Operation::Range { span: Span::Exact(key), limit: 1, keys_only: false, count_only: false }
@@ -827,7 +825,7 @@ impl Application {
                         exact_point_agrees_with_full(self, key, keep_value, full);
                     };
                 }
-                (result, scratch)
+                result
             },
             Operation::Put { key, value, prev_kv } => {
                 let result = self.put_point(key, value, *prev_kv, keep_value);
@@ -839,7 +837,7 @@ impl Application {
                         put_point_agrees_with_full(old(self), self, key, value, *prev_kv, keep_value, full);
                     };
                 }
-                (result, scratch)
+                result
             },
             _ => {
                 let full = self.execute(operation);
@@ -849,7 +847,7 @@ impl Application {
                         #[trigger] application_step(old(self), self, operation, witness)
                         && point_projection(witness, result, keep_value));
                 }
-                (result, scratch)
+                result
             },
         }
     }
@@ -863,21 +861,19 @@ impl Application {
                 && trace[0] == *old(self) && trace.last() == *final(self),
     {
         let mut results = Vec::with_capacity(operations.len());
-        let mut scratch: Vec<Change> = Vec::new();
         let mut index = 0;
         let ghost initial = *self;
         let ghost mut trace = seq![initial];
         while index < operations.len()
             invariant index <= operations.len(), results@.len() == index,
-                scratch@.len() == 0, self.policy() == initial.policy(),
+                self.policy() == initial.policy(),
                 trace[0] == initial, trace.last() == *self,
                 fast_point_steps(operations@.take(index as int), results@, trace, keep_value),
             decreases operations.len() - index,
         {
             let ghost past = trace;
             let ghost prior_results = results@;
-            let (compact, returned) = self.execute_fast_point(&operations[index], keep_value, scratch);
-            scratch = returned;
+            let compact = self.execute_fast_point(&operations[index], keep_value);
             results.push(compact);
             proof {
                 trace = past.push(*self);
@@ -2370,7 +2366,8 @@ mod tests {
                             }
                             let value = SharedPayload::from_vec(vec![0, 255, 1], 3).unwrap();
                             for key in [&[][..], b"k".as_slice(), b"z".as_slice()] {
-                                let expected = compact_point(full.put(key, &value, prev_kv), keep_value).0;
+                                let expected =
+                                    compact_point(full.put(key, &value, prev_kv), keep_value).0;
                                 let actual = direct.put_point(key, &value, prev_kv, keep_value);
                                 assert_eq!(actual, expected);
                                 assert_eq!(snapshot(&full), snapshot(&direct));
@@ -2400,7 +2397,7 @@ mod tests {
                             let expected = compact_point(full, keep_value).0;
                             let direct = app.exact_point_read(key, keep_value);
                             assert_eq!(direct, expected);
-                            let (actual, scratch) = app.execute_fast_point(
+                            let actual = app.execute_fast_point(
                                 &Operation::Range {
                                     span: Span::Exact(key),
                                     limit: 1,
@@ -2408,10 +2405,8 @@ mod tests {
                                     count_only: false,
                                 },
                                 keep_value,
-                                Vec::new(),
                             );
                             assert_eq!(actual, expected);
-                            assert!(scratch.is_empty());
                             assert_eq!(snapshot(&app), before);
                         }
                     }
