@@ -5905,3 +5905,105 @@ The existing deterministic pressure, malformed input and cancellation
 scenarios are retained. Test-only change; no hot-path overhead. Exact
 candidate Rust CI required. Locally repeat with other seeds using
 `python3 checks/canonical_tcp_smoke.py --replicas 3 --lanes 4 --value-pool-mib 1 --encoder-slots 8 --model-rounds 256 --model-seed 42`.
+
+## V16b integration review and remaining acceptance gates
+
+These checkpoints are independent candidates, not a combined release. In particular,
+the workspace, incremental cursor, and repack branches fork from the reserved-buffer
+checkpoint. Merge only after their individual gates pass; re-run the entire Rust,
+etcd differential, Verus, SMT, Coq and negative-mutation suite on the merged tree.
+
+| Branch | Checkpoint | Scope |
+|---|---|---|
+| dev/v16b-decoder-scratch | d76a6d5695a9100113f51609a7471404169d1751 | Decoder allocation elimination; Rust/formal passed (50146852963, 50146853016) |
+| dev/v16b-reserved-buffers | e7c995e36c04dcebf9a18f7cd5f9d32e549a57e2 | Reserved buffer ownership; Rust/formal passed (50147236151, 50147236172) |
+| dev/v16b-range-workspace | 741406537d34123bbe0a5745e128ab2e4e5c48cd | Bounded logical request and empty Range output reuse; Rust passed, formal 50150008399 |
+| dev/v16b-delete-workspace | a051ad338aed21a0f48b56b17e702c333c0c0af5 | Same-shape empty DeleteRange output reuse, not preflight reuse; Rust passed, formal 50150038247 |
+| dev/v16b-incremental-cursor | 3b00aa56249788fc5df30b3a2aff1e8b2f50bbce | Owning cursor prototype, not wired into runtime; prior Rust passed, proof syntax repair pending acceptance |
+| dev/v16b-repack-plan | 6ee752c9c8fdefb99456e76b8eb92b670e99b3f2 | Exact-byte chunk planner, not a live coalescer; pinned formatting repair pending acceptance |
+| dev/v16b-distributed-model | e3caf6bcaa23d55d1a6db0883d8876634e6eb83c | Seeded real TCP model qualification; Rust/formal passed (50149028035, 50149027827) |
+
+The seeded TCP fixture checks 210 response frames in 48 mixed-operation groups and
+three final reads, seed 20261217, three replicas, four lanes. Final revision 106,
+nine keys; both debug and release pass. This is finite execution evidence, not a
+linearizability or unbounded network proof.
+
+### V16b.4a integration contract
+
+The planner's raw-byte order and source positions are necessary, not sufficient.
+Reserve every output body and result destination before publishing any fragment;
+otherwise reject or fall back before consensus. Preserve each client's order even
+across different lanes and route each result by original admission and offset.
+Keep admission/result credit alive until its corresponding result owner is
+destroyed; cancellation is not cancellation of ordered execution. Retain
+independent group semantics (coalescing is not transaction atomicity). Prove
+positional composition with the incremental result cursor and adversarially test
+partial admission, concurrent origins, disconnect, replay and allocation failure.
+
+### V16b.4b communication-plane isolation design (not activated)
+
+The current per-peer FIFO writer multiplexes control, payload and recovery frames
+on one TCP connection. TCP head-of-line blocking and bounded writer queues can
+couple bulk recovery to consensus latency. First measure per-message-class queue
+bytes, age, service time, retries, ingress blockage and goodput. Then prototype
+independently bounded control/data/recovery queues and connections behind an
+experimental gate. Account for all planes under a common memory ceiling.
+Classify actual message variants exhaustively, preserve authenticated peer
+identity and per-class ordering, and never treat cross-class arrival order as
+decision order. Reserve control progress capacity while guaranteeing bounded
+recovery service; avoid absolute-priority starvation. Test disconnect/reconnect,
+duplicates, cross-plane reorder, slow receiver, missing body, catch-up and
+queue saturation. A new socket is not by itself an isolation proof: worker
+queues, CPU, allocator and NIC contention remain shared. Potential win is
+lower tail latency under recovery; cost is additional connections, scheduling,
+credits and cross-plane ordering complexity. No consensus/recovery change here.
+
+### V16b.4c reference-only consensus design gate (not activated)
+
+A reference must identify one immutable exact command body, not merely a hash
+assumed collision-free. Specify the identity/body relation, duplicate/conflict
+handling and availability acknowledgement semantics in the existing crash
+model before changing executable agreement. Separate an availability witness
+from a consensus vote; show the chosen availability rule and retention
+obligations suffice for every surviving learner to retrieve the decided body.
+The ordered application must wait/fetch on missing data, never substitute
+a no-op or fabricate an error result. Retention and garbage collection need
+a proof covering lagging replicas, replay and recovery/checkpoints.
+Establish refinement to existing command-carrying agreement and preserve
+validity, agreement, total order, and existing failure assumptions. Prove
+or explicitly state the separate progress assumptions. Review before
+implementation, especially if a digest, stable storage, or stronger
+availability assumption changes the trusted boundary. Potentially reduces
+repeated payload bytes in consensus; may increase first-decision latency,
+fetch traffic, and retention. No new leader or protocol mode is enabled.
+
+### V16b.5/6 acceptance experiment
+
+Run physical LAN experiments only on the documented node4 controller, using clean
+pinned worktrees and exclusive allocated hosts. The existing driver records
+revision, binary hashes, distinct boot IDs and host/route inventory. Example
+small matched workload (repeat with separate output paths and both revisions):
+
+```sh
+python3 experiments/canonical_load.py --execute --warmup 10 --seconds 60 \
+  --case 16,128,64,8,mixed --case 16,128,64,256,mixed \
+  --case 16,128,64,1024,mixed --case 16,128,64,4096,mixed
+```
+
+Compare baseline and candidate in alternating ABBA order, at least three
+independent repetitions per case; keep machine, workers, queues, reply/value
+budgets and encoder mode fixed, then change one factor at a time. Expand to
+groups 1/16/64/128, reads/puts/mixed, saturated and unsaturated client counts,
+and inline/dedicated encoding. Record successful throughput, p50/p99/p999
+latency, refusals, queue/reply/backing peaks, CPU, RSS, recovery and failures.
+Retain raw evidence including unsuccessful runs; never aggregate errors as
+successful operations. Distinguish local TCP measurements from physical LAN.
+The existing point-workload driver does not qualify broad Range/DeleteRange
+or future etcd gRPC compatibility: extend the generator and state model for
+those before making workload-wide claims. No physical results were collected
+in this implementation session. Do not promote a candidate solely on
+microbenchmarks, fixture tests or positive proofs without mutation acceptance.
+
+Long-term: keep the canonical ordered application as the semantic boundary
+for transactions, leases, revisions, compaction, watches and etcd v3 transport.
+A leaderless replicated KV core is not yet a fully compatible etcd server.
