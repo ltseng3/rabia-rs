@@ -700,6 +700,64 @@ proof fn exact_point_agrees_with_full(before: &Application, key: &[u8], keep_val
     }
 }
 
+// The exact Put error order and abstract transition already describe all
+// logical images. No ghost Vec or additional trust is needed.
+spec fn put_point_view(before: &Application, key: Seq<u8>, value: Seq<u8>,
+    prev_kv: bool, keep_value: bool) -> Result<(Option<Seq<u8>>, nat, nat), Error>
+{
+    match put_error(before.model(), before.limits, key, value, prev_kv) {
+        Some(error) => Err(error),
+        None => {
+            let previous = crate::v16_application_model::lookup(before.model(), key);
+            Ok((if keep_value && prev_kv {
+                match previous { Some(entry) => Some(entry.value), None => None }
+            } else { None }, 1nat, if prev_kv && previous.is_some() { 1nat } else { 0nat }))
+        },
+    }
+}
+
+spec fn put_point_model(before: &Application, key: Seq<u8>, value: Seq<u8>, prev_kv: bool)
+    -> crate::v16_application_model::Keyspace
+{
+    if put_error(before.model(), before.limits, key, value, prev_kv).is_some() {
+        before.model()
+    } else {
+        crate::v16_application_model::put(before.model(), key, value).next
+    }
+}
+
+proof fn put_point_agrees_with_full(before: &Application, after: &Application,
+    key: &[u8], value: &SharedPayload, prev_kv: bool, keep_value: bool,
+    full: Result<Applied, Error>)
+    requires application_step(before, after, &Operation::Put { key, value, prev_kv }, full),
+    ensures after.model() == put_point_model(before, key@, value.view(), prev_kv),
+        full_point_view(full, keep_value) == put_point_view(before, key@, value.view(), prev_kv, keep_value),
+{
+    match full {
+        Err(error) => {
+            assert(put_error(before.model(), before.limits, key@, value.view(), prev_kv) == Some(error));
+        },
+        Ok(applied) => {
+            assert(put_success(before, after, key@, value.view(), prev_kv, applied));
+            let expected = crate::v16_application_model::put(before.model(), key@, value.view());
+            assert(expected.previous == crate::v16_application_model::lookup(before.model(), key@));
+            match applied.response {
+                Response::Put { previous } => {
+                    assert(put_previous(previous, expected.previous, key@, prev_kv));
+                    match previous {
+                        Some(entry) => {
+                            assert(entry.logical() == expected.previous.unwrap());
+                            assert(entry.value.is_some());
+                        },
+                        None => {},
+                    }
+                },
+                _ => { assert(false); },
+            }
+        },
+    }
+}
+
 spec fn fast_point_step(before: &Application, after: &Application, operation: &Operation<'_>,
     result: Result<PointResult, Error>, keep_value: bool) -> bool
 {
@@ -708,6 +766,12 @@ spec fn fast_point_step(before: &Application, after: &Application, operation: &O
         Operation::Range { span: Span::Exact(key), limit: 1, keys_only: false, count_only: false }
             if key@.len() > 0 => before.model() == after.model()
                 && compact_view(result) == exact_point_view(before, key@, keep_value)
+                && forall|full: Result<Applied, Error>|
+                    #[trigger] application_step(before, after, operation, full) ==>
+                    full_point_view(full, keep_value) == compact_view(result),
+        Operation::Put { key, value, prev_kv } =>
+            after.model() == put_point_model(before, key@, value.view(), *prev_kv)
+                && compact_view(result) == put_point_view(before, key@, value.view(), *prev_kv, keep_value)
                 && forall|full: Result<Applied, Error>|
                     #[trigger] application_step(before, after, operation, full) ==>
                     full_point_view(full, keep_value) == compact_view(result),
@@ -766,13 +830,14 @@ impl Application {
                 (result, scratch)
             },
             Operation::Put { key, value, prev_kv } => {
-                let full = self.put_reusing_changes(key, value, *prev_kv, scratch, true);
-                let (result, scratch) = compact_point(full, keep_value);
+                let result = self.put_point(key, value, *prev_kv, keep_value);
                 proof {
-                    assert(application_step(old(self), self, operation, full));
-                    assert(exists|witness: Result<Applied, Error>|
-                        #[trigger] application_step(old(self), self, operation, witness)
-                        && point_projection(witness, result, keep_value));
+                    assert forall|full: Result<Applied, Error>|
+                        #[trigger] application_step(old(self), self, operation, full) implies
+                        full_point_view(full, keep_value) == compact_view(result) by {
+                        assert(*operation == (Operation::Put { key: *key, value: *value, prev_kv: *prev_kv }));
+                        put_point_agrees_with_full(old(self), self, key, value, *prev_kv, keep_value, full);
+                    };
                 }
                 (result, scratch)
             },
@@ -1825,33 +1890,29 @@ impl Application {
         Ok(Applied { revision, response: Response::DeleteRange { deleted, previous }, changes })
     }
 
-    #[allow(clippy::manual_map)] // The verified clone is borrowed from the pre-mutation image.
-    fn put(&mut self, key: &[u8], value: &SharedPayload, prev_kv: bool) -> (out: Result<Applied, Error>)
-        ensures
-            final(self).limits == old(self).limits,
-            match out {
-                Err(error) => final(self).model() == old(self).model()
-                    && put_error(old(self).model(), old(self).limits, key@, value.view(), prev_kv) == Some(error),
-                Ok(applied) => put_success(old(self), final(self), key@, value.view(), prev_kv, applied),
+    // Single verified preflight shared by full and compact Put. Borrow
+    // the previous image and create only the new authoritative Stored.
+    // No change/response object is required until the caller selects it.
+    fn prepare_put<'a>(&'a self, key: &[u8], value: &SharedPayload, prev_kv: bool)
+        -> (out: Result<(Option<(&'a Arc<[u8]>, &'a Stored)>, Stored), Error>)
+        ensures match out {
+            Err(error) => put_error(self.model(), self.limits, key@, value.view(), prev_kv) == Some(error),
+            Ok((previous, stored)) => {
+                let expected = crate::v16_application_model::put(self.model(), key@, value.view());
+                &&& expected.status is Ok
+                &&& put_error(self.model(), self.limits, key@, value.view(), prev_kv).is_none()
+                &&& stored.logical() == expected.next.entries[key@]
+                &&& stored.mod_revision as int == expected.next.revision
+                &&& project(self.entries@.insert(key@, stored)) == expected.next.entries
+                &&& match previous {
+                    Some((owned, old)) => crate::v16_index::key_view(owned) == key@
+                        && self.entries@.contains_key(key@) && *old == self.entries@[key@]
+                        && expected.previous == Some(old.logical()),
+                    None => !self.entries@.contains_key(key@) && expected.previous.is_none(),
+                }
             },
+        },
     {
-        self.put_reusing_changes(key, value, prev_kv, Vec::new(), false)
-    }
-
-    #[allow(clippy::manual_map)]
-    fn put_reusing_changes(&mut self, key: &[u8], value: &SharedPayload, prev_kv: bool,
-        mut changes: Vec<Change>, recycle: bool) -> (out: Result<Applied, Error>)
-        requires changes@.len() == 0,
-        ensures
-            final(self).limits == old(self).limits,
-            match out {
-                Err(error) => final(self).model() == old(self).model()
-                    && put_error(old(self).model(), old(self).limits, key@, value.view(), prev_kv) == Some(error),
-                Ok(applied) => put_success(old(self), final(self), key@, value.view(), prev_kv, applied),
-            },
-    {
-        let ghost before_state = self.model();
-        let ghost before_entries = self.entries@;
         if key.is_empty() {
             return Err(Error::EmptyKey);
         }
@@ -1880,15 +1941,80 @@ impl Application {
             self.limits.change_bytes,
         )
         .ok_or(Error::ChangeLimit)?;
-        let (owned_key, before) = match old {
-            Some((key, stored)) => (share_key(key), Some(stored.entry(key, false))),
-            None => (own_key(key), None),
-        };
         let stored = Stored {
             value: value.share(),
             create_revision,
             mod_revision: revision,
             version,
+        };
+        proof {
+            let expected = crate::v16_application_model::put(self.model(), key@, value.view());
+            assert(expected.status is Ok);
+            assert(project(self.entries@.insert(key@, stored)) =~= expected.next.entries);
+        }
+        Ok((old, stored))
+    }
+
+    fn commit_prepared_put(&mut self, owned_key: Arc<[u8]>, stored: Stored)
+        ensures final(self).limits == old(self).limits,
+            final(self).entries@ == old(self).entries@.insert(crate::v16_index::key_view(&owned_key), stored),
+            final(self).revision == stored.mod_revision,
+    {
+        let revision = stored.mod_revision;
+        self.entries.insert(owned_key, stored);
+        self.revision = revision;
+    }
+
+    fn put_point(&mut self, key: &[u8], value: &SharedPayload, prev_kv: bool, keep_value: bool)
+        -> (out: Result<PointResult, Error>)
+        ensures final(self).policy() == old(self).policy(),
+            final(self).model() == put_point_model(old(self), key@, value.view(), prev_kv),
+            compact_view(out) == put_point_view(old(self), key@, value.view(), prev_kv, keep_value),
+    {
+        let (previous, stored) = self.prepare_put(key, value, prev_kv)?;
+        let (owned_key, response_value, entry_count) = match previous {
+            Some((owned, old)) => {
+                let previous_value = if keep_value && prev_kv { Some(old.value.share()) } else { None };
+                (share_key(owned), previous_value, if prev_kv { 1usize } else { 0usize })
+            },
+            None => (own_key(key), None, 0usize),
+        };
+        self.commit_prepared_put(owned_key, stored);
+        Ok(PointResult { value: response_value, change_count: 1, entry_count })
+    }
+
+    #[allow(clippy::manual_map)] // The verified clone is borrowed from the pre-mutation image.
+    fn put(&mut self, key: &[u8], value: &SharedPayload, prev_kv: bool) -> (out: Result<Applied, Error>)
+        ensures
+            final(self).limits == old(self).limits,
+            match out {
+                Err(error) => final(self).model() == old(self).model()
+                    && put_error(old(self).model(), old(self).limits, key@, value.view(), prev_kv) == Some(error),
+                Ok(applied) => put_success(old(self), final(self), key@, value.view(), prev_kv, applied),
+            },
+    {
+        self.put_reusing_changes(key, value, prev_kv, Vec::new(), false)
+    }
+
+    #[allow(clippy::manual_map)]
+    fn put_reusing_changes(&mut self, key: &[u8], value: &SharedPayload, prev_kv: bool,
+        mut changes: Vec<Change>, recycle: bool) -> (out: Result<Applied, Error>)
+        requires changes@.len() == 0,
+        ensures
+            final(self).limits == old(self).limits,
+            match out {
+                Err(error) => final(self).model() == old(self).model()
+                    && put_error(old(self).model(), old(self).limits, key@, value.view(), prev_kv) == Some(error),
+                Ok(applied) => put_success(old(self), final(self), key@, value.view(), prev_kv, applied),
+            },
+    {
+        let ghost before_state = self.model();
+        let ghost before_entries = self.entries@;
+        let (old, stored) = self.prepare_put(key, value, prev_kv)?;
+        let revision = stored.mod_revision;
+        let (owned_key, before) = match old {
+            Some((key, stored)) => (share_key(key), Some(stored.entry(key, false))),
+            None => (own_key(key), None),
         };
         let after = stored.entry(&owned_key, false);
         let previous = if prev_kv { match &before { Some(entry) => Some(entry.share()), None => None } } else { None };
@@ -1905,8 +2031,7 @@ impl Application {
             vec![change]
         };
         let ghost inserted = stored;
-        self.entries.insert(owned_key, stored);
-        self.revision = revision;
+        self.commit_prepared_put(owned_key, stored);
         proof {
             let expected = crate::v16_application_model::put(before_state, key@, value.view());
             assert(expected.status is Ok);
@@ -2216,6 +2341,43 @@ mod tests {
                 assert_eq!(full.next_slot(), fast.next_slot());
                 assert_eq!(snapshot(&full.application), snapshot(&compact.application));
                 assert_eq!(snapshot(&full.application), snapshot(&fast.application));
+            }
+        }
+    }
+
+    #[test]
+    fn compact_put_matches_full_at_limits_and_counter_exhaustion() {
+        for response_bytes in [0, 25, 26, 28, 4096] {
+            for change_bytes in [0, 25, 26, 28, 50, 51, 52, 4096] {
+                for keep_value in [false, true] {
+                    for prev_kv in [false, true] {
+                        for exhausted in [0, 1, 2] {
+                            let limits = Limits {
+                                response_bytes,
+                                change_bytes,
+                                ..LIMITS
+                            };
+                            let mut full = Application::new(LIMITS);
+                            let mut direct = Application::new(LIMITS);
+                            for app in [&mut full, &mut direct] {
+                                put(app, b"k", &[], false).unwrap();
+                                app.limits = limits;
+                                if exhausted == 1 {
+                                    app.revision = i64::MAX;
+                                } else if exhausted == 2 {
+                                    app.entries.get_mut(b"k").unwrap().version = i64::MAX;
+                                }
+                            }
+                            let value = SharedPayload::from_vec(vec![0, 255, 1], 3).unwrap();
+                            for key in [&[][..], b"k".as_slice(), b"z".as_slice()] {
+                                let expected = compact_point(full.put(key, &value, prev_kv), keep_value).0;
+                                let actual = direct.put_point(key, &value, prev_kv, keep_value);
+                                assert_eq!(actual, expected);
+                                assert_eq!(snapshot(&full), snapshot(&direct));
+                            }
+                        }
+                    }
+                }
             }
         }
     }
