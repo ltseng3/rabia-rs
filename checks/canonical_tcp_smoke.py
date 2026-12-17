@@ -276,6 +276,7 @@ def local(args, out):
     env.update({
         "RABIA_CANONICAL_TEST_CONFIG": str(config.resolve()),
         "RABIA_CANONICAL_TEST_REPLY_BYTES": str(64 * 1024 * 1024),
+        "RABIA_CANONICAL_TEST_VALUE_BYTES": str(args.value_pool_mib * 1024 * 1024),
         "RABIA_PIPELINE_LANES": str(args.lanes),
         "RABIA_CONSENSUS_WORKERS": str(min(args.lanes, 4)),
         "RABIA_WEAK_MVC_ALL": "0",
@@ -329,10 +330,14 @@ def main():
     parser.add_argument("--out", type=Path, help="new directory for local fixture logs")
     parser.add_argument("--remote-config", type=Path, help="already-running fresh private fixture")
     parser.add_argument("--skip-pressure", action="store_true", help="nondefault reply budget")
+    parser.add_argument("--value-pool-mib", type=int, default=0,
+                        help="opt-in local decoded backing domain")
     parser.add_argument("--crash-one", action="store_true", help="local majority-mode test only")
     args = parser.parse_args()
+    if not 0 <= args.value_pool_mib <= 2048:
+        parser.error("value pool outside bounded test range")
     if args.remote_config:
-        if args.crash_one or args.out or args.binary:
+        if args.crash_one or args.out or args.binary or args.value_pool_mib:
             parser.error("remote mode does not launch, kill or collect remote processes")
         scenario(addresses(args.remote_config), not args.skip_pressure)
     elif args.out:

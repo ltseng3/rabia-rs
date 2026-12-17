@@ -27,9 +27,15 @@ MIB = 1024 * 1024
 
 
 def run(cmd, *, timeout=120, output=None):
-    result = subprocess.run(cmd, cwd=ROOT, stdin=subprocess.DEVNULL,
-                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                            text=True, timeout=timeout)
+    try:
+        result = subprocess.run(cmd, cwd=ROOT, stdin=subprocess.DEVNULL,
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                text=True, timeout=timeout)
+    except subprocess.TimeoutExpired as e:
+        if output is not None:
+            raw = e.stdout or b""
+            output.write_bytes(raw if isinstance(raw, bytes) else raw.encode())
+        raise
     if output is not None:
         output.write_text(result.stdout)
     if result.returncode:
@@ -319,7 +325,7 @@ def main():
                           reply_mib=a.reply_mib, execute=a.execute), indent=2), flush=True)
     if not a.execute:
         return
-    if run(["git", "status", "--porcelain", "--untracked-files=no"]).strip():
+    if not (a.local and a.fixture_bin) and run(["git", "status", "--porcelain", "--untracked-files=no"]).strip():
         raise RuntimeError("tracked worktree must be clean")
     if not a.local and not socket.gethostname().startswith("node4"):
         raise RuntimeError("physical mode requires documented node4 controller")
@@ -355,7 +361,7 @@ def main():
             boot_ids.add(boot)
             remote(host, f"mkdir {shlex.quote(deploy)}")
             run([*SCP, str(fixture), f"{host}:{deploy}/replica"], timeout=180)
-            remote(host, f"chmod +x {shlex.quote(deploy+'/replica')}; "
+            remote(host, f"set -e; chmod +x {shlex.quote(deploy+'/replica')}; "
                    f"echo '{hashes['fixture']}  {deploy}/replica' | sha256sum -c -; "
                    f"ldd {shlex.quote(deploy+'/replica')}", output=out / f"binary-{i}.txt")
     rows = []

@@ -5294,3 +5294,30 @@ variable-value workload or a matched open-loop legacy benchmark.
 Initial results guide the next performance step; no thresholds
 changed. Actual broad application Vec capacity and scratch
 enforcement remain open; no new proof trust or changed theorem.
+
+### Follow-up actual backing ownership and construction checks
+
+Add a test using the actual canonical installer: a 32-byte heap
+value remains charged after releasing the origin's full reply
+reservation; pre-order pool refusal returns reply credit;
+non-origin pool failure occurs before slot consumption; an
+ordered non-origin Delete with previous image releases the last
+state/image owner so subsequent collection can reserve the bytes.
+The public fatal-boundary behavior is unchanged. The private
+3/5-replica TCP test suite adds a 3-replica/4-lane run with
+1 MiB independent value pool. Sampled origin result descriptors
+now report actual reported Vec capacity times element size
+(full result array + changes + Range/Delete response vectors);
+this is a simultaneous retained descriptor total before encoding,
+not a peak transient allocation measurement or backing total.
+Reject an unexpected full result-array capacity at the boundary
+before encoding. This is a post-construction guard, not a proof
+that excess capacity could not have been allocated. Existing
+per-position checks remain. Command body builder now uses
+single-element push everywhere within the exact reserved length
+instead of bulk extend. No verified-source change or new trusted
+capacity contract. Pinned Rustfmt corrections for the generator
+included. Controller captures partial output on timeout, checks
+hash failure before ldd, allows explicit local existing-binary
+test mode on a dirty tree (never physical deployment); all
+physical runs still require clean tracked source.

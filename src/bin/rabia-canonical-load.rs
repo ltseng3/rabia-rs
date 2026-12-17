@@ -202,7 +202,9 @@ fn validate(
 ) -> io::Result<()> {
     let mut r = Reader(body);
     if r.take(4)? != b"R16\x01" || r.byte()? != u8::from(put) {
-        return Err(bad("unexpected result type or deterministic application error"));
+        return Err(bad(
+            "unexpected result type or deterministic application error",
+        ));
     }
     let revision = r.i64()?;
     if revision < *last_revision || revision < 2 || (put && revision <= *last_revision) {
@@ -240,9 +242,12 @@ fn validate(
 
 impl Client {
     async fn connect(c: &Config, id: usize) -> io::Result<Self> {
-        let mut socket = timeout(IO_LIMIT, TcpStream::connect(c.targets[id % c.targets.len()]))
-            .await
-            .map_err(io::Error::other)??;
+        let mut socket = timeout(
+            IO_LIMIT,
+            TcpStream::connect(c.targets[id % c.targets.len()]),
+        )
+        .await
+        .map_err(io::Error::other)??;
         socket.set_nodelay(true)?;
         timeout(IO_LIMIT, socket.write_all(b"\0\0R16C"))
             .await

@@ -149,8 +149,8 @@ impl CommandBatch {
             Ok(next)
         })?;
         let mut bytes = exact_vec(length)?;
-        bytes.extend_from_slice(&COMMAND_MAGIC);
-        bytes.extend_from_slice(&[VERSION, count]);
+        push_bytes(&mut bytes, &COMMAND_MAGIC);
+        push_bytes(&mut bytes, &[VERSION, count]);
         for op in operations {
             put_operation(&mut bytes, op);
         }
@@ -424,9 +424,17 @@ fn operation_len(operation: &Operation<'_>, limits: CommandLimits) -> Result<usi
         .ok_or(WireError::SizeLimit)
 }
 
+// Command length is computed before allocating. Single push with spare
+// capacity has the documented no-growth guarantee.
+fn push_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
+    for byte in bytes {
+        out.push(*byte);
+    }
+}
+
 fn put_field(out: &mut Vec<u8>, bytes: &[u8]) {
-    out.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
-    out.extend_from_slice(bytes);
+    push_bytes(out, &(bytes.len() as u32).to_be_bytes());
+    push_bytes(out, bytes);
 }
 
 fn put_span(out: &mut Vec<u8>, span: &Span<'_>) {
@@ -456,8 +464,8 @@ fn put_operation(out: &mut Vec<u8>, operation: &Operation<'_>) {
             count_only,
         } => {
             let flags = u8::from(*keys_only) | (u8::from(*count_only) << 1);
-            out.extend_from_slice(&[RANGE, flags]);
-            out.extend_from_slice(&limit.to_be_bytes());
+            push_bytes(out, &[RANGE, flags]);
+            push_bytes(out, &limit.to_be_bytes());
             put_span(out, span);
         }
         Operation::Put {
@@ -465,12 +473,12 @@ fn put_operation(out: &mut Vec<u8>, operation: &Operation<'_>) {
             value,
             prev_kv,
         } => {
-            out.extend_from_slice(&[PUT, u8::from(*prev_kv)]);
+            push_bytes(out, &[PUT, u8::from(*prev_kv)]);
             put_field(out, key);
             put_field(out, value.as_slice());
         }
         Operation::DeleteRange { span, prev_kv } => {
-            out.extend_from_slice(&[DELETE, u8::from(*prev_kv)]);
+            push_bytes(out, &[DELETE, u8::from(*prev_kv)]);
             put_span(out, span);
         }
     }

@@ -465,10 +465,12 @@ mod tests {
     fn canonical_tcp_process_smoke() {
         let driver =
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("checks/canonical_tcp_smoke.py");
-        for (replicas, lanes) in [("3", "1"), ("5", "4")] {
+        for (replicas, lanes, pool) in [("3", "1", "0"), ("5", "4", "0"), ("3", "4", "1")] {
             let status = std::process::Command::new("python3")
                 .arg(&driver)
-                .args(["--replicas", replicas, "--lanes", lanes, "--binary"])
+                .args([
+                    "--replicas", replicas, "--lanes", lanes, "--value-pool-mib", pool, "--binary",
+                ])
                 .arg(std::env::current_exe().unwrap())
                 .status()
                 .unwrap();
