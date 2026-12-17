@@ -3550,10 +3550,15 @@ backing. The canonical reply reservation types, Entry and
 Change sizes remain unchanged, and canonical serving is
 inactive. The existing point protocol counts input bytes
 and operation positions, not complete physical RSS or an
-end-to-end output reservation theorem. Wider result/reply
-cells may increase bounded queue/oneshot/Vec footprint; the
-layout diagnostic records sizes and compares the old
-Option<Blob>. Do not reduce credits or call this an RSS bound.
+end-to-end output reservation theorem. The pinned x86-64 Rust layout diagnostic (f1306034323c3e3123c8fc99e733010244eef3a8,
+Rust run 49967596183) reports PointValue and Option<PointValue>
+16 B each, PointResult 32 B (previously 24 B), AppliedValue
+32 B, equal to the original Option<Blob> 32 B. Thus the
+queued reply cell does not widen on this toolchain; the
+compact result adds 8 B/operation, or 1024 B per full
+128-op batch before allocator overhead. No added queue slots
+or claim of portable Rust enum layout. Do not reduce credits
+or call this an RSS bound.
 The 5d.2 40B Stored layout is unchanged. Added variant
 dispatch may affect heap/legacy performance; measure both.
 The representation is application-local, not a transport
@@ -3572,6 +3577,29 @@ bytes, variants, cache locality and result vector size may
 still cost more than sharing a heap value on some workloads.
 250 ns/op remains exploratory, 5d.1 rollback available.
 No new CloudLab result for 5d.3 yet.
+
+Preliminary pinned-toolchain CI kernel diagnostic on
+f1306034323c3e3123c8fc99e733010244eef3a8 (Rust run 49967596183;
+tests and diagnostic passed, formatting/Clippy still needed
+correction at that revision), 64 populated keys, 8-byte values,
+131072 ops/arm, 1/3 origin:
+
+| Write mix | 5d.3 heap ns/op | 5d.3 inline ns/op | Inline / heap cost | 5d.2 CI inline / heap |
+|---|---:|---:|---:|---:|
+| 0% | 55.90 | 57.96 | +3.7% | +47.2% |
+| 50% | 119.86 | 93.76 | -21.8% | +2.5% |
+| 100% | 156.21 | 124.93 | -20.0% | -3.2% |
+
+Read-only inline ran first, other mixes heap first, as in
+5d.2 CI. This preliminary within-revision comparison shows
+a much smaller read-hit penalty and a meaningful mixed/write
+improvement after removing response conversion. Both arms use
+the same widened Stored and PointResult layout. This is one
+short CI observation per mix, not allocator telemetry, not
+a controlled comparison across machines, and not distributed
+application CPU or a claim of reaching 250 ns/op. Repeat on
+node4 in both orders, then run matched C/D and wider controls
+against the actual 5d.1 baseline.
 
 Tests use actual consuming installer Get/Put previous and
 Delete, empty/all lengths 0..8, 9 and 4096, both origin
