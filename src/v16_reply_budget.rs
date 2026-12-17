@@ -1121,9 +1121,9 @@ mod tests {
         let total = command_position_charges(policy, &command).unwrap()[0].total_bytes();
         let budget = ReplyBudget::new(total).unwrap();
 
-        // Position array, parsed descriptors, retained descriptors, Put
-        // backing: fail each exact allocation independently before order.
-        for successes in 0..4 {
+        // Position array, retained descriptors, Put backing: fail each
+        // remaining exact allocation independently before order.
+        for successes in 0..3 {
             crate::v16_wire::fail_exact_vec_after(successes);
             assert!(matches!(
                 budget.try_admit_command(policy, command.payload().share()),
