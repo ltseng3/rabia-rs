@@ -231,7 +231,7 @@ CASES=[
     ("v16_inline_corrupts_copy", "v16_application.rs",
      "bytes[i] = input[i];", "bytes[i] = 0;"),
     ("v16_inline_wrong_length", "v16_application.rs",
-     "Self { bytes, len: input.len() as u8 }", "Self { bytes, len: 0 }"),
+     "Self { bytes, len }", "Self { bytes, len: InlineLength::N0 }"),
     ("v16_inline_skips_limit", "v16_application.rs",
      "if bytes.len() > limit { return None; }", "if false { return None; }"),
     ("v16_inline_excludes_boundary", "v16_application.rs",

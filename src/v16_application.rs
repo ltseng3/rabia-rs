@@ -127,19 +127,78 @@ pub enum Operation<'a> {
 // backing-owner accounting are intentionally unchanged.
 pub(crate) const INLINE_VALUE_CAPACITY: usize = 8;
 
+// The length is structurally bounded; no verifier invariant attribute
+// or unchecked representation invariant is required.
+enum InlineLength {
+    N0,
+    N1,
+    N2,
+    N3,
+    N4,
+    N5,
+    N6,
+    N7,
+    N8,
+}
+
+impl InlineLength {
+    spec fn count(&self) -> nat {
+        match self {
+            Self::N0 => 0nat,
+            Self::N1 => 1nat,
+            Self::N2 => 2nat,
+            Self::N3 => 3nat,
+            Self::N4 => 4nat,
+            Self::N5 => 5nat,
+            Self::N6 => 6nat,
+            Self::N7 => 7nat,
+            Self::N8 => 8nat,
+        }
+    }
+
+    fn new(len: usize) -> (out: Self)
+        requires len <= INLINE_VALUE_CAPACITY,
+        ensures out.count() == len,
+    {
+        match len {
+            0 => Self::N0,
+            1 => Self::N1,
+            2 => Self::N2,
+            3 => Self::N3,
+            4 => Self::N4,
+            5 => Self::N5,
+            6 => Self::N6,
+            7 => Self::N7,
+            8 => Self::N8,
+            _ => unreachable!(),
+        }
+    }
+
+    fn len(&self) -> (out: usize)
+        ensures out == self.count(), out <= INLINE_VALUE_CAPACITY,
+    {
+        match self {
+            Self::N0 => 0,
+            Self::N1 => 1,
+            Self::N2 => 2,
+            Self::N3 => 3,
+            Self::N4 => 4,
+            Self::N5 => 5,
+            Self::N6 => 6,
+            Self::N7 => 7,
+            Self::N8 => 8,
+        }
+    }
+}
+
 pub(crate) struct InlineValue {
     bytes: [u8; 8],
-    len: u8,
+    len: InlineLength,
 }
 
 impl InlineValue {
-    #[verifier::type_invariant]
-    spec fn valid(&self) -> bool {
-        self.len <= INLINE_VALUE_CAPACITY
-    }
-
     closed spec fn view(&self) -> Seq<u8> {
-        self.bytes@.take(self.len as int)
+        self.bytes@.take(self.len.count() as int)
     }
 
     fn new(input: &[u8]) -> (out: Self)
@@ -159,21 +218,22 @@ impl InlineValue {
         proof {
             assert(bytes@.take(input@.len() as int) =~= input@);
         }
-        Self { bytes, len: input.len() as u8 }
+        let len = InlineLength::new(input.len());
+        Self { bytes, len }
     }
 
     pub(crate) fn as_slice(&self) -> (out: &[u8])
         ensures out@ == self.view(),
     {
-        proof { use_type_invariant(self); }
-        vstd::slice::slice_subrange(self.bytes.as_slice(), 0, self.len as usize)
+        vstd::slice::slice_subrange(self.bytes.as_slice(), 0, self.len.len())
     }
 
     fn to_shared(&self) -> (out: SharedPayload)
         ensures out.view() == self.view(),
     {
-        proof { use_type_invariant(self); }
-        let bytes = vstd::slice::slice_to_vec(self.as_slice());
+        let slice = self.as_slice();
+        assert(slice@.len() <= INLINE_VALUE_CAPACITY);
+        let bytes = vstd::slice::slice_to_vec(slice);
         SharedPayload::from_vec(bytes, INLINE_VALUE_CAPACITY).unwrap()
     }
 }
