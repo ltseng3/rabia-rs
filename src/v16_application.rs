@@ -2120,25 +2120,55 @@ pub(crate) struct ReplyShape {
 
 spec fn min_count(a: nat, b: nat) -> nat { if a <= b { a } else { b } }
 
-spec fn span_cap(span: &Span<'_>, count: nat) -> nat {
-    if span is Exact { min_count(1, count) } else { count }
+spec fn span_cap(exact: bool, count: nat) -> nat {
+    if exact { min_count(1, count) } else { count }
 }
 
-pub(crate) closed spec fn shape_of(operation: &Operation<'_>, limits: Limits) -> ReplyShape {
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ReplyForm {
+    Range { exact: bool, limit: i64, keys_only: bool, count_only: bool },
+    Put { prev_kv: bool },
+    DeleteRange { exact: bool, prev_kv: bool },
+}
+
+pub(crate) closed spec fn form_of(operation: &Operation<'_>) -> ReplyForm {
     match operation {
-        Operation::Range { span, limit, keys_only, count_only } => {
-            let scan = span_cap(span, limits.scan_entries as nat);
-            let n = if *count_only || *limit < 0 { 0nat }
-                else if *limit == 0 { scan } else { min_count(scan, *limit as nat) };
+        Operation::Range { span, limit, keys_only, count_only } =>
+            ReplyForm::Range { exact: span is Exact, limit: *limit, keys_only: *keys_only, count_only: *count_only },
+        Operation::Put { prev_kv, .. } => ReplyForm::Put { prev_kv: *prev_kv },
+        Operation::DeleteRange { span, prev_kv } =>
+            ReplyForm::DeleteRange { exact: span is Exact, prev_kv: *prev_kv },
+    }
+}
+
+pub(crate) fn reply_form(operation: &Operation<'_>) -> (out: ReplyForm)
+    ensures out == form_of(operation),
+{
+    match operation {
+        Operation::Range { span, limit, keys_only, count_only } =>
+            ReplyForm::Range { exact: matches!(span, Span::Exact(_)), limit: *limit,
+                keys_only: *keys_only, count_only: *count_only },
+        Operation::Put { prev_kv, .. } => ReplyForm::Put { prev_kv: *prev_kv },
+        Operation::DeleteRange { span, prev_kv } =>
+            ReplyForm::DeleteRange { exact: matches!(span, Span::Exact(_)), prev_kv: *prev_kv },
+    }
+}
+
+pub(crate) closed spec fn shape_of(form: ReplyForm, limits: Limits) -> ReplyShape {
+    match form {
+        ReplyForm::Range { exact, limit, keys_only, count_only } => {
+            let scan = span_cap(exact, limits.scan_entries as nat);
+            let n = if count_only || limit < 0 { 0nat }
+                else if limit == 0 { scan } else { min_count(scan, limit as nat) };
             ReplyShape { responses: n as usize, changes: 0, images: 0,
-                scratch_entries: 0, fixed: 30, keys_only: *keys_only }
+                scratch_entries: 0, fixed: 30, keys_only: keys_only }
         },
-        Operation::Put { prev_kv, .. } =>
-            ReplyShape { responses: if *prev_kv { 1 } else { 0 }, changes: 1, images: 2,
+        ReplyForm::Put { prev_kv } =>
+            ReplyShape { responses: if prev_kv { 1 } else { 0 }, changes: 1, images: 2,
                 scratch_entries: 0, fixed: 18, keys_only: false },
-        Operation::DeleteRange { span, prev_kv } => {
-            let n = span_cap(span, min_count(limits.scan_entries as nat, limits.delete_entries as nat));
-            ReplyShape { responses: if *prev_kv { n as usize } else { 0 },
+        ReplyForm::DeleteRange { exact, prev_kv } => {
+            let n = span_cap(exact, min_count(limits.scan_entries as nat, limits.delete_entries as nat));
+            ReplyShape { responses: if prev_kv { n as usize } else { 0 },
                 changes: n as usize, images: n as usize, scratch_entries: n as usize,
                 fixed: 29, keys_only: false }
         },
@@ -2151,30 +2181,30 @@ fn min_reply_count(a: usize, b: usize) -> (out: usize)
     if a <= b { a } else { b }
 }
 
-fn reply_span_cap(span: &Span<'_>, count: usize) -> (out: usize)
-    ensures out as nat == span_cap(span, count as nat),
+fn reply_span_cap(exact: bool, count: usize) -> (out: usize)
+    ensures out as nat == span_cap(exact, count as nat),
 {
-    if matches!(span, Span::Exact(_)) { min_reply_count(1, count) } else { count }
+    if exact { min_reply_count(1, count) } else { count }
 }
 
-pub(crate) fn reply_shape(operation: &Operation<'_>, limits: Limits) -> (out: ReplyShape)
-    ensures out == shape_of(operation, limits),
+pub(crate) fn reply_shape(form: ReplyForm, limits: Limits) -> (out: ReplyShape)
+    ensures out == shape_of(form, limits),
 {
-    match operation {
-        Operation::Range { span, limit, keys_only, count_only } => {
-            let scan = reply_span_cap(span, limits.scan_entries);
-            let n = if *count_only || *limit < 0 { 0 }
-                else if *limit != 0 && (*limit as u128) < scan as u128 { *limit as usize }
+    match form {
+        ReplyForm::Range { exact, limit, keys_only, count_only } => {
+            let scan = reply_span_cap(exact, limits.scan_entries);
+            let n = if count_only || limit < 0 { 0 }
+                else if limit != 0 && (limit as u128) < scan as u128 { limit as usize }
                 else { scan };
             ReplyShape { responses: n, changes: 0, images: 0,
-                scratch_entries: 0, fixed: 30, keys_only: *keys_only }
+                scratch_entries: 0, fixed: 30, keys_only: keys_only }
         },
-        Operation::Put { prev_kv, .. } =>
-            ReplyShape { responses: if *prev_kv { 1 } else { 0 }, changes: 1, images: 2,
+        ReplyForm::Put { prev_kv } =>
+            ReplyShape { responses: if prev_kv { 1 } else { 0 }, changes: 1, images: 2,
                 scratch_entries: 0, fixed: 18, keys_only: false },
-        Operation::DeleteRange { span, prev_kv } => {
-            let n = reply_span_cap(span, min_reply_count(limits.scan_entries, limits.delete_entries));
-            ReplyShape { responses: if *prev_kv { n } else { 0 },
+        ReplyForm::DeleteRange { exact, prev_kv } => {
+            let n = reply_span_cap(exact, min_reply_count(limits.scan_entries, limits.delete_entries));
+            ReplyShape { responses: if prev_kv { n } else { 0 },
                 changes: n, images: n, scratch_entries: n, fixed: 29, keys_only: false }
         },
     }

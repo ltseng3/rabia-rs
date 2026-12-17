@@ -15,7 +15,8 @@
 
 use crate::batch::BatchId;
 use crate::v16_application::{Applied, Change, Entry, Error, InstallError, Installed, Limits};
-use crate::v16_application::{Operation, OrderedApplication, ReplyShape, Response, reply_shape};
+use crate::v16_application::{Operation, OrderedApplication, ReplyForm, ReplyShape, Response, reply_form, reply_shape};
+use crate::payload::SharedPayload;
 use crate::v16_policy::Policy;
 use crate::v16_wire::{CommandBatch, WireError};
 use crate::{MAX_BATCH, Slot};
@@ -225,10 +226,10 @@ impl PositionCharge {
         self.frame_bytes
     }
 
-    fn new(policy: Policy, operation: &Operation<'_>) -> Option<Self> {
+    fn new(policy: Policy, form: ReplyForm) -> Option<Self> {
         let limits = policy.application();
         let fields = policy.commands();
-        let mut shape = reply_shape(operation, limits);
+        let mut shape = reply_shape(form, limits);
         // Every logical image costs at least its 24 metadata bytes.
         shape.responses = shape.responses.min(limits.response_bytes / 24);
         shape.images = shape.images.min(limits.change_bytes / 24);
@@ -347,12 +348,12 @@ pub fn command_position_charges(policy: Policy, command: &CommandBatch) -> Resul
         return Err(ReserveError::InvalidCommand);
     }
     command.operations().map(|op| {
-        if let Operation::Put { value, .. } = &op {
-            if value.capacity() > policy.commands().value_bytes {
-                return Err(ReserveError::TooLarge);
-            }
+        if let Operation::Put { value, .. } = &op
+            && value.capacity() > policy.commands().value_bytes
+        {
+            return Err(ReserveError::TooLarge);
         }
-        PositionCharge::new(policy, &op).ok_or(ReserveError::TooLarge)
+        PositionCharge::new(policy, reply_form(&op)).ok_or(ReserveError::TooLarge)
     }).collect()
 }
 
@@ -363,6 +364,10 @@ impl ReplyBudget {
         -> Result<Vec<UnboundReplyPosition>, ReserveError>
     {
         let charges = command_position_charges(policy, command)?;
+        self.reserve_charges(charges)
+    }
+
+    fn reserve_charges(&self, charges: Vec<PositionCharge>) -> Result<Vec<UnboundReplyPosition>, ReserveError> {
         let total = charges.iter().try_fold(0usize, |n, c| n.checked_add(c.total))
             .filter(|&n| n <= self.capacity)
             .and_then(|n| u32::try_from(n).ok()).ok_or(ReserveError::TooLarge)?;
@@ -375,11 +380,58 @@ impl ReplyBudget {
     }
 }
 
+/// An immutable command plus its entire position-credit group. No partial
+/// admission is exposed. The router must preserve this pairing through
+/// subsequent splitting/coalescing and immutable BatchId assignment.
+pub struct AdmittedCommand {
+    command: CommandBatch,
+    positions: Vec<UnboundReplyPosition>,
+}
+
+impl AdmittedCommand {
+    pub fn into_parts(self) -> (CommandBatch, Vec<UnboundReplyPosition>) {
+        (self.command, self.positions)
+    }
+}
+
+impl ReplyBudget {
+    /// Reserve from the complete validated raw body BEFORE materializing
+    /// independent Put values. The ingress body itself is caller-owned and
+    /// must already have its separate retained-body credit.
+    pub fn try_admit_command(&self, policy: Policy, body: SharedPayload)
+        -> Result<AdmittedCommand, ReserveError>
+    {
+        if !policy.is_canonical() {
+            return Err(ReserveError::InvalidCommand);
+        }
+        let forms = crate::v16_wire::command_reply_forms(body.as_slice(), policy.commands())
+            .map_err(|_| ReserveError::InvalidCommand)?;
+        let charges = forms.iter().map(|form| PositionCharge::new(policy, *form).ok_or(ReserveError::TooLarge))
+            .collect::<Result<Vec<_>, _>>()?;
+        let positions = self.reserve_charges(charges)?;
+        let command = CommandBatch::decode(body, policy.commands()).map_err(|_| ReserveError::InvalidCommand)?;
+        if command.operations().len() != forms.len() {
+            return Err(ReserveError::InvalidCommand);
+        }
+        for (form, operation) in forms.into_iter().zip(command.operations()) {
+            if reply_form(&operation) != form {
+                return Err(ReserveError::InvalidCommand);
+            }
+            if let Operation::Put { value, .. } = operation
+                && value.capacity() > policy.commands().value_bytes
+            {
+                return Err(ReserveError::TooLarge);
+            }
+        }
+        Ok(AdmittedCommand { command, positions })
+    }
+}
+
 impl UnboundReplyPosition {
     /// Assign the consensus position when the router publishes the batch.
-    pub fn bind(self, batch: BatchId, offset: usize) -> Result<ReservedReplyPosition, Self> {
+    pub fn bind(self, batch: BatchId, offset: usize) -> Result<ReservedReplyPosition, Box<Self>> {
         if offset >= MAX_BATCH {
-            return Err(self);
+            return Err(Box::new(self));
         }
         Ok(ReservedReplyPosition {
             batch,
@@ -634,8 +686,10 @@ mod tests {
             Err(ReserveError::TooLarge)
         ));
         let budget = ReplyBudget::new(total).unwrap();
-        let positions = budget.try_reserve_command_positions(policy, &command).unwrap();
+        let (admitted, positions) = budget.try_admit_command(policy, command.payload().share()).ok().unwrap().into_parts();
+        assert!(admitted.payload().exact_eq(command.payload()));
         assert!(matches!(budget.try_reserve_command_positions(policy, &command), Err(ReserveError::Busy)));
+        assert!(matches!(budget.try_admit_command(policy, command.payload().share()), Err(ReserveError::Busy)));
         // Admission was on an empty map. Populate after reserving to ensure
         // execution-time state, not admission-time presence, drives results.
         let mut app = Application::new(policy.application());
@@ -643,7 +697,7 @@ mod tests {
             app.apply(Operation::Put { key, value: &value, prev_kv: false }).unwrap();
         }
         let mut encoded = Vec::new();
-        for (index, (pos, op)) in positions.into_iter().zip(command.operations()).enumerate() {
+        for (index, (pos, op)) in positions.into_iter().zip(admitted.operations()).enumerate() {
             let result = app.apply(op);
             let expected = crate::v16_wire::encoded_reply_len(&result).unwrap();
             let mut old = vec![0; charges[index].frame_bytes()];

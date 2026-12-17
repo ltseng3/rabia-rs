@@ -6,7 +6,7 @@
 
 use crate::MAX_BATCH;
 use crate::payload::SharedPayload;
-use crate::v16_application::{Applied, Entry, Error, Limits, Operation, Response, Span};
+use crate::v16_application::{Applied, Entry, Error, Limits, Operation, ReplyForm, Response, Span};
 use std::borrow::Cow;
 use std::ops::Range;
 
@@ -220,6 +220,25 @@ pub fn validate_command(bytes: &[u8], limits: CommandLimits) -> Result<usize, Wi
     let (mut reader, count) = command_reader(bytes, limits)?;
     read_commands(&mut reader, count, limits, |_| {})?;
     Ok(usize::from(count))
+}
+
+/// Complete validation precedes exposing the bounded vector of shape
+/// descriptors. No value bytes are copied and no map is consulted.
+pub(crate) fn command_reply_forms(bytes: &[u8], limits: CommandLimits) -> Result<Vec<ReplyForm>, WireError> {
+    let (mut reader, count) = command_reader(bytes, limits)?;
+    let mut forms = Vec::with_capacity(usize::from(count));
+    read_commands(&mut reader, count, limits, |fields| {
+        forms.push(match fields {
+            Fields::Range { span, limit, keys_only, count_only } => ReplyForm::Range {
+                exact: matches!(span, SpanFields::Exact(_)), limit, keys_only, count_only,
+            },
+            Fields::Put { prev_kv, .. } => ReplyForm::Put { prev_kv },
+            Fields::DeleteRange { span, prev_kv } => ReplyForm::DeleteRange {
+                exact: matches!(span, SpanFields::Exact(_)), prev_kv,
+            },
+        });
+    })?;
+    Ok(forms)
 }
 
 fn command_reader(bytes: &[u8], limits: CommandLimits) -> Result<(Reader<'_>, u8), WireError> {
