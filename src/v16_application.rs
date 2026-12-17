@@ -2065,8 +2065,6 @@ impl Application {
 
     // The ghost sequence witnesses every full outcome, while execution
     // retains only one result at a time. This is not a second apply engine.
-    // Explicit matches/branches keep the proof-bearing code in pinned Verus's verified subset.
-    #[allow(clippy::manual_unwrap_or_default, clippy::collapsible_if)]
     fn execute_discarded_batch(&mut self, operations: &[Operation<'_>], scratch: &mut DiscardScratch)
         requires old(scratch).ready(old(self).limits),
         ensures
@@ -2110,10 +2108,12 @@ impl Application {
                     } else {
                         let mut previous = None;
                         std::mem::swap(&mut scratch.range, &mut previous);
-                        let (entries, requested) = match previous {
-                            Some(storage) => storage,
-                            None => (Vec::new(), 0),
-                        };
+                        let mut entries = Vec::new();
+                        let mut requested = 0usize;
+                        if let Some((reused, size)) = previous {
+                            entries = reused;
+                            requested = size;
+                        }
                         let (result, requested) = self.range_reusing_entries(
                             span, *limit, *keys_only, *count_only, entries, requested);
                         (result, Some(requested))
@@ -2156,21 +2156,19 @@ impl Application {
                 scratch.changes = Some(changes);
                 },
                 (Operation::Range { .. }, Ok(applied)) => {
-                    if let Some(requested) = range_requested {
-                        if let Response::Range { mut entries, .. } = applied.response {
-                            entries.clear();
-                            scratch.range = Some((entries, requested));
-                        }
+                    if let (Some(requested), Response::Range { mut entries, .. }) =
+                        (range_requested, applied.response) {
+                        entries.clear();
+                        scratch.range = Some((entries, requested));
                     }
                 },
                 (Operation::DeleteRange { span, prev_kv }, Ok(applied)) => {
-                    if !matches!(span, Span::Exact(_)) {
-                        if let Response::DeleteRange { deleted, mut previous } = applied.response {
-                            let mut changes = applied.changes;
-                            changes.clear();
-                            previous.clear();
-                            scratch.delete = Some(DeleteScratch { changes, previous, deleted, prev_kv: *prev_kv });
-                        }
+                    if let (false, Response::DeleteRange { deleted, mut previous }) =
+                        (matches!(span, Span::Exact(_)), applied.response) {
+                        let mut changes = applied.changes;
+                        changes.clear();
+                        previous.clear();
+                        scratch.delete = Some(DeleteScratch { changes, previous, deleted, prev_kv: *prev_kv });
                     }
                 },
                 _ => {},
@@ -4137,11 +4135,7 @@ mod tests {
                 .install_discard(cycle * 2, Some(batch(cycle * 2 + 1, 1)), &puts)
                 .unwrap();
             owner
-                .install_discard(
-                    cycle * 2 + 1,
-                    Some(batch(cycle * 2 + 2, 1)),
-                    &delete,
-                )
+                .install_discard(cycle * 2 + 1, Some(batch(cycle * 2 + 2, 1)), &delete)
                 .unwrap();
             let scratch = owner.scratch.delete.as_ref().unwrap();
             assert!(scratch.changes.is_empty());
