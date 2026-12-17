@@ -3628,3 +3628,112 @@ specific semantic changes or acceptance on a single trial.
 Then 2c.6 repeated rotated performance qualification and
 independent proof/runtime review; V16b.3 reservations and
 full canonical transport remain next architectural work.
+
+## V16b.2c.6 — qualification plan (not acceptance)
+
+Keep exact experimental candidate 23e6471dc37209ef215609d268e6774e5b6439cd
+and baselines 5d.1 5a8fcd1f9abde547f950bd29aca1e3e85e396f02,
+5d.2 46d45c78b95399f703f94efc0e360d76cd6498b3. The candidate
+differs from fully green code fb0b3fd40b2c9bb335e48cc4211b6e1c34e910c8
+only in README (Rust 49967732567, formal 49967732613); exact
+candidate formal 49968025872 passed 147 verified application
+items, zero errors, 112 proof mutations, original seven index
+diagnostics and SMT/Coq. The README-only commit did not trigger
+the path-filtered Rust workflow.
+
+New 5d.3 raw archives (SHA-256 of compressed bytes):
+- 20261217T034408Z-195ae6c9.tar.gz (C):
+  830b32e978780084aa567ab3bebdd2ec38e88c39f844f98746f2286b3f0a9a48
+- 20261217T034759Z-5a3dc4bd.tar.gz (D):
+  2c42dc653297c0ede3b33768e5e8f8a20198982e9edeadcecccc9e1ae18b5886
+
+Server binaries match within each deployment: C
+af43c2e18c2abfb43ac5183cae14d478d179c83f2fa85faec62e63bb6c9cee2c,
+D 093f939bd7928d549dc9bcf132d7d03ded95eef12d0d3860d156374695c31033.
+Six valid complete trials, no collection/cleanup errors or omitted
+threads; zero observed unexpected rejection/unknown/drop/refusal,
+matching final execution/slot counts (not a state-equivalence proof).
+Same 5s C/D settings as previous, 64 keys, 4B key/8B value, 50% writes.
+
+| Setup | Offered | Completed/s | p99 ms | p99.9 ms | Peak apply % | Busiest apply ns/op |
+|---|---:|---:|---:|---:|---:|---:|
+| C | 1,300,000 | 1,299,520.0 | 4.88 | 7.68 | 30.6 | 235.5 |
+| C | 1,700,000 | 1,698,955.2 | 6.02 | 11.62 | 34.8 | 204.8 |
+| C | 1,850,000 | 1,846,338.0 | 6.56 | 12.81 | 37.4 | 202.6 |
+| C | 2,050,000 | 2,047,843.6 | 7.00 | 12.47 | 41.8 | 204.1 |
+| D | 1,850,000 | 1,848,665.6 | 6.04 | 11.48 | 37.0 | 200.2 |
+| D | 2,050,000 | 2,048,901.4 | 6.50 | 9.45 | 40.8 | 199.1 |
+
+At C 2.05M, busiest apply cost 306.7 -> 204.1 ns vs 5d.1
+(-33.4%), 315.4 -> 204.1 vs 5d.2 (-35.3%). Aggregate CPU
+10.679 -> 10.231 us/op vs 5d.1. D 2.05M 291 -> 199.1 ns
+(-31.6%), aggregate 11.015 -> ~10.52 us/op. D p99 7.61 ->
+6.50 ms, p99.9 11.47 -> 9.45; at 1.85M both tails slightly
+worse, not a universal latency claim. C at 1.7M pending 105,
+future peak 1021, catch-up 307 slots; recovered with zero
+observed drops. Max sampled retained peer charge 620,671,777 B
+(~592 MiB) vs 1 GiB. Client generator ~72% busiest worker,
+peer/consensus worker cost now exceeds apply at C peak. No
+sustained throughput or safe GC conclusion.
+
+Node4 kernel diagnostic, 1,048,576 operations per arm per order,
+64 prepopulated keys, 8B values, one-third origin:
+
+| Write mix | Heap first heap/inline ns | Inline first heap/inline ns | Mean heap/inline ns | Relative cost |
+|---|---|---|---|---|
+| 0% | 78.69 / 68.35 | 72.34 / 76.63 | 75.515 / 72.490 | -4.0% |
+| 50% | 177.80 / 127.35 | 173.74 / 134.57 | 175.770 / 130.960 | -25.5% |
+| 100% | 238.56 / 153.02 | 239.28 / 161.71 | 238.920 / 157.365 | -34.1% |
+
+Read-only direction varies by order; previous ~40% regression
+not reproduced. Mixed/write benefits persist in both orders.
+These are elapsed local kernel diagnostics, not exclusive CPU
+or allocator telemetry. Both arms share the candidate layout.
+
+### Overnight qualification
+
+Run on node4 with the existing apt5 three-replica topology.
+No changes to topology, controller cap, protocol, policy, proof
+or resource limits. New driver experiments/v16_2c6.py pins the
+actual measured code commits and does not benchmark its own
+documentation/harness commit. Use fresh processes per 5s trial;
+do not extend individual durations or raise budgets because
+the retained log/history is not safely reclaimed. The default
+staged sequence is headline historical five-arm D-repeat (5 reps),
+matched C/D (3 full sweeps per arm plus 2 peak-rate sweeps),
+prepopulated kernel (5d.2 and 5d.3, both measurement orders,
+0/50/100% writes, value boundary/size and keyspace controls),
+matched distributed shape/mix controls (3 reps), then the
+remaining eight D-repeat workloads (3 reps). Rotate arm order
+and use matched seeds in custom distributed trials; the historical
+driver preserves its existing rotation and sampling rules.
+Sequential deployment only. Logs and raw archives are retained.
+
+```sh
+python3 experiments/v16_2c6.py --dry-run
+python3 -u experiments/v16_2c6.py
+```
+
+Use --stage headline --stage capacity --stage kernel --stage controls
+to defer the broad historical matrix if necessary. --stage history
+runs the remaining original D-repeat workloads separately. --reps and
+--headline-reps can be lowered for a smoke, not for final qualification.
+The dry-run prints the plan only; actual custom deployments additionally
+dry-run the exact checked-out harness before SSH. The existing historical
+driver does likewise. The driver stops on failed harness/evidence
+collection, preserves partial results and emits a bundle; observed
+counter flags from completed custom trials are recorded and yield a
+nonzero final status. Do not treat missing or failed trials as passing.
+Historical raw archives must also be independently audited for
+counter/CPU/regression gates, not just runner exit status.
+
+The distributed generator starts empty and uses one value size per run.
+Read-only distributed controls measure misses, not populated hits;
+kernel diagnostics prepopulate keys. Mixed inline/heap correctness
+is covered by existing tests, not a heterogeneous-value distributed
+performance workload in this sweep. The kernel matrix avoids a
+131K x 4KiB raw state. No new acceptance threshold: apply original
+matched 1.3M V15b.6 throughput/p99/aggregate CPU gates and 2M C
+diagnostic targets; report all repetitions, medians/spread and
+pressure, not only best result. Independent proof/runtime review
+and actual canonical reservations remain outstanding.
