@@ -584,6 +584,51 @@ mod tests {
         assert!(status.success(), "canonical native client process smoke");
     }
 
+    #[test]
+    fn encoder_slot_saturation_refuses_before_registration_and_restores_credits() {
+        let policy = policy();
+        let (legacy, _) = mpsc::channel(1);
+        let admission = Admission {
+            input: legacy,
+            credits: Arc::new(Semaphore::new(8)),
+            bytes: Arc::new(Semaphore::new(4096)),
+            retained: BytePool::new(4096),
+            binary_batch_size: MAX_BATCH,
+            binary_batch_bytes: 4096,
+            policy: Some(policy),
+            metrics: Arc::new(Metrics::default()),
+        };
+        let budget = Arc::new(ReplyBudget::new(1024 * 1024).unwrap());
+        let (input, mut groups) = mpsc::channel(2);
+        let (encoder, _work) = mpsc::channel(1);
+        let ingress = Ingress::new(&admission, input, policy, budget.clone(), None, Some(encoder));
+        let command = CommandBatch::encode(
+            &[Operation::Range {
+                span: Span::Exact(b"a"),
+                limit: 0,
+                keys_only: false,
+                count_only: true,
+            }],
+            policy.commands(),
+        )
+        .unwrap();
+        let submit = || ingress.try_submit(command.payload().share()).unwrap();
+        let first = submit().ok().unwrap();
+        let charge = budget.used_bytes();
+        assert!(charge > 0);
+        assert!(matches!(submit(), Err(Refusal::Busy)));
+        assert_eq!(budget.used_bytes(), charge);
+        assert_eq!(admission.credits.available_permits(), 7);
+        assert_eq!(admission.metrics.admitted_ops.load(Ordering::Relaxed), 1);
+        assert_eq!(admission.metrics.rejected_ops.load(Ordering::Relaxed), 1);
+        drop(first);
+        drop(groups.try_recv().unwrap());
+        assert_eq!(budget.used_bytes(), 0);
+        assert_eq!(admission.credits.available_permits(), 8);
+        assert_eq!(admission.bytes.available_permits(), 4096);
+        assert!(submit().is_ok());
+    }
+
     #[tokio::test]
     async fn writer_holds_group_credit_through_short_writes_and_cancellation() {
         let policy = policy();

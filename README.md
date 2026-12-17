@@ -5620,3 +5620,17 @@ yet. Local 3-replica correctness and native-load CI exercise
 encoder slots and value pool; other smoke cases retain inline.
 Controller --encoder-slots selects matched private trials.
 Exact CI and explicit lifetime/saturation tests required.
+
+### Additional ownership/pressure controls
+
+Tests exercise actual canonical ingress with a one-slot encoder
+channel: a second group is refused before router registration,
+operation and byte credits are unchanged by refusal, and
+destruction of the first admitted group restores both credit
+domains and the reserved channel slot. A separate ordered
+application test defers a heap-backed exact Range, installs a
+subsequent Delete, confirms old value backing and reply credit
+remain pinned, and checks delayed encoding against the original
+exact frame in a fixed test buffer. After encoding the backing
+value is reclaimable even while encoded reply credit remains
+held. No new trusted assumption or proof claim.

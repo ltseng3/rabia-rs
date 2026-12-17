@@ -850,6 +850,102 @@ mod tests {
     }
 
     #[test]
+    fn deferred_origin_retains_old_value_after_later_delete() {
+        let policy = canonical_policy();
+        let pool = crate::byte_pool::BytePool::new_unique(crate::byte_pool::BODY_OVERHEAD + 32);
+        let budget = ReplyBudget::new(1024 * 1024).unwrap();
+        let mut owner = CanonicalApplication::new(policy).unwrap();
+        owner.configure_fixture(Some(pool.clone()), 0);
+        let value = SharedPayload::from_vec(vec![42; 32], 32).unwrap();
+        let put = CommandBatch::encode(
+            &[Operation::Put {
+                key: b"a",
+                value: &value,
+                prev_kv: false,
+            }],
+            policy.commands(),
+        )
+        .unwrap();
+        let read = CommandBatch::encode(
+            &[Operation::Range {
+                span: Span::Exact(b"a"),
+                limit: 0,
+                keys_only: false,
+                count_only: false,
+            }],
+            policy.commands(),
+        )
+        .unwrap();
+        let delete = CommandBatch::encode(
+            &[Operation::DeleteRange {
+                span: Span::Exact(b"a"),
+                prev_kv: false,
+            }],
+            policy.commands(),
+        )
+        .unwrap();
+        let batch = |sequence| {
+            BatchId::new(
+                crate::PeerId(0),
+                crate::kv::RequestId {
+                    client: 1,
+                    sequence: 0,
+                },
+                sequence,
+            )
+        };
+        let prepare = |command: &CommandBatch, sequence| {
+            UnassignedOrigin::admit_with_pool(
+                policy,
+                &budget,
+                command.payload().share(),
+                Some(&pool),
+            )
+            .unwrap()
+            .bind(batch(sequence))
+        };
+        drop(owner.install_origin_decided(
+            Slot(0),
+            batch(0),
+            put.payload(),
+            policy.peer_descriptor(),
+            prepare(&put, 0),
+        ));
+        let DeferredOrigin::Applied(work) = owner.install_origin_results(
+            Slot(1),
+            batch(1),
+            read.payload(),
+            policy.peer_descriptor(),
+            prepare(&read, 1),
+        ) else {
+            panic!("expected deferred read");
+        };
+        let mut expected = [0; 512];
+        let length = crate::v16_wire::encode_reply(&work.results[0], &mut expected).unwrap();
+        assert!(budget.used_bytes() > 0);
+        assert_eq!(
+            owner.install_decided(
+                Slot(2),
+                Some(batch(2)),
+                Some(delete.payload().share()),
+                policy.peer_descriptor(),
+            ),
+            NonOriginInstall::Applied(batch(2))
+        );
+        assert_eq!(owner.revision(), 3);
+        assert!(pool.reserve(32).is_none());
+        let OriginInstall::Applied { replies, .. } = work.encode() else {
+            panic!("expected encoded read");
+        };
+        assert_eq!(replies.frames().next().unwrap(), &expected[..length]);
+        // Encoded bytes are independent of the original value allocation.
+        assert!(pool.reserve(32).is_some());
+        assert!(budget.used_bytes() > 0);
+        drop(replies);
+        assert_eq!(budget.used_bytes(), 0);
+    }
+
+    #[test]
     fn non_origin_fatal_boundary_exits_process() {
         const CHILD: &str = "RABIA_CANONICAL_FATAL_TEST_CHILD";
         if std::env::var_os(CHILD).is_some() {
