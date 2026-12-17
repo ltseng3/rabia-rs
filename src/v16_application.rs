@@ -481,6 +481,7 @@ pub(crate) closed spec fn point_installation(
 }
 
 impl OrderedApplication {
+    #[allow(dead_code)] // Retain the independently verified full-witness reference installer.
     pub(crate) fn install_point_slot(
         &mut self,
         slot: u64,
@@ -504,6 +505,338 @@ impl OrderedApplication {
                 results: self.application.execute_point_batch(operations, keep_value),
             }),
         }
+    }
+}
+
+pub(crate) closed spec fn fast_point_installation(
+    before: &OrderedApplication,
+    after: &OrderedApplication,
+    slot: u64,
+    batch: Option<BatchId>,
+    operations: Seq<Operation<'_>>,
+    max_batch: usize,
+    keep_value: bool,
+    outcome: Result<PointInstalled, InstallError>,
+) -> bool {
+    &&& after.application.policy() == before.application.policy()
+    &&& match outcome {
+        Err(error) => after.model() == before.model()
+            && after.order.cursor() == before.order.cursor()
+            && after.order.seen() == before.order.seen()
+            && match error {
+                InstallError::BatchTooLarge => operations.len() > max_batch,
+                InstallError::Slot(SlotError::OutOfOrder) => operations.len() <= max_batch
+                    && (slot != before.order.cursor() || slot >= crate::application_slot::GLOBAL_LOG_LIMIT),
+                InstallError::Slot(SlotError::BatchKind) => operations.len() <= max_batch
+                    && slot == before.order.cursor() && slot < crate::application_slot::GLOBAL_LOG_LIMIT
+                    && batch.is_some() == (operations.len() == 0),
+            },
+        Ok(installed) => {
+            &&& slot == before.order.cursor()
+            &&& slot < crate::application_slot::GLOBAL_LOG_LIMIT
+            &&& after.order.cursor() as int == slot as int + 1
+            &&& operations.len() <= max_batch
+            &&& batch.is_none() == (operations.len() == 0)
+            &&& match (installed, batch) {
+                (PointInstalled::Empty, None) => after.model() == before.model()
+                    && after.order.seen() == before.order.seen(),
+                (PointInstalled::Replay, Some(id)) => after.model() == before.model()
+                    && before.order.seen().contains(id.replay_key())
+                    && after.order.seen() == before.order.seen(),
+                (PointInstalled::Applied { batch: applied, results }, Some(id)) => {
+                    &&& applied == id
+                    &&& !before.order.seen().contains(id.replay_key())
+                    &&& after.order.seen() == before.order.seen().insert(id.replay_key())
+                    &&& results@.len() == operations.len()
+                    &&& exists|trace: Seq<Application>|
+                        #[trigger] fast_point_steps(operations, results@, trace, keep_value)
+                        && trace[0] == before.application && trace.last() == after.application
+                },
+                _ => false,
+            }
+        },
+    }
+}
+
+impl OrderedApplication {
+    pub(crate) fn install_fast_point_slot(
+        &mut self,
+        slot: u64,
+        batch: Option<BatchId>,
+        operations: &[Operation<'_>],
+        max_batch: usize,
+        keep_value: bool,
+    ) -> (out: Result<PointInstalled, InstallError>)
+        ensures fast_point_installation(old(self), final(self), slot, batch, operations@,
+            max_batch, keep_value, out),
+    {
+        if max_batch < operations.len() {
+            return Err(InstallError::BatchTooLarge);
+        }
+        match self.order.install(slot, batch, operations.is_empty()) {
+            Err(error) => Err(InstallError::Slot(error)),
+            Ok(Install::Empty) => { Ok(PointInstalled::Empty) },
+            Ok(Install::Replay) => Ok(PointInstalled::Replay),
+            Ok(Install::Execute(batch)) => Ok(PointInstalled::Applied {
+                batch,
+                results: self.application.execute_fast_point_batch(operations, keep_value),
+            }),
+        }
+    }
+}
+
+// A logical view has no dependency on allocation identity or Vec
+// representability. This is an additional contract; the full installer
+// and the original compact installer retain their existing theorems.
+spec fn payload_bytes(value: Option<SharedPayload>) -> Option<Seq<u8>> {
+    match value {
+        Some(value) => Some(value.view()),
+        None => None,
+    }
+}
+
+spec fn compact_view(result: Result<PointResult, Error>)
+    -> Result<(Option<Seq<u8>>, nat, nat), Error>
+{
+    match result {
+        Ok(result) => Ok((payload_bytes(result.value),
+            result.change_count as nat, result.entry_count as nat)),
+        Err(error) => Err(error),
+    }
+}
+
+spec fn full_point_view(full: Result<Applied, Error>, keep_value: bool)
+    -> Result<(Option<Seq<u8>>, nat, nat), Error>
+{
+    match full {
+        Ok(applied) => Ok((if keep_value { payload_bytes(point_value(applied.response)) } else { None },
+            applied.changes@.len(), point_entries(applied.response))),
+        Err(error) => Err(error),
+    }
+}
+
+// Only the serving adapter's exact, one-result, full-value read shape
+// is specialized. All other shapes still use the original full relation.
+spec fn exact_point_view(before: &Application, key: Seq<u8>, keep_value: bool)
+    -> Result<(Option<Seq<u8>>, nat, nat), Error>
+{
+    let state = before.model();
+    if key.len() == 0 {
+        Err(Error::InvalidSpan)
+    } else if !state.entries.contains_key(key) {
+        Ok((None, 0nat, 0nat))
+    } else if before.limits.scan_entries == 0 {
+        Err(Error::ScanLimit)
+    } else if key.len() + state.entries[key].value.len() + 24 > before.limits.response_bytes {
+        Err(Error::ResponseLimit)
+    } else {
+        Ok((if keep_value { Some(state.entries[key].value) } else { None }, 0nat, 1nat))
+    }
+}
+
+// The full Range theorem is relational. Establish agreement at the byte
+// level (not Arc identity), including the deterministic errors for this shape.
+proof fn exact_point_agrees_with_full(before: &Application, key: &[u8], keep_value: bool,
+    full: Result<Applied, Error>)
+    requires key@.len() > 0,
+        application_step(before, before, &Operation::Range {
+            span: Span::Exact(key), limit: 1, keys_only: false, count_only: false,
+        }, full),
+    ensures full_point_view(full, keep_value) == exact_point_view(before, key@, keep_value),
+{
+    let span = Span::Exact(key);
+    let state = before.model();
+    model_matches(state, before.entries@, span.model());
+    let matches = crate::v16_application_model::matching(state, span.model());
+    let present = before.entries@.contains_key(key@);
+    if present {
+        assert(matches =~= set![key@]);
+        assert(matches.len() == 1);
+    } else {
+        assert(matches =~= Set::<Seq<u8>>::empty());
+        assert(matches.len() == 0);
+    }
+    match full {
+        Ok(applied) => {
+            let Response::Range { entries, count, more } = applied.response else { assert(false); return; };
+            assert(range_success(before, &span, 1, false, false, applied));
+            assert(count == if present { 1 } else { 0 });
+            assert(entries@.len() == count);
+            if present {
+                let keys = response_keys(entries@);
+                assert(matches.contains(keys[0]));
+                assert(keys[0] == key@);
+                assert(entries@[0].key_view() == key@);
+                assert(projected_entry(entries@[0], (key@, before.entries@[key@]), false));
+                assert(entries@[0].logical().value == state.entries[key@].value);
+                assert(entries@[0].value.is_some());
+                assert(entries@.drop_last() =~= Seq::<Entry>::empty());
+                assert(entries@.last() == entries@[0]);
+                reveal_with_fuel(entry_bytes, 2);
+            }
+        },
+        Err(error) => {
+            assert(before.range_error(&span, 1, false, false, error));
+            if error == Error::ResponseLimit {
+                let (pairs, i) = choose|pairs: Seq<(Seq<u8>, Stored)>, i: int|
+                    scan_is_model(before, &span, pairs) && 0 <= i < pairs.len()
+                    && i < before.limits.scan_entries && i < 1
+                    && scanned_bytes(pairs.take(i + 1), false) > before.limits.response_bytes;
+                assert(i == 0);
+                assert(scan_keys(pairs).to_set().contains(pairs[0].0)) by {
+                    assert(scan_keys(pairs)[0] == pairs[0].0);
+                    scan_keys(pairs).to_set_ensures();
+                }
+                assert(present);
+                assert(pairs[0].0 == key@);
+                assert(pairs[0].1 == before.entries@[key@]);
+                scanned_bytes_step(pairs, i, false);
+                assert(pairs.take(i) =~= Seq::<(Seq<u8>, Stored)>::empty());
+                reveal_with_fuel(scanned_bytes, 2);
+            }
+        },
+    }
+}
+
+spec fn fast_point_step(before: &Application, after: &Application, operation: &Operation<'_>,
+    result: Result<PointResult, Error>, keep_value: bool) -> bool
+{
+    &&& before.policy() == after.policy()
+    &&& match operation {
+        Operation::Range { span: Span::Exact(key), limit: 1, keys_only: false, count_only: false }
+            if key@.len() > 0 => before.model() == after.model()
+                && compact_view(result) == exact_point_view(before, key@, keep_value)
+                && forall|full: Result<Applied, Error>|
+                    #[trigger] application_step(before, after, operation, full) ==>
+                    full_point_view(full, keep_value) == compact_view(result),
+        _ => exists|full: Result<Applied, Error>|
+            #[trigger] application_step(before, after, operation, full)
+                && point_projection(full, result, keep_value),
+    }
+}
+
+spec fn fast_point_steps(operations: Seq<Operation<'_>>, results: Seq<Result<PointResult, Error>>,
+    trace: Seq<Application>, keep_value: bool) -> bool
+{
+    &&& results.len() == operations.len()
+    &&& trace.len() == operations.len() + 1
+    &&& forall|i: int| 0 <= i < operations.len() ==>
+        #[trigger] fast_point_step(&trace[i], &trace[i + 1], &operations[i], results[i], keep_value)
+}
+
+impl Application {
+    fn exact_point_read(&self, key: &[u8], keep_value: bool)
+        -> (out: Result<PointResult, Error>)
+        ensures compact_view(out) == exact_point_view(self, key@, keep_value),
+    {
+        if key.is_empty() { return Err(Error::InvalidSpan); }
+        let Some((_, stored)) = self.entries.get(key) else {
+            return Ok(PointResult { value: None, change_count: 0, entry_count: 0 });
+        };
+        if self.limits.scan_entries == 0 { return Err(Error::ScanLimit); }
+        charge_entry(0, key.len(), stored.value.as_slice().len(), self.limits.response_bytes)
+            .ok_or(Error::ResponseLimit)?;
+        let value = if keep_value { Some(stored.value.share()) } else { None };
+        Ok(PointResult { value, change_count: 0, entry_count: 1 })
+    }
+
+    fn execute_fast_point(&mut self, operation: &Operation<'_>, keep_value: bool,
+        scratch: Vec<Change>) -> (out: (Result<PointResult, Error>, Vec<Change>))
+        requires scratch@.len() == 0,
+        ensures out.1@.len() == 0,
+            fast_point_step(old(self), final(self), operation, out.0, keep_value),
+    {
+        match operation {
+            Operation::Range { span: Span::Exact(key), limit: 1, keys_only: false, count_only: false }
+                if !key.is_empty() => {
+                let result = self.exact_point_read(key, keep_value);
+                proof {
+                    assert forall|full: Result<Applied, Error>|
+                        #[trigger] application_step(old(self), self, operation, full) implies
+                        full_point_view(full, keep_value) == compact_view(result) by {
+                        assert(*operation == (Operation::Range {
+                            span: Span::Exact(*key), limit: 1, keys_only: false, count_only: false,
+                        }));
+                        assert(application_step(self, self, operation, full));
+                        exact_point_agrees_with_full(self, key, keep_value, full);
+                    };
+                }
+                (result, scratch)
+            },
+            Operation::Put { key, value, prev_kv } => {
+                let full = self.put_reusing_changes(key, value, *prev_kv, scratch, true);
+                let (result, scratch) = compact_point(full, keep_value);
+                proof {
+                    assert(application_step(old(self), self, operation, full));
+                    assert(exists|witness: Result<Applied, Error>|
+                        #[trigger] application_step(old(self), self, operation, witness)
+                        && point_projection(witness, result, keep_value));
+                }
+                (result, scratch)
+            },
+            _ => {
+                let full = self.execute(operation);
+                let (result, _) = compact_point(full, keep_value);
+                proof {
+                    assert(exists|witness: Result<Applied, Error>|
+                        #[trigger] application_step(old(self), self, operation, witness)
+                        && point_projection(witness, result, keep_value));
+                }
+                (result, scratch)
+            },
+        }
+    }
+
+    fn execute_fast_point_batch(&mut self, operations: &[Operation<'_>], keep_value: bool)
+        -> (out: Vec<Result<PointResult, Error>>)
+        ensures out@.len() == operations@.len(),
+            final(self).policy() == old(self).policy(),
+            exists|trace: Seq<Application>|
+                #[trigger] fast_point_steps(operations@, out@, trace, keep_value)
+                && trace[0] == *old(self) && trace.last() == *final(self),
+    {
+        let mut results = Vec::with_capacity(operations.len());
+        let mut scratch: Vec<Change> = Vec::new();
+        let mut index = 0;
+        let ghost initial = *self;
+        let ghost mut trace = seq![initial];
+        while index < operations.len()
+            invariant index <= operations.len(), results@.len() == index,
+                scratch@.len() == 0, self.policy() == initial.policy(),
+                trace[0] == initial, trace.last() == *self,
+                fast_point_steps(operations@.take(index as int), results@, trace, keep_value),
+            decreases operations.len() - index,
+        {
+            let ghost past = trace;
+            let ghost prior_results = results@;
+            let (compact, returned) = self.execute_fast_point(&operations[index], keep_value, scratch);
+            scratch = returned;
+            results.push(compact);
+            proof {
+                trace = past.push(*self);
+                let next_ops = operations@.take(index as int + 1);
+                let prior_ops = operations@.take(index as int);
+                assert forall|j: int| 0 <= j <= index implies
+                    #[trigger] fast_point_step(&trace[j], &trace[j + 1], &next_ops[j], results@[j], keep_value) by {
+                    if j < index {
+                        assert(trace[j] == past[j] && trace[j + 1] == past[j + 1]);
+                        assert(next_ops[j] == prior_ops[j] && results@[j] == prior_results[j]);
+                    } else {
+                        assert(j == index && next_ops[j] == operations@[j] && results@[j] == compact);
+                        assert(trace[j] == past.last() && trace[j + 1] == *self);
+                    }
+                };
+                assert(fast_point_steps(next_ops, results@, trace, keep_value));
+            }
+            index += 1;
+        }
+        proof {
+            assert(operations@.take(index as int) =~= operations@);
+            assert(exists|history: Seq<Application>|
+                #[trigger] fast_point_steps(operations@, results@, history, keep_value)
+                && history[0] == initial && history.last() == *self);
+        }
+        results
     }
 }
 
