@@ -5883,3 +5883,25 @@ a proof that concurrent last-owner destruction has completed.
 The application Vec capacity contract and key/index/history
 allocation enforcement remain open. No new trusted assumption
 or claimed formal heap theorem. Exact Rust and proof CI required.
+
+### V16b.5 seeded distributed model qualification (candidate)
+
+Add a fresh-cluster real TCP differential scenario to the existing private
+fixture. An independent Python dictionary tracks revision, value, create/mod
+revision and version across randomized 1--8 operation groups, rotating origin
+replicas, exact/broad reads and deletes, limits, count-only, keys-only, previous
+images and empty/binary values. Compare every full reply byte-for-byte; then
+read the entire bounded keyspace through every origin. CI uses seed 20261217,
+48 groups, three replicas, four lanes, an independent 1 MiB value pool and
+eight dedicated encoder slots. The workflow now triggers on changes to the
+canonical smoke driver too.
+
+The oracle is independent of the executable state transitions, uses the
+existing explicit wire helpers, and never retries ambiguous submissions.
+Final reads are ordered operations rather than local-state inspections.
+This exercises sequential groups, not a concurrent history checker, crash
+recovery proof, full policy-limit testing or production API conformance.
+The existing deterministic pressure, malformed input and cancellation
+scenarios are retained. Test-only change; no hot-path overhead. Exact
+candidate Rust CI required. Locally repeat with other seeds using
+`python3 checks/canonical_tcp_smoke.py --replicas 3 --lanes 4 --value-pool-mib 1 --encoder-slots 8 --model-rounds 256 --model-seed 42`.

@@ -6,6 +6,7 @@ on:
       - 'tests/**'
       - 'Cargo.*'
       - 'checks/tcp_smoke.py'
+      - 'checks/canonical_tcp_smoke.py'
       - 'checks/binary_smoke.py'
       - 'checks/v16_application_model.py'
       - 'checks/v16_etcd_oracle.py'

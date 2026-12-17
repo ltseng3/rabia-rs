@@ -8,6 +8,7 @@ Never retries an ambiguous submission; no throughput or liveness proof.
 import argparse
 import json
 import os
+import random
 from pathlib import Path
 import secrets
 import socket
@@ -212,6 +213,89 @@ def scenario(addresses, pressure=True, crash=None):
                       "pressure": pressure}), flush=True)
 
 
+def model_scenario(addresses, rounds, seed):
+    """Sequential groups over rotating origins; compare exact reply bytes.
+
+    Small bounded keyspace deliberately avoids negotiated scan/change limits.
+    Keep expected state independently of the server. No ambiguous retries.
+    """
+    rng = random.Random(seed)
+    keys = [bytes([prefix, suffix]) for prefix in (0, 97, 255)
+            for suffix in range(5)]
+    state = {}
+    revision = 1
+    confirmed = 0
+
+    def selected(key, broad):
+        return sorted(k for k in state if k >= key) if broad else (
+            [key] if key in state else [])
+
+    def image(key, keys_only=False):
+        value, create, mod, version = state[key]
+        return entry(key, None if keys_only else value, create, mod, version)
+
+    def operation():
+        nonlocal revision
+        key = rng.choice(keys)
+        kind = rng.randrange(5)
+        if kind < 2:
+            value = bytes(rng.randrange(256) for _ in range(rng.randrange(33)))
+            previous = bool(rng.randrange(2))
+            old = image(key) if previous and key in state else None
+            revision += 1
+            if key in state:
+                _, create, _, version = state[key]
+                state[key] = (value, create, revision, version + 1)
+            else:
+                state[key] = (value, revision, revision, 1)
+            return put(key, value, previous), put_reply(revision, old)
+        broad = bool(rng.randrange(2))
+        matches = selected(key, broad)
+        if kind == 2:
+            previous = bool(rng.randrange(2))
+            old = [image(k) for k in matches] if previous else []
+            if matches:
+                revision += 1
+                for k in matches:
+                    del state[k]
+            return delete(key, broad, previous), delete_reply(revision, len(matches), old)
+        limit = rng.choice((0, 1, 2, 4))
+        keys_only = bool(rng.randrange(2))
+        count_only = kind == 4
+        page = matches[:limit] if limit else matches
+        if count_only:
+            items, more = [], False
+        else:
+            items = [image(k, keys_only) for k in page]
+            more = len(page) < len(matches)
+        return (read(key, broad, limit, keys_only, count_only),
+                read_reply(revision, len(matches), items, more))
+
+    for step in range(rounds):
+        ops, expected = zip(*(operation() for _ in range(rng.randrange(1, 9))))
+        origin = step % len(addresses)
+        try:
+            with connect(addresses[origin]) as sock:
+                check(sock, ops, expected)
+        except Exception as exc:
+            raise AssertionError(
+                f"model seed={seed}, step={step}, origin={origin}, "
+                f"command={command(ops).hex()}"
+            ) from exc
+        confirmed += len(expected)
+    # Independent final ordered read through every origin, including all
+    # metadata and values. These are not direct local-state probes.
+    expected = read_reply(revision, len(state), [image(k) for k in sorted(state)])
+    for addr in addresses:
+        with connect(addr) as sock:
+            check(sock, [read(b"\x00", broad=True)], [expected])
+        confirmed += 1
+    print(json.dumps({"result": "PASS", "scenario": "seeded-model",
+                      "seed": seed, "groups": rounds + len(addresses),
+                      "confirmed_frames": confirmed, "final_revision": revision,
+                      "final_keys": len(state), "replicas": len(addresses)}), flush=True)
+
+
 def test_binary(cargo):
     cmd = [cargo, "+1.99.1", "test", "--locked", "--release", "--lib",
            "--no-run", "--message-format=json"]
@@ -323,6 +407,8 @@ def local(args, out):
                 ("completed_ops", "late_ops", "busy_ops", "too_large_ops"))
             assert row["completed_ops"] == 4 * sum(row["group_histogram"])
             print(json.dumps({k: v for k, v in row.items() if k != "group_histogram"}), flush=True)
+        elif args.model_rounds:
+            model_scenario(addrs, args.model_rounds, args.model_seed)
         else:
             scenario(addrs, not args.skip_pressure,
                      (lambda i: stop(processes[i])) if args.crash_one else None)
@@ -356,12 +442,19 @@ def main():
     parser.add_argument("--native-load", action="store_true", help="CI native-client child scenario")
     parser.add_argument("--value-pool-mib", type=int, default=0,
                         help="opt-in local decoded backing domain")
+    parser.add_argument("--model-rounds", type=int, default=0,
+                        help="seeded sequential model groups on a fresh cluster")
+    parser.add_argument("--model-seed", type=int, default=20261217)
     parser.add_argument("--crash-one", action="store_true", help="local majority-mode test only")
     args = parser.parse_args()
     if not 0 <= args.encoder_slots <= 4096:
         parser.error("encoder slots outside bounded test range")
     if not 0 <= args.value_pool_mib <= 2048:
         parser.error("value pool outside bounded test range")
+    if not 0 <= args.model_rounds <= 4096:
+        parser.error("model rounds outside bounded test range")
+    if args.model_rounds and (args.native_load or args.crash_one or args.remote_config):
+        parser.error("model scenario requires a fresh local fixture without crash")
     if args.native_load and (args.crash_one or args.remote_config or args.replicas != 3):
         parser.error("native load smoke requires three local replicas without crash")
     if args.remote_config:

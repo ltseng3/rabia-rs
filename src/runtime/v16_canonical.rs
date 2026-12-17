@@ -543,6 +543,31 @@ mod tests {
         }
     }
 
+    #[test]
+    fn canonical_tcp_model_process_smoke() {
+        let driver =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("checks/canonical_tcp_smoke.py");
+        let status = std::process::Command::new("python3")
+            .arg(driver)
+            .args([
+                "--replicas",
+                "3",
+                "--lanes",
+                "4",
+                "--value-pool-mib",
+                "1",
+                "--encoder-slots",
+                "8",
+                "--model-rounds",
+                "48",
+                "--binary",
+            ])
+            .arg(std::env::current_exe().unwrap())
+            .status()
+            .unwrap();
+        assert!(status.success(), "canonical TCP seeded model smoke");
+    }
+
     // Execute the exact library implementation used by the native binary
     // in a child process against the same real TCP fixture used in CI.
     #[test]
