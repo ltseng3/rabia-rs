@@ -3298,6 +3298,7 @@ mod tests {
         // Alternate small and large representations, including empty and
         // exact threshold, and retain results across later overwrites.
         let sizes = [8, 9, 0, 4096, 1, 256, 4, 16, 7, 32, 8, 64, 0];
+        assert!(PointAction::put_bytes(&vec![0; 4097], 4096).is_none());
         for keep in [false, true] {
             let mut full = Application::new(limits);
             let mut direct = OrderedApplication::new(limits);
@@ -3352,7 +3353,9 @@ mod tests {
                 for (keys_only, count_only) in [(false, false), (true, false), (false, true)] {
                     assert_eq!(
                         full.range(&Span::From(&[0]), 1, keys_only, count_only),
-                        direct.application.range(&Span::From(&[0]), 1, keys_only, count_only)
+                        direct
+                            .application
+                            .range(&Span::From(&[0]), 1, keys_only, count_only)
                     );
                 }
                 assert_eq!(
@@ -3377,6 +3380,73 @@ mod tests {
                 assert_eq!(actual, expected);
             }
         }
+    }
+
+    #[test]
+    fn inline_value_mixed_keyspace_full_range_delete_and_limits() {
+        let limits = Limits {
+            scan_entries: 4,
+            delete_entries: 4,
+            response_bytes: 8192,
+            change_bytes: 16384,
+        };
+        let mut reference = Application::new(limits);
+        let mut direct = OrderedApplication::new(limits);
+        let values = [&[0, 255, 1][..], &[7; 9][..], &[][..], &[255; 8][..]];
+        let mut points = Vec::new();
+        for (index, bytes) in values.into_iter().enumerate() {
+            let key = (index as u32).to_be_bytes();
+            let value = SharedPayload::from_vec(bytes.to_vec(), 4096).unwrap();
+            reference.put(&key, &value, true).unwrap();
+            points.push(Some(OwnedPoint {
+                key: PointKey::Scalar(key),
+                action: PointAction::put_bytes(bytes, 4096).unwrap(),
+            }));
+        }
+        direct
+            .install_owned_point_slot(0, Some(batch(0, 1)), &mut points, &[], MAX_BATCH, false)
+            .unwrap();
+        assert_eq!(snapshot(&reference), snapshot(&direct.application));
+        let span = Span::From(&[0]);
+        for limit in [0, 1, 3, 4] {
+            for (keys_only, count_only) in [(false, false), (true, false), (false, true)] {
+                assert_eq!(
+                    reference.range(&span, limit, keys_only, count_only),
+                    direct.application.range(&span, limit, keys_only, count_only)
+                );
+            }
+        }
+        for limited in [
+            Limits {
+                scan_entries: 2,
+                delete_entries: 2,
+                ..limits
+            },
+            Limits {
+                response_bytes: 0,
+                change_bytes: 0,
+                ..limits
+            },
+        ] {
+            reference.limits = limited;
+            direct.application.limits = limited;
+            assert_eq!(
+                reference.range(&span, 0, false, false),
+                direct.application.range(&span, 0, false, false)
+            );
+            assert_eq!(
+                reference.delete_range(&span, true),
+                direct.application.delete_range(&span, true)
+            );
+            assert_eq!(snapshot(&reference), snapshot(&direct.application));
+        }
+        reference.limits = limits;
+        direct.application.limits = limits;
+        assert_eq!(
+            reference.delete_range(&span, true),
+            direct.application.delete_range(&span, true)
+        );
+        assert_eq!(snapshot(&reference), snapshot(&direct.application));
     }
 
     // Diagnostic-only layout analogs: capacity is the only varied field.
@@ -3455,7 +3525,8 @@ mod tests {
             response_bytes: 8192,
             change_bytes: 16384,
         };
-        for inline in [false, true] {
+        let reverse = parameter("RABIA_INLINE_DIAG_REVERSE", 0, 0, 1) != 0;
+        for inline in [reverse, !reverse] {
             let make_put = || {
                 if inline {
                     PointAction::put_bytes(&value, 4096).unwrap()

@@ -3240,9 +3240,20 @@ qualified or sustained throughput gain yet.
 Use an initial **8-byte** inline capacity, including lengths zero
 through eight (not just the benchmark's 8-byte shape). This is
 an engineering candidate, not an empirically established optimal
-threshold. Layout diagnostics compare actual types and analogs for
-8/16/32-byte capacities; cache effects and larger values need
-matched experiments. The representation is local to the verified
+threshold. The pinned Rust 1.99.1 x86-64 layout diagnostic on
+aec4b6655d8e4290a1dae8b15bebf1151a3cd9f2 (Rust run 49962519627)
+reported actual SharedPayload 8 B, InlineValue 9 B,
+StoredValue 16 B, Stored 40 B, descriptor cell 40 B,
+Entry 48 B, PointResult 24 B, Stored alignment 8 B.
+Comparable layout-only records: heap 32 B, 8-byte inline 40 B,
+16-byte inline 48 B, 32-byte inline 64 B (value enum sizes
+16/24/40 B respectively). The 8-byte choice adds 8 B per
+Stored compared to the old heap record (+25% record size,
+not +25% whole index memory); for 131072 keys that field
+difference is ~1 MiB before node/layout effects. It avoids
+the larger record costs of the other capacities, but does not
+prove optimal performance. Cache effects and larger values
+need matched experiments. The representation is local to the verified
 application file. No changes to global Payload/SharedPayload,
 retained-body pool, the six reviewed index functions/opaque
 iterator, protocol, policy, byte limits, application order,
@@ -3349,14 +3360,19 @@ RABIA_INLINE_DIAG_KEYS=64 RABIA_INLINE_DIAG_VALUE_BYTES=8 \
 RABIA_INLINE_DIAG_BLOCKS=1024 RABIA_INLINE_DIAG_WRITE_PCT=50 \
 cargo test --locked --release --lib inline_value_kernel_diagnostic -- --ignored --nocapture
 ```
-Repeat on dedicated cores, rotate revisions/runs, sizes
+Set RABIA_INLINE_DIAG_REVERSE=1 to run the inline arm first;
+repeat on dedicated cores, rotate revisions/runs, sizes
 0/1/4/7/8/9/16/32/64/256/4096 and keys 64/1024/16384/131072,
 write mix 0/50/100. Avoid 131072*4096 on insufficient-memory
 nodes (~512 MiB raw values plus metadata/backing overhead).
 Heap control inside the candidate still uses the new enum
 layout, so cross-revision runs are necessary to isolate cache
 and size effects. The layout analogs do not measure actual
-16/32-byte candidate performance. No timing-based CI threshold.
+16/32-byte candidate performance. The first 512-op CI smoke
+reported 110.32 ns/op heap vs 91.06 inline, much too short
+for performance attribution; no timing-based CI threshold.
+The final smoke uses 131072 operations per arm for 50/0/100%
+writes (one trial each on CI, still diagnostic only).
 
 After exact-revision CI is green, run C and D capacity suites
 unchanged; compare to 5d.1 on matched hardware with rotated

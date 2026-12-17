@@ -69,7 +69,9 @@ jobs:
       - name: Inline representation layout and kernel diagnostic smoke
         run: |
           cargo test --locked --release --lib inline_value_layout_diagnostic -- --nocapture
-          RABIA_INLINE_DIAG_BLOCKS=4 cargo test --locked --release --lib inline_value_kernel_diagnostic -- --ignored --nocapture
+          RABIA_INLINE_DIAG_BLOCKS=1024 cargo test --locked --release --lib inline_value_kernel_diagnostic -- --ignored --nocapture
+          RABIA_INLINE_DIAG_BLOCKS=1024 RABIA_INLINE_DIAG_WRITE_PCT=0 RABIA_INLINE_DIAG_REVERSE=1 cargo test --locked --release --lib inline_value_kernel_diagnostic -- --ignored --nocapture
+          RABIA_INLINE_DIAG_BLOCKS=1024 RABIA_INLINE_DIAG_WRITE_PCT=100 cargo test --locked --release --lib inline_value_kernel_diagnostic -- --ignored --nocapture
       - name: Exercise request index past observed growth points
         run: cargo test --locked --release --test kv request_index_across_observed_growth_points -- --ignored --nocapture
       - name: TCP process smoke test
