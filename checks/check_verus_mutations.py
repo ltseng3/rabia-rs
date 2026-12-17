@@ -269,7 +269,7 @@ CASES=[
     ("v16_discarded_install_loses_replay", "v16_application.rs",
      "Ok(Install::Replay) => Ok(Discarded::Replay),", "Ok(Install::Replay) => Ok(Discarded::Empty),"),
     ("v16_batch_field_induction_skips_step", "v16_application.rs",
-     "step_fields_bounded(&trace[index - 1], &trace[index], &operations[index - 1],\n            outcomes[index - 1], key_max, value_max);",
+     "step_fields_bounded(&trace[j], &trace[j + 1], &operations[j],\n            outcomes[j], key_max, value_max);",
      "assert(true);"),
     ("v16_install_executes_empty_slot", "v16_application.rs",
      "Ok(Install::Empty) => Ok(Installed::Empty),", "Ok(Install::Empty) => Ok(Installed::Replay),"),

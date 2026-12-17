@@ -4717,3 +4717,14 @@ future MVCC history/watch and retained command bodies remains open.
 Actual fixed/reusable workspace and creation-time reported capacity
 checks within verified application remain open. Do not activate
 canonical serving or mark the complete physical gate passed.
+
+Candidate 637c6dc7 passed both Rust test profiles and the etcd
+oracle at initial inspection, but the positive formal gate rejected
+the recursive field induction's application_step precondition.
+Run 50081542472, job 154403353626, artifact 17128859098.
+The trace relation quantifies over adjacent states at j and j+1;
+instantiate that exact trigger at j=index-1 before invoking
+step_fields_bounded and assert the matching bounded Put premise.
+No changed theorem premise or trust, and keep the induction mutant
+anchored to the actual call. Candidate still requires exact-source
+qualification and full mutation evidence.

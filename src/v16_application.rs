@@ -2507,9 +2507,14 @@ proof fn trace_fields_at(operations: Seq<Operation<'_>>, outcomes: Seq<Result<Ap
     decreases index,
 {
     if index > 0 {
-        trace_fields_at(operations, outcomes, trace, index - 1, key_max, value_max);
-        step_fields_bounded(&trace[index - 1], &trace[index], &operations[index - 1],
-            outcomes[index - 1], key_max, value_max);
+        let j = index - 1;
+        trace_fields_at(operations, outcomes, trace, j, key_max, value_max);
+        // Instantiate the trace's step trigger with exactly j and j+1.
+        assert(application_step(&trace[j], &trace[j + 1], &operations[j], outcomes[j]));
+        assert(put_fields_bounded(&operations[j], key_max, value_max));
+        assert(j + 1 == index);
+        step_fields_bounded(&trace[j], &trace[j + 1], &operations[j],
+            outcomes[j], key_max, value_max);
     }
 }
 
