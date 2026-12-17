@@ -14,9 +14,11 @@
 //! vector/backing capacities. This is explicit accounting, not a heap theorem.
 
 use crate::batch::BatchId;
-use crate::v16_application::{Applied, Change, Entry, Error, InstallError, Installed, Limits};
-use crate::v16_application::{Operation, OrderedApplication, ReplyForm, ReplyShape, Response, logical_reply_bound, reply_form};
 use crate::payload::SharedPayload;
+use crate::v16_application::{Applied, Change, Entry, Error, InstallError, Installed, Limits};
+use crate::v16_application::{
+    Operation, OrderedApplication, ReplyForm, ReplyShape, Response, logical_reply_bound, reply_form,
+};
 use crate::v16_policy::Policy;
 use crate::v16_wire::{CommandBatch, WireError};
 use crate::{MAX_BATCH, Slot};
@@ -214,7 +216,11 @@ pub struct PositionCharge {
 // result. Completion checks it; we do not assert a portable allocator or
 // growth-factor theorem. The transient allocation proof is a later gate.
 fn item_capacity(count: usize) -> Option<usize> {
-    if count == 0 { Some(0) } else { count.max(4).checked_mul(2) }
+    if count == 0 {
+        Some(0)
+    } else {
+        count.max(4).checked_mul(2)
+    }
 }
 
 impl PositionCharge {
@@ -234,7 +240,9 @@ impl PositionCharge {
         let response_bytes = logical.response_bytes;
         let change_bytes = logical.change_bytes;
         let frame_bytes = logical.frame_bytes;
-        let response_capacity = if shape.fixed == 18 { 0 } else {
+        let response_capacity = if shape.fixed == 18 {
+            0
+        } else {
             item_capacity(shape.responses)?
         };
         let change_capacity = item_capacity(shape.changes)?;
@@ -243,10 +251,12 @@ impl PositionCharge {
         // Charge backing separately from logical images. Two machine words
         // per Arc header plus Payload and fixed key/value owner records are
         // accounting units, not a guarantee of allocator overhead.
-        let owner_bytes = size_of::<crate::payload::Payload>()
-            .checked_add(4 * size_of::<usize>())?;
+        let owner_bytes =
+            size_of::<crate::payload::Payload>().checked_add(4 * size_of::<usize>())?;
         let backing_per_image = backing.checked_add(owner_bytes)?;
-        let backing_bytes = shape.responses.checked_add(shape.images)?
+        let backing_bytes = shape
+            .responses
+            .checked_add(shape.images)?
             .checked_mul(backing_per_image)?;
         // Delete preflight stages full images. Range has an output Vec;
         // count one additional item buffer for growth/handoff. Also charge
@@ -271,20 +281,39 @@ impl PositionCharge {
             .checked_add(size_of::<Result<Applied, Error>>())?
             .checked_add(response_capacity.checked_mul(size_of::<Entry>())?)?
             .checked_add(change_capacity.checked_mul(size_of::<Change>())?)?
-            .checked_add(response_bytes)?.checked_add(change_bytes)?
-            .checked_add(backing_bytes)?.checked_add(scratch_bytes)?
+            .checked_add(response_bytes)?
+            .checked_add(change_bytes)?
+            .checked_add(backing_bytes)?
+            .checked_add(scratch_bytes)?
             .checked_add(frame_bytes)?;
-        Some(Self { shape, key_bytes: fields.key_bytes, value_bytes: fields.value_bytes,
-            response_bytes, change_bytes, frame_bytes, backing_bytes, scratch_bytes,
-            response_capacity, change_capacity, total })
+        Some(Self {
+            shape,
+            key_bytes: fields.key_bytes,
+            value_bytes: fields.value_bytes,
+            response_bytes,
+            change_bytes,
+            frame_bytes,
+            backing_bytes,
+            scratch_bytes,
+            response_capacity,
+            change_capacity,
+            total,
+        })
     }
 
     fn entry_bytes(&self, entry: &Entry) -> Option<usize> {
-        if entry.key.len() > self.key_bytes || entry.value.as_ref().is_some_and(|v|
-            v.as_slice().len() > self.value_bytes || v.capacity() > self.value_bytes) {
+        if entry.key.len() > self.key_bytes
+            || entry.value.as_ref().is_some_and(|v| {
+                v.as_slice().len() > self.value_bytes || v.capacity() > self.value_bytes
+            })
+        {
             return None;
         }
-        entry.key.len().checked_add(entry.value.as_ref().map_or(0, |v| v.as_slice().len()))?.checked_add(24)
+        entry
+            .key
+            .len()
+            .checked_add(entry.value.as_ref().map_or(0, |v| v.as_slice().len()))?
+            .checked_add(24)
     }
 
     fn entries_bytes<'a>(&self, mut entries: impl Iterator<Item = &'a Entry>) -> Option<usize> {
@@ -294,31 +323,52 @@ impl PositionCharge {
     // Guard the bridge, not a deterministic application error. The full
     // result and credit are returned to the caller on failure.
     fn accepts(&self, result: &Result<Applied, Error>) -> bool {
-        let Ok(applied) = result else { return true; };
-        if applied.changes.len() > self.shape.changes || applied.changes.capacity() > self.change_capacity {
+        let Ok(applied) = result else {
+            return true;
+        };
+        if applied.changes.len() > self.shape.changes
+            || applied.changes.capacity() > self.change_capacity
+        {
             return false;
         }
         let (responses, capacity, response_bytes) = match &applied.response {
             Response::Range { entries, .. } if self.shape.fixed == 30 => {
-                if entries.iter().any(|e| e.value.is_none() != self.shape.keys_only) {
+                if entries
+                    .iter()
+                    .any(|e| e.value.is_none() != self.shape.keys_only)
+                {
                     return false;
                 }
-                (entries.len(), entries.capacity(), self.entries_bytes(entries.iter()))
+                (
+                    entries.len(),
+                    entries.capacity(),
+                    self.entries_bytes(entries.iter()),
+                )
             }
-            Response::Put { previous } if self.shape.fixed == 18 => {
-                (usize::from(previous.is_some()), 0, self.entries_bytes(previous.iter()))
-            }
-            Response::DeleteRange { previous, .. } if self.shape.fixed == 29 => {
-                (previous.len(), previous.capacity(), self.entries_bytes(previous.iter()))
-            }
+            Response::Put { previous } if self.shape.fixed == 18 => (
+                usize::from(previous.is_some()),
+                0,
+                self.entries_bytes(previous.iter()),
+            ),
+            Response::DeleteRange { previous, .. } if self.shape.fixed == 29 => (
+                previous.len(),
+                previous.capacity(),
+                self.entries_bytes(previous.iter()),
+            ),
             _ => return false,
         };
-        let images = applied.changes.iter().flat_map(|c| c.before.iter().chain(c.after.iter()));
+        let images = applied
+            .changes
+            .iter()
+            .flat_map(|c| c.before.iter().chain(c.after.iter()));
         let image_count = images.clone().count();
-        responses <= self.shape.responses && capacity <= self.response_capacity
+        responses <= self.shape.responses
+            && capacity <= self.response_capacity
             && response_bytes.is_some_and(|n| n <= self.response_bytes)
             && image_count <= self.shape.images
-            && self.entries_bytes(images).is_some_and(|n| n <= self.change_bytes)
+            && self
+                .entries_bytes(images)
+                .is_some_and(|n| n <= self.change_bytes)
             && crate::v16_wire::encoded_reply_len(result).is_ok_and(|n| n <= self.frame_bytes)
     }
 }
@@ -326,35 +376,57 @@ impl PositionCharge {
 /// Calculate all charges before acquiring one group permit. The decoded
 /// command is validated again against the negotiated policy, including total
 /// and field lengths. No map, revision or current hit/miss is consulted.
-pub fn command_position_charges(policy: Policy, command: &CommandBatch) -> Result<Vec<PositionCharge>, ReserveError> {
+pub fn command_position_charges(
+    policy: Policy,
+    command: &CommandBatch,
+) -> Result<Vec<PositionCharge>, ReserveError> {
     if !policy.is_canonical() {
         return Err(ReserveError::InvalidCommand);
     }
-    let count = policy.validate_binary(command.payload().as_slice()).map_err(|_| ReserveError::InvalidCommand)?;
+    let count = policy
+        .validate_binary(command.payload().as_slice())
+        .map_err(|_| ReserveError::InvalidCommand)?;
     if command.operations().len() != count {
         return Err(ReserveError::InvalidCommand);
     }
-    command.operations().map(|op| {
-        if let Operation::Put { value, .. } = &op
-            && value.capacity() > policy.commands().value_bytes
-        {
-            return Err(ReserveError::TooLarge);
-        }
-        PositionCharge::new(policy, reply_form(&op)).ok_or(ReserveError::TooLarge)
-    }).collect()
+    command
+        .operations()
+        .map(|op| {
+            if let Operation::Put { value, .. } = &op
+                && value.capacity() > policy.commands().value_bytes
+            {
+                return Err(ReserveError::TooLarge);
+            }
+            PositionCharge::new(policy, reply_form(&op)).ok_or(ReserveError::TooLarge)
+        })
+        .collect()
 }
 
 impl ReplyBudget {
-    fn reserve_charges(&self, charges: Vec<PositionCharge>) -> Result<Vec<UnboundReplyPosition>, ReserveError> {
-        let total = charges.iter().try_fold(0usize, |n, c| n.checked_add(c.total))
+    fn reserve_charges(
+        &self,
+        charges: Vec<PositionCharge>,
+    ) -> Result<Vec<UnboundReplyPosition>, ReserveError> {
+        let total = charges
+            .iter()
+            .try_fold(0usize, |n, c| n.checked_add(c.total))
             .filter(|&n| n <= self.capacity)
-            .and_then(|n| u32::try_from(n).ok()).ok_or(ReserveError::TooLarge)?;
-        let permit = Arc::clone(&self.permits).try_acquire_many_owned(total)
+            .and_then(|n| u32::try_from(n).ok())
+            .ok_or(ReserveError::TooLarge)?;
+        let permit = Arc::clone(&self.permits)
+            .try_acquire_many_owned(total)
             .map_err(|_| ReserveError::Busy)?;
-        let credit = ReplyCredit { _permit: Arc::new(permit) };
-        Ok(charges.into_iter().map(|charge| UnboundReplyPosition {
-            credit: credit.clone(), transport_bytes: charge.frame_bytes, charge: Some(charge),
-        }).collect())
+        let credit = ReplyCredit {
+            _permit: Arc::new(permit),
+        };
+        Ok(charges
+            .into_iter()
+            .map(|charge| UnboundReplyPosition {
+                credit: credit.clone(),
+                transport_bytes: charge.frame_bytes,
+                charge: Some(charge),
+            })
+            .collect())
     }
 }
 
@@ -390,18 +462,23 @@ impl ReplyBudget {
     /// Reserve from the complete validated raw body BEFORE materializing
     /// independent Put values. The ingress body itself is caller-owned and
     /// must already have its separate retained-body credit.
-    pub fn try_admit_command(&self, policy: Policy, body: SharedPayload)
-        -> Result<AdmittedCommand, ReserveError>
-    {
+    pub fn try_admit_command(
+        &self,
+        policy: Policy,
+        body: SharedPayload,
+    ) -> Result<AdmittedCommand, ReserveError> {
         if !policy.is_canonical() {
             return Err(ReserveError::InvalidCommand);
         }
         let forms = crate::v16_wire::command_reply_forms(body.as_slice(), policy.commands())
             .map_err(|_| ReserveError::InvalidCommand)?;
-        let charges = forms.iter().map(|form| PositionCharge::new(policy, *form).ok_or(ReserveError::TooLarge))
+        let charges = forms
+            .iter()
+            .map(|form| PositionCharge::new(policy, *form).ok_or(ReserveError::TooLarge))
             .collect::<Result<Vec<_>, _>>()?;
         let positions = self.reserve_charges(charges)?;
-        let command = CommandBatch::decode(body, policy.commands()).map_err(|_| ReserveError::InvalidCommand)?;
+        let command = CommandBatch::decode(body, policy.commands())
+            .map_err(|_| ReserveError::InvalidCommand)?;
         if command.operations().len() != forms.len() {
             return Err(ReserveError::InvalidCommand);
         }
@@ -419,7 +496,10 @@ impl ReplyBudget {
         // independently of the lifetime of its pending/output positions.
         let credit = positions[0].credit.clone();
         Ok(AdmittedCommand {
-            command: BudgetedCommand { command, _credit: credit },
+            command: BudgetedCommand {
+                command,
+                _credit: credit,
+            },
             positions,
         })
     }
@@ -448,7 +528,11 @@ impl ReservedReplyPosition {
     ) -> Result<PositionedReply, Box<PositionMismatch>> {
         let reason = if (self.batch, self.offset) != (batch, offset) {
             Some(PositionFailure::Identity)
-        } else if self.pending.charge.is_some_and(|charge| !charge.accepts(&result)) {
+        } else if self
+            .pending
+            .charge
+            .is_some_and(|charge| !charge.accepts(&result))
+        {
             Some(PositionFailure::ResourceBound)
         } else {
             None
@@ -547,16 +631,23 @@ impl BudgetedReply {
     }
 }
 
-fn encode_exact(result: &Result<Applied, Error>, bound: usize)
-    -> Result<(Box<[u8]>, usize), EncodeError<WireError>>
-{
+fn encode_exact(
+    result: &Result<Applied, Error>,
+    bound: usize,
+) -> Result<(Box<[u8]>, usize), EncodeError<WireError>> {
     let expected = crate::v16_wire::encoded_reply_len(result).map_err(EncodeError::Encoder)?;
     if expected > bound {
-        return Err(EncodeError::LengthExceedsBound { reported: expected, bound });
+        return Err(EncodeError::LengthExceedsBound {
+            reported: expected,
+            bound,
+        });
     }
     let (buffer, len) = encode_fixed(expected, |out| crate::v16_wire::encode_reply(result, out))?;
     if len != expected {
-        return Err(EncodeError::LengthMismatch { reported: len, expected });
+        return Err(EncodeError::LengthMismatch {
+            reported: len,
+            expected,
+        });
     }
     Ok((buffer, len))
 }
@@ -671,21 +762,81 @@ mod tests {
                 key_bytes: 64,
                 value_bytes: 4096,
             },
-        ).unwrap();
+        )
+        .unwrap();
         for (name, form) in [
-            ("count-only", ReplyForm::Range { exact: false, limit: 0, keys_only: false, count_only: true }),
-            ("exact", ReplyForm::Range { exact: true, limit: 0, keys_only: false, count_only: false }),
-            ("range-limit-4", ReplyForm::Range { exact: false, limit: 4, keys_only: false, count_only: false }),
-            ("range-all", ReplyForm::Range { exact: false, limit: 0, keys_only: false, count_only: false }),
-            ("keys-only", ReplyForm::Range { exact: false, limit: 0, keys_only: true, count_only: false }),
+            (
+                "count-only",
+                ReplyForm::Range {
+                    exact: false,
+                    limit: 0,
+                    keys_only: false,
+                    count_only: true,
+                },
+            ),
+            (
+                "exact",
+                ReplyForm::Range {
+                    exact: true,
+                    limit: 0,
+                    keys_only: false,
+                    count_only: false,
+                },
+            ),
+            (
+                "range-limit-4",
+                ReplyForm::Range {
+                    exact: false,
+                    limit: 4,
+                    keys_only: false,
+                    count_only: false,
+                },
+            ),
+            (
+                "range-all",
+                ReplyForm::Range {
+                    exact: false,
+                    limit: 0,
+                    keys_only: false,
+                    count_only: false,
+                },
+            ),
+            (
+                "keys-only",
+                ReplyForm::Range {
+                    exact: false,
+                    limit: 0,
+                    keys_only: true,
+                    count_only: false,
+                },
+            ),
             ("put-no-prev", ReplyForm::Put { prev_kv: false }),
             ("put-prev", ReplyForm::Put { prev_kv: true }),
-            ("delete-exact", ReplyForm::DeleteRange { exact: true, prev_kv: false }),
-            ("delete-all-prev", ReplyForm::DeleteRange { exact: false, prev_kv: true }),
+            (
+                "delete-exact",
+                ReplyForm::DeleteRange {
+                    exact: true,
+                    prev_kv: false,
+                },
+            ),
+            (
+                "delete-all-prev",
+                ReplyForm::DeleteRange {
+                    exact: false,
+                    prev_kv: true,
+                },
+            ),
         ] {
             let c = PositionCharge::new(policy, form).unwrap();
-            println!("v16_position_charge shape={name} response={} changes={} backing={} scratch={} frame={} total={}",
-                c.response_bytes, c.change_bytes, c.backing_bytes, c.scratch_bytes, c.frame_bytes, c.total);
+            println!(
+                "v16_position_charge shape={name} response={} changes={} backing={} scratch={} frame={} total={}",
+                c.response_bytes,
+                c.change_bytes,
+                c.backing_bytes,
+                c.scratch_bytes,
+                c.frame_bytes,
+                c.total
+            );
             assert!(c.total >= c.frame_bytes);
         }
     }
@@ -695,13 +846,42 @@ mod tests {
         let policy = canonical_policy();
         let value = SharedPayload::from_vec(vec![0, 255, 1], 3).unwrap();
         let ops = [
-            Operation::Range { span: Span::From(b"a"), limit: 0, keys_only: false, count_only: true },
-            Operation::Range { span: Span::Exact(b"a"), limit: 0, keys_only: false, count_only: false },
-            Operation::Range { span: Span::From(b"a"), limit: 0, keys_only: false, count_only: false },
-            Operation::Put { key: b"a", value: &value, prev_kv: false },
-            Operation::Put { key: b"a", value: &value, prev_kv: true },
-            Operation::DeleteRange { span: Span::From(b"a"), prev_kv: false },
-            Operation::DeleteRange { span: Span::From(b"a"), prev_kv: true },
+            Operation::Range {
+                span: Span::From(b"a"),
+                limit: 0,
+                keys_only: false,
+                count_only: true,
+            },
+            Operation::Range {
+                span: Span::Exact(b"a"),
+                limit: 0,
+                keys_only: false,
+                count_only: false,
+            },
+            Operation::Range {
+                span: Span::From(b"a"),
+                limit: 0,
+                keys_only: false,
+                count_only: false,
+            },
+            Operation::Put {
+                key: b"a",
+                value: &value,
+                prev_kv: false,
+            },
+            Operation::Put {
+                key: b"a",
+                value: &value,
+                prev_kv: true,
+            },
+            Operation::DeleteRange {
+                span: Span::From(b"a"),
+                prev_kv: false,
+            },
+            Operation::DeleteRange {
+                span: Span::From(b"a"),
+                prev_kv: true,
+            },
         ];
         let command = CommandBatch::encode(&ops, policy.commands()).unwrap();
         let charges = command_position_charges(policy, &command).unwrap();
@@ -715,21 +895,39 @@ mod tests {
         assert!(charges[5].total_bytes() < charges[6].total_bytes());
         let total = charges.iter().map(PositionCharge::total_bytes).sum();
         assert!(matches!(
-            ReplyBudget::new(total - 1).unwrap().try_admit_command(policy, command.payload().share()),
+            ReplyBudget::new(total - 1)
+                .unwrap()
+                .try_admit_command(policy, command.payload().share()),
             Err(ReserveError::TooLarge)
         ));
         let budget = ReplyBudget::new(total).unwrap();
-        let (admitted, positions) = budget.try_admit_command(policy, command.payload().share()).ok().unwrap().into_parts();
+        let (admitted, positions) = budget
+            .try_admit_command(policy, command.payload().share())
+            .ok()
+            .unwrap()
+            .into_parts();
         assert!(admitted.command().payload().exact_eq(command.payload()));
-        assert!(matches!(budget.try_admit_command(policy, command.payload().share()), Err(ReserveError::Busy)));
+        assert!(matches!(
+            budget.try_admit_command(policy, command.payload().share()),
+            Err(ReserveError::Busy)
+        ));
         // Admission was on an empty map. Populate after reserving to ensure
         // execution-time state, not admission-time presence, drives results.
         let mut app = Application::new(policy.application());
         for key in [b"a", b"b", b"c"] {
-            app.apply(Operation::Put { key, value: &value, prev_kv: false }).unwrap();
+            app.apply(Operation::Put {
+                key,
+                value: &value,
+                prev_kv: false,
+            })
+            .unwrap();
         }
         let mut encoded = Vec::new();
-        for (index, (pos, op)) in positions.into_iter().zip(admitted.command().operations()).enumerate() {
+        for (index, (pos, op)) in positions
+            .into_iter()
+            .zip(admitted.command().operations())
+            .enumerate()
+        {
             let result = app.apply(op);
             let expected = crate::v16_wire::encoded_reply_len(&result).unwrap();
             let mut old = vec![0; charges[index].frame_bytes()];
@@ -738,72 +936,146 @@ mod tests {
             let id = batch(1 + index as u64 / 2);
             let offset = index % 2;
             let position = pos.bind(id, offset).ok().unwrap();
-            let reply = position.complete(id, offset, result).ok().unwrap().encode().ok().unwrap();
+            let reply = position
+                .complete(id, offset, result)
+                .ok()
+                .unwrap()
+                .encode()
+                .ok()
+                .unwrap();
             assert_eq!(reply.buffer.len(), expected);
             assert_eq!(reply.as_bytes(), &old[..written]);
             encoded.push(reply);
         }
         while encoded.len() > 1 {
             encoded.pop();
-            assert!(matches!(budget.try_admit_command(policy, command.payload().share()), Err(ReserveError::Busy)));
+            assert!(matches!(
+                budget.try_admit_command(policy, command.payload().share()),
+                Err(ReserveError::Busy)
+            ));
         }
         drop(encoded);
         // Input values still live, so the group is not yet reclaimable.
-        assert!(matches!(budget.try_admit_command(policy, command.payload().share()), Err(ReserveError::Busy)));
+        assert!(matches!(
+            budget.try_admit_command(policy, command.payload().share()),
+            Err(ReserveError::Busy)
+        ));
         drop(admitted);
-        assert!(budget.try_admit_command(policy, command.payload().share()).is_ok());
+        assert!(
+            budget
+                .try_admit_command(policy, command.payload().share())
+                .is_ok()
+        );
     }
 
     #[test]
     fn shaped_completion_refuses_wrong_identity_and_unbounded_backing() {
         let policy = canonical_policy();
-        let op = Operation::Range { span: Span::Exact(b"a"), limit: 0, keys_only: false, count_only: false };
+        let op = Operation::Range {
+            span: Span::Exact(b"a"),
+            limit: 0,
+            keys_only: false,
+            count_only: false,
+        };
         let command = CommandBatch::encode(&[op], policy.commands()).unwrap();
         let total = command_position_charges(policy, &command).unwrap()[0].total_bytes();
         let budget = ReplyBudget::new(total).unwrap();
-        let (admitted, mut positions) = budget.try_admit_command(policy, command.payload().share()).ok().unwrap().into_parts();
+        let (admitted, mut positions) = budget
+            .try_admit_command(policy, command.payload().share())
+            .ok()
+            .unwrap()
+            .into_parts();
         let pos = positions.pop().unwrap();
         drop(admitted);
         let pos = pos.bind(batch(1), 0).ok().unwrap();
-        let failure = pos.complete(batch(2), 0, Err(Error::EmptyKey)).err().unwrap();
+        let failure = pos
+            .complete(batch(2), 0, Err(Error::EmptyKey))
+            .err()
+            .unwrap();
         assert_eq!(failure.reason, PositionFailure::Identity);
         let mut app = Application::new(policy.application());
         let mut bytes = Vec::with_capacity(1024);
         bytes.push(7);
         let value = SharedPayload::from_vec(bytes, 1).unwrap();
-        app.apply(Operation::Put { key: b"a", value: &value, prev_kv: false }).unwrap();
+        app.apply(Operation::Put {
+            key: b"a",
+            value: &value,
+            prev_kv: false,
+        })
+        .unwrap();
         let result = app.apply(command.operations().next().unwrap());
-        let failure = failure.position.complete(batch(1), 0, result).err().unwrap();
+        let failure = failure
+            .position
+            .complete(batch(1), 0, result)
+            .err()
+            .unwrap();
         assert_eq!(failure.reason, PositionFailure::ResourceBound);
         assert!(failure.result.is_ok());
-        assert!(matches!(budget.try_admit_command(policy, command.payload().share()), Err(ReserveError::Busy)));
+        assert!(matches!(
+            budget.try_admit_command(policy, command.payload().share()),
+            Err(ReserveError::Busy)
+        ));
         drop(failure);
-        assert!(budget.try_admit_command(policy, command.payload().share()).is_ok());
+        assert!(
+            budget
+                .try_admit_command(policy, command.payload().share())
+                .is_ok()
+        );
     }
 
     #[test]
     fn admission_failure_and_cancellation_are_atomic() {
         let policy = canonical_policy();
         let value = SharedPayload::from_vec(vec![5; 32], 32).unwrap();
-        let command = CommandBatch::encode(&[
-            Operation::Put { key: b"a", value: &value, prev_kv: true },
-            Operation::DeleteRange { span: Span::From(b"a"), prev_kv: true },
-        ], policy.commands()).unwrap();
-        let total = command_position_charges(policy, &command).unwrap().iter().map(PositionCharge::total_bytes).sum();
+        let command = CommandBatch::encode(
+            &[
+                Operation::Put {
+                    key: b"a",
+                    value: &value,
+                    prev_kv: true,
+                },
+                Operation::DeleteRange {
+                    span: Span::From(b"a"),
+                    prev_kv: true,
+                },
+            ],
+            policy.commands(),
+        )
+        .unwrap();
+        let total = command_position_charges(policy, &command)
+            .unwrap()
+            .iter()
+            .map(PositionCharge::total_bytes)
+            .sum();
         let budget = ReplyBudget::new(total).unwrap();
         let raw = command.payload().as_slice();
         for n in 0..raw.len() {
             let body = SharedPayload::from_vec(raw[..n].to_vec(), n).unwrap();
-            assert!(matches!(budget.try_admit_command(policy, body), Err(ReserveError::InvalidCommand)));
+            assert!(matches!(
+                budget.try_admit_command(policy, body),
+                Err(ReserveError::InvalidCommand)
+            ));
             assert_eq!(budget.permits.available_permits(), total);
         }
         let mut trailing = raw.to_vec();
         trailing.push(0);
         let body = SharedPayload::from_vec(trailing, policy.commands().batch_bytes).unwrap();
-        assert!(matches!(budget.try_admit_command(policy, body), Err(ReserveError::InvalidCommand)));
+        assert!(matches!(
+            budget.try_admit_command(policy, body),
+            Err(ReserveError::InvalidCommand)
+        ));
         assert_eq!(budget.permits.available_permits(), total);
-        let (decoded, mut positions) = budget.try_admit_command(policy, command.payload().share()).ok().unwrap().into_parts();
-        let unbound = positions.pop().unwrap().bind(batch(1), MAX_BATCH).err().unwrap();
+        let (decoded, mut positions) = budget
+            .try_admit_command(policy, command.payload().share())
+            .ok()
+            .unwrap()
+            .into_parts();
+        let unbound = positions
+            .pop()
+            .unwrap()
+            .bind(batch(1), MAX_BATCH)
+            .err()
+            .unwrap();
         drop(decoded);
         drop(positions);
         assert_eq!(budget.permits.available_permits(), 0);
@@ -821,8 +1093,10 @@ mod tests {
                 for response in [0, 24, 25, 57, 114, 4096] {
                     for change in [0, 25, 57, 114, 8192] {
                         let limits = Limits {
-                            scan_entries: scan, delete_entries: delete,
-                            response_bytes: response, change_bytes: change,
+                            scan_entries: scan,
+                            delete_entries: delete,
+                            response_bytes: response,
+                            change_bytes: change,
                         };
                         let policy = Policy::new(limits, fields).unwrap();
                         let mut app = Application::new(limits);
@@ -830,35 +1104,70 @@ mod tests {
                         let mut sequence = 0;
                         let mut run = |op: Operation<'_>| {
                             let command = CommandBatch::encode(&[op], fields).unwrap();
-                            let (admitted, mut positions) = budget.try_admit_command(policy, command.payload().share())
-                                .ok().unwrap().into_parts();
+                            let (admitted, mut positions) = budget
+                                .try_admit_command(policy, command.payload().share())
+                                .ok()
+                                .unwrap()
+                                .into_parts();
                             let result = app.apply(admitted.command().operations().next().unwrap());
                             let n = crate::v16_wire::encoded_reply_len(&result).unwrap();
                             let mut direct = vec![0; n];
                             assert_eq!(crate::v16_wire::encode_reply(&result, &mut direct), Ok(n));
                             let mut short = vec![0; n - 1];
-                            assert_eq!(crate::v16_wire::encode_reply(&result, &mut short), Err(WireError::OutputTooSmall));
+                            assert_eq!(
+                                crate::v16_wire::encode_reply(&result, &mut short),
+                                Err(WireError::OutputTooSmall)
+                            );
                             let id = batch(sequence);
                             sequence += 1;
                             let pos = positions.pop().unwrap().bind(id, 0).ok().unwrap();
-                            let reply = pos.complete(id, 0, result)
-                                .unwrap_or_else(|failure| panic!("unexpected resource failure: {:?} {:?}", limits, failure.reason));
+                            let reply = pos.complete(id, 0, result).unwrap_or_else(|failure| {
+                                panic!(
+                                    "unexpected resource failure: {:?} {:?}",
+                                    limits, failure.reason
+                                )
+                            });
                             let encoded = reply.encode().ok().unwrap();
                             assert_eq!(encoded.as_bytes(), direct);
                         };
                         for previous in [false, true] {
-                            run(Operation::Put { key: b"a", value: &empty, prev_kv: previous });
-                            run(Operation::Put { key: b"a", value: &value, prev_kv: previous });
-                            run(Operation::Put { key: b"b", value: &empty, prev_kv: previous });
+                            run(Operation::Put {
+                                key: b"a",
+                                value: &empty,
+                                prev_kv: previous,
+                            });
+                            run(Operation::Put {
+                                key: b"a",
+                                value: &value,
+                                prev_kv: previous,
+                            });
+                            run(Operation::Put {
+                                key: b"b",
+                                value: &empty,
+                                prev_kv: previous,
+                            });
                             for limit in [0, 1, 2] {
-                                for (keys_only, count_only) in [(false, false), (true, false), (false, true), (true, true)] {
+                                for (keys_only, count_only) in
+                                    [(false, false), (true, false), (false, true), (true, true)]
+                                {
                                     for span in [Span::Exact(b"a"), Span::From(b"a")] {
-                                        run(Operation::Range { span, limit, keys_only, count_only });
+                                        run(Operation::Range {
+                                            span,
+                                            limit,
+                                            keys_only,
+                                            count_only,
+                                        });
                                     }
                                 }
                             }
-                            run(Operation::DeleteRange { span: Span::Exact(b"a"), prev_kv: previous });
-                            run(Operation::DeleteRange { span: Span::From(b"a"), prev_kv: previous });
+                            run(Operation::DeleteRange {
+                                span: Span::Exact(b"a"),
+                                prev_kv: previous,
+                            });
+                            run(Operation::DeleteRange {
+                                span: Span::From(b"a"),
+                                prev_kv: previous,
+                            });
                         }
                         assert_eq!(budget.permits.available_permits(), budget.capacity);
                     }
@@ -870,15 +1179,33 @@ mod tests {
     #[test]
     fn shaped_admission_revalidates_policy_and_rejects_overflow() {
         let policy = canonical_policy();
-        let command = CommandBatch::encode(&[Operation::Range {
-            span: Span::From(b"abc"), limit: 0, keys_only: true, count_only: false,
-        }], policy.commands()).unwrap();
-        let smaller = Policy::new(policy.application(), CommandLimits {
-            key_bytes: 1, ..policy.commands()
-        }).unwrap();
-        assert_eq!(command_position_charges(smaller, &command), Err(ReserveError::InvalidCommand));
+        let command = CommandBatch::encode(
+            &[Operation::Range {
+                span: Span::From(b"abc"),
+                limit: 0,
+                keys_only: true,
+                count_only: false,
+            }],
+            policy.commands(),
+        )
+        .unwrap();
+        let smaller = Policy::new(
+            policy.application(),
+            CommandLimits {
+                key_bytes: 1,
+                ..policy.commands()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            command_position_charges(smaller, &command),
+            Err(ReserveError::InvalidCommand)
+        );
         let point = Policy::point(policy.application(), policy.commands()).unwrap();
-        assert_eq!(command_position_charges(point, &command), Err(ReserveError::InvalidCommand));
+        assert_eq!(
+            command_position_charges(point, &command),
+            Err(ReserveError::InvalidCommand)
+        );
         assert!(item_capacity(usize::MAX).is_none());
     }
 

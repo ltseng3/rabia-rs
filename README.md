@@ -3897,3 +3897,239 @@ link fields with readable command lines, records them in the
 cleanup receipt, and still rejects visible references or unknown
 ownership/command visibility. It does not authorize cleaning other
 deployments. Original performance and proof claims unchanged.
+
+## V16b.3 — shape-based canonical reply reservations and exact R16 sizing
+
+Base: 23e6471dc37209ef215609d268e6774e5b6439cd remains the
+preferred measured 5d.3 point checkpoint (~200 ns/op, 2M
+completed/s, repeated headline regression passed). This branch
+descends from f6bf1bd4253d0bf9aea7b2285813b0048fe86298 (disk
+cleanup, overnight results; Rust/formal 50036725014/50036725050
+green). Owner reports 55 GB available on each replica host
+after cleanup. No new CloudLab performance result. Consensus,
+identity and policy descriptor, deterministic application
+limits, original abstract model, index trust sites, payload
+representation, reference/sources.lock and dependency pins
+are unchanged. Canonical serving remains inactive. This is
+V16b.3 local admission/encoding groundwork, not a completed
+end-to-end resource or delivery theorem.
+
+### Design and exact executable changes
+
+- src/v16_application.rs: introduce ReplyForm, ReplyShape,
+  LogicalReplyBound, reply_form, reply_shape, logical_reply_bound,
+  reply_encoded_len and supporting verified spec/proof functions
+  inside the existing source-audited verus block. Existing
+  application transitions and point specialization unchanged.
+- src/v16_wire.rs: parse complete canonical command shape metadata
+  using the same command_reader/read_commands as validation and
+  decoding, without materializing Put value owners. Expose
+  encoded_reply_len backed by verified arithmetic; use unchanged
+  R16 bytes, field presence, frame length and version. Record
+  decoded/parsed descriptor storage sizes for credit calculation.
+- src/v16_reply_budget.rs: new canonical try_admit_command takes
+  a caller-owned immutable body (separate ingress backing credit
+  still required), validates complete structure, computes per-position
+  shape charges, checks the sum and reserves one group semaphore
+  permit **before** decoding independent values. On refusal, malformed
+  input, decoded shape disagreement or over-limit input backing,
+  no partially admitted command/position is returned; credit drops.
+  Returns AdmittedCommand, splittable into BudgetedCommand and
+  ordered unbound positions. The decoded command has its own credit
+  pin even if all reply positions are cancelled. Canonical decoder
+  and admission metadata stay coupled by exact body and compared
+  shape/order; raw parser-to-kernel refinement still open.
+- Unbound positions retain the group permit through bind, complete
+  and exact encoding; invalid offset returns boxed original owner
+  (avoid large Result error). The existing positional identity check
+  rejects wrong BatchId/offset; shaped completion additionally
+  checks logical image sizes/counts, vector capacities, per-entry
+  key/value length and value backing capacity, response projection
+  and exact frame bound. ResourceBound is adapter failure with the
+  original result and position/credit returned, not an ordered
+  Error, retry of application, or authorization to drop a decision.
+  Live router must preserve original operation mapping and negotiated
+  policy when binding split/coalesced batches; not proved here.
+- PositionedReply::encode sizes the actual result, checks against
+  reservation, allocates exactly that boxed slice length, calls the
+  unchanged bounded R16 writer and requires reported length equal
+  to the verified sizing result. Error retains original result and
+  position credit. EncodedReply owns the buffer and credit until
+  dropped. The generic earlier group reservation/encoder remains
+  as a reference; its fixed-buffer contract unchanged. Existing
+  count-only legacy positional API remains, not the canonical
+  admission route. Its per-position encoding also uses exact sizing.
+
+### Logical reservation formula and proof scope
+
+Let K,V be the negotiated maximum key and value lengths. Full
+logical image I = K+V+24 (three 8-byte metadata fields); keys-only
+image J = K+24. No admission-time state inspection or hit/miss
+discount. Range counts all matching keys even for small limit;
+only returned count is capped by positive limit, scan limit,
+exact-key maximum one, and floor(response_bytes/24); count_only
+has zero entries. Put can generate one change with two images
+and at most one previous response, independent of scan limit.
+Delete caps changes by scan/delete limits, exact-key maximum
+one and floor(change_bytes/24); stages one old image per key,
+returns previous images only when requested. Response and
+change image counts are capped by their respective logical
+byte policies even if keyspace is larger. Multiply capped
+counts by I or J and take min with the applicable logical
+byte limit. Checked arithmetic conservatively refuses local
+admission on overflow, even when a subsequent min could fit.
+Error frame 10B; success fixed framed bytes 30 Range, 18 Put,
+29 Delete. Per encoded image overhead 5B keys-only (key length,
+presence) or 9B full (also value length). Empty present values
+retain the value-length field. Frame body must fit u32.
+
+The exact executable sizing proof covers these fixed fields,
+metadata, presence, variable byte lengths, additive checked
+arithmetic, and rejection of unrepresentable frame lengths.
+The verified shape and logical-bound calculation specifies the
+actual returned counts and byte formula. The new relational
+proof derives the count bounds from the existing application_step
+contract, derives logical field maxima initially from the
+empty state and preserves them under steps with validated Put
+fields; under that inductive invariant proves actual logical
+response/change byte totals and R16 size <= the computed
+logical bound. No assumption that an arbitrary existing
+Application has a canonical field-bounded prestate. This
+invariant must be carried through the actual canonical batch
+installer and recovered states before activation. No change
+to original proof statements, no new trust site or proof bypass.
+The proof uses pinned vstd arithmetic lemmas for multiplication.
+The existing encoder remains ordinary Rust; checked length
+agreement and tests are not a proof of every emitted byte.
+
+Illustration only (not new configured limits): K=64,V=4096,
+scan/delete=128,R=512 KiB,C=1 MiB. Uniform old encoded
+reservation =525470B. New maximum framed bytes:
+count-only Range 30; exact full Range 4223; limit 4 Range
+16802; unlimited full Range 525470; keys-only unlimited
+11934; Put without/with prev 18/4211; Delete without previous
+29; unlimited Delete with prev 525469. Actual missing-key
+and count-only success frames are just fixed headers. The
+logical change allowance for Put remains up to 8368B even
+when no previous response. These are frame bounds, not total
+credit savings; broad deletion can be more expensive under
+the new fuller accounting. No latency/throughput prediction.
+Use cargo test --locked --release --lib position_charge_diagnostic
+-- --nocapture to report the actual platform charge breakdown.
+
+### Backing, scratch and ownership tradeoffs (remaining physical gate)
+
+PositionCharge sums logical response/change bytes, fixed
+position/result/command/permit records, encoded maximum,
+per-image backing K+V plus explicit owner/Arc accounting
+units, item array capacity allowances and temporary staging/
+growth/handoff/decoded input descriptor allowances. Count
+sharing pessimistically per reference; do not rely on hit
+rates, deduplication or an admission snapshot. Delete staging
+is charged independently of final changes/responses. Separate
+physical item allowance for nonempty Vec is 2*max(4,count),
+zero for empty (Put previous inline in result); completion
+checks final capacities. Additional bounded parser/charge
+metadata before permit acquisition is at most MAX_BATCH
+positions per admission attempt, not an unlimited vector.
+One group permit avoids per-position semaphore contention,
+but holds all group credit until the last command/position/
+encoded owner drops (a slow position can delay reclamation).
+Exact output sizing adds a metadata traversal and avoids
+zeroing large worst-case buffers; measure actual tradeoff
+on full transport, especially wide ranges. Backing allowance
+is deliberately conservative; an actual retained value's
+Vec capacity, not only length, is checked. Does not change
+global SharedPayload or its weak pool tracking.
+
+Important limitation: the above is explicit charged storage
+units plus executable final-result guards, **not yet a proof
+of peak physical allocations**. Rust Vec capacity can exceed
+requested length; no portable growth-factor or allocator slack
+theorem assumed. The capacity guard cannot retroactively
+reserve an allocation or turn a post-decision failure into a
+deterministic app error. Need bound/enforce materialization
+and temporary allocations at creation, including non-origin
+scratch and pre-admission/ingress concurrency, and prove
+actual canonical field/backing invariant through every
+execution/recovery path. Permanent authoritative state and
+retained history are separate from reply credits. Channel/
+allocator overhead and global RSS are not proved. Need actual
+router split/coalesce ownership, immutable operation identity
+and exact policy binding, queue/cancel/short-write integration
+and no credit waits on the apply owner. These gates must
+close before canonical activation, not be hidden by tests.
+Full verified Range/Put/Delete behavior and 5d.3 point path
+are retained; no new consensus/linearizability/durability claim.
+
+### Verification and tests
+
+Keep all prior 112 mutations and add six proof controls for
+missing value length/presence, missing metadata, ignoring
+exact-span cap, ignoring count-only flag, lost change bytes
+and omitted wire overhead. Preserve source-closure audit,
+seven reviewed index diagnostics, SMT/Coq, original Rust,
+TCP and etcd/Rust/resource oracle gates. Earlier candidate
+e33771d64d361da0a8fdacc01628aa55ee7699f2 passed 163 verified
+items and 116 proof-rejected mutations (formal 50039473875).
+Expanded theorem initially failed three nonlinear arithmetic
+assertions; corrected using pinned vstd multiplication lemmas,
+not a weaker contract. Positive expanded proof on
+af349e89858d8a325b00c822e3afb9a9be49bb11 passed
+(formal 50040542406, mutation stage entered). Its Rust
+debug/release, oracle and TCP tests passed, formatting required
+correction. Exact final revision CI remains the acceptance
+authority; no claim that pending mutation gates have passed.
+
+New tests compare shape charges and exact encoded bytes against
+the old writer, exercise state change between admission and
+execution, split position identity, group saturation/release,
+decoded input credit lifetime, invalid offset, malformed
+truncated/trailing commands and atomic refusal, backing-capacity
+failure preserving result/credit, canonical policy mismatch,
+overflow, and 360 combinations of scan/delete/response/change
+limits with empty/maximum small values and Range/Put/Delete
+shapes, prev/keys/count flags. Verify exact frame length and
+one-byte-short rejection for each result. This is a local
+application/encoder test matrix, not distributed canonical
+serving or fault-injection evidence. Full canonical transport
+and new allocations are not benchmarked by the point workload.
+
+### Carry deferred V16b.2c.6 regression workloads forward
+
+experiments/v16_2c6.py accepts --candidate and --baseline,
+resolves each to an exact commit once, records both in plan.json,
+and uses the candidate in historical D-repeat, capacity/controls
+and kernel. Default pinned checkpoints and previous matrix
+remain available. New planning test confirms all ten deferred
+distributed control shapes carry forward with matched seeds
+and rotated order for later candidates. The remaining eight
+historical workloads retain the original five-arm D-repeat.
+The previous 108 completed trials/360 kernel measurements
+are preserved in the overnight archive, with 21 controls and
+120 historical trials deferred. Because a subsequent revision
+is a different candidate, re-run all 60 matched controls +
+120 historical trials (180 trials, not 141 mixed-revision
+trials). Use original short duration, limits and cleanup;
+do not increase history/retention exposure. Run after exact
+CI green and when useful for subsequent V16b qualification:
+
+```sh
+CANDIDATE=$(git rev-parse HEAD)
+python3 experiments/v16_2c6.py --candidate "$CANDIDATE" \
+  --baseline 23e6471dc37209ef215609d268e6774e5b6439cd \
+  --stage controls --stage history --dry-run
+python3 -u experiments/v16_2c6.py --candidate "$CANDIDATE" \
+  --baseline 23e6471dc37209ef215609d268e6774e5b6439cd \
+  --stage controls --stage history
+```
+
+Current driver exercises point backend regression only, not
+actual canonical reservations/encoding, since V16b.4 activation
+is absent. Add canonical point/range/mixed workloads and
+reservation occupancy/refusal/encoded bytes, scan/return,
+partial writes, cancellation, catch-up/replay/identity/policy
+fault and distributed oracle tests during V16b.4–6. Retain
+original V15b.6 matched 1.3M gates and 2M diagnostics; no
+new approved threshold. Independent correctness review and
+the physical resource gate above remain before freeze.
