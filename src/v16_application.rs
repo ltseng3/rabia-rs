@@ -898,6 +898,7 @@ pub(crate) enum OriginStart<'a, 'b> {
     Rejected(CanonicalOrder, CanonicalInstallError),
     Replay(CanonicalOrder),
     Ready(OriginCursor<'a, 'b>),
+    Fault,
 }
 
 #[allow(dead_code)]
@@ -957,6 +958,7 @@ pub(crate) closed spec fn origin_start(
             &&& owner.inner.order.seen() == before.inner.order.seen()
             &&& owner.inner.application == before.inner.application
         },
+        OriginStart::Fault => false,
         OriginStart::Ready(cursor) => {
             &&& cursor.valid()
             &&& cursor.before@ == *before
@@ -984,10 +986,10 @@ impl CanonicalOrder {
         match self.inner.order.install(slot, Some(batch), operations.is_empty()) {
             Err(error) => OriginStart::Rejected(self, CanonicalInstallError::Install(InstallError::Slot(error))),
             Ok(Install::Replay) => OriginStart::Replay(self),
-            Ok(Install::Empty) => { proof { assert(false); } unreachable!() },
-            Ok(Install::Execute(actual)) => {
+            Ok(Install::Empty) => OriginStart::Fault,
+            Ok(Install::Execute(_actual)) => {
                 proof {
-                    assert(actual == batch);
+                    assert(_actual == batch);
                     assert(operations@.take(0) =~= Seq::<Operation<'_>>::empty());
                     assert(batch_steps(operations@.take(0), Seq::<Result<Applied, Error>>::empty(),
                         seq![before.inner.application]));
@@ -4200,8 +4202,7 @@ mod tests {
         ];
         let id = batch(1, 1);
         let mut baseline = CanonicalOrder::new(LIMITS, 8, 32, MAX_BATCH);
-        let Installed::Applied { results, .. } =
-            baseline.install_full(0, id, &operations).unwrap()
+        let Installed::Applied { results, .. } = baseline.install_full(0, id, &operations).unwrap()
         else {
             panic!("expected installed batch");
         };

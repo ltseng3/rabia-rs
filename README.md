@@ -5908,3 +5908,12 @@ intended. Require exact proof/mutation, Rust and differential qualification
 before integration. Potential gain: bounded live result materialization to one
 operation (encoded replies still retained); cost: tighter apply/encode coupling,
 less overlap and new cursor bookkeeping. Measure, do not assume improvement.
+
+Initial cursor af8b2f14fc9a8ea6f529459bbde58edec4dae15c was rejected by
+source audit for unreachable!; keep the audit unchanged. Represent the
+impossible Empty result as Fault (no returned owner, false proof branch)
+and use the existing order contract to exclude it. Fix proof-only binding
+and exact formatting. Rust 50151046156 also recorded a private TCP fixture
+startup/router-stop failure unrelated to cursor activation (the cursor
+is not used by runtime); retain the failure evidence and re-run all gates,
+not just the new unit test. The pinned etcd differential oracle passed.
