@@ -221,7 +221,7 @@ CASES=[
     ("v16_owned_put_wrong_value_source", "v16_application.rs",
      "let result = self.put_point_input(key, PutInput::Owned(value), true, keep_value);", "let result = self.put_point_input(key, PutInput::Owned(value), false, keep_value);"),
     ("v16_owned_wrong_position", "v16_application.rs",
-     "vstd::std_specs::vec::vec_index_mut(points, index)", "vstd::std_specs::vec::vec_index_mut(points, 0)"),
+     "let cell = &mut points[index];", "let cell = &mut points[0];"),
     ("v16_owned_scalar_key_wrong_body", "v16_application.rs",
      "Self::Scalar(key) => key.as_slice(),", "Self::Scalar(key) => &[],"),
     ("v16_install_executes_empty_slot", "v16_application.rs",

@@ -771,7 +771,7 @@ spec fn point_matches(point: OwnedPoint, body: Seq<u8>, operation: Operation<'_>
     }
 }
 
-spec fn valid_owned_points(points: Seq<Option<OwnedPoint>>, body: Seq<u8>) -> bool {
+pub(crate) closed spec fn valid_owned_points(points: Seq<Option<OwnedPoint>>, body: Seq<u8>) -> bool {
     forall|i: int| 0 <= i < points.len() ==> match #[trigger] points[i] {
         Some(point) => point.key.valid(body),
         None => false,
@@ -881,7 +881,7 @@ impl Application {
             let ghost prior_results = results@;
             let ghost before_take = points@;
             let point = {
-                let cell = vstd::std_specs::vec::vec_index_mut(points, index);
+                let cell = &mut points[index];
                 cell.take().unwrap()
             };
             proof {

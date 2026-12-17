@@ -8,7 +8,9 @@ use crate::payload::SharedPayload;
 use crate::request::Operation as LegacyOperation;
 #[cfg(test)]
 use crate::v16_application::{Installed, Operation, Response, Span};
-use crate::v16_application::{Limits, OrderedApplication, OwnedPoint, PointAction, PointInstalled, PointKey};
+use crate::v16_application::{
+    Limits, OrderedApplication, OwnedPoint, PointAction, PointInstalled, PointKey,
+};
 use crate::v16_policy::Policy;
 use crate::v16_wire::CommandLimits;
 use std::{
@@ -167,19 +169,25 @@ impl Normalizer {
     // 5c control: retain the old two-vector shape, but move rather than
     // share the independently owned values into the consuming installer.
     fn take_operations(&mut self) -> Vec<Option<OwnedPoint>> {
-        self.points.drain(..).map(|point| {
-            let key = match point.key {
-                Key::Binary(range) => PointKey::Binary { start: range.start, end: range.end },
-                Key::Scalar(bytes) => PointKey::Scalar(bytes),
-            };
-            let action = match point.tag {
-                0 => PointAction::Get,
-                1 => PointAction::Put(point.value.expect("validated put")),
-                2 => PointAction::Delete,
-                _ => unreachable!("validated tag"),
-            };
-            Some(OwnedPoint { key, action })
-        }).collect()
+        self.points
+            .drain(..)
+            .map(|point| {
+                let key = match point.key {
+                    Key::Binary(range) => PointKey::Binary {
+                        start: range.start,
+                        end: range.end,
+                    },
+                    Key::Scalar(bytes) => PointKey::Scalar(bytes),
+                };
+                let action = match point.tag {
+                    0 => PointAction::Get,
+                    1 => PointAction::Put(point.value.expect("validated put")),
+                    2 => PointAction::Delete,
+                    _ => unreachable!("validated tag"),
+                };
+                Some(OwnedPoint { key, action })
+            })
+            .collect()
     }
 }
 
@@ -220,24 +228,28 @@ pub(super) fn run(
         // advancing the installer. Correct origins reject invalid groups.
         let sample = stages.begin();
         normalizer.prepare(&requests, policy)?;
-        // Shape observation precedes moving the descriptor values.
-        if sample.is_some() {
-            for point in &normalizer.points {
-                shape[point.tag as usize] += 1;
-                if let Key::Scalar(key) = &point.key {
-                    shape[3] += key.len() as u64;
-                }
-                if let Some(value) = &point.value {
-                    shape[4] += value.as_slice().len() as u64;
-                }
-            }
-        }
         let mut operations = normalizer.take_operations();
         let body = match &requests {
             DecodedBatch::Binary(body) => body.as_slice(),
             _ => &[],
         };
         stages.end(0, sample);
+        if sample.is_some() {
+            for point in &operations {
+                let point = point.as_ref().expect("prepared point");
+                match &point.action {
+                    PointAction::Get => shape[0] += 1,
+                    PointAction::Put(value) => {
+                        shape[1] += 1;
+                        shape[4] += value.as_slice().len() as u64;
+                    }
+                    PointAction::Delete => shape[2] += 1,
+                }
+                if let PointKey::Scalar(key) = &point.key {
+                    shape[3] += key.len() as u64;
+                }
+            }
+        }
         let install_start = Stages::next(sample);
         let local = batch.is_some_and(|id| id == origin.batch(id.sequence));
         let installed = application
