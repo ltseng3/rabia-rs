@@ -2161,7 +2161,7 @@ pub(crate) closed spec fn shape_of(form: ReplyForm, limits: Limits) -> ReplyShap
             let n = if count_only || limit < 0 { 0nat }
                 else if limit == 0 { scan } else { min_count(scan, limit as nat) };
             ReplyShape { responses: n as usize, changes: 0, images: 0,
-                scratch_entries: 0, fixed: 30, keys_only: keys_only }
+                scratch_entries: 0, fixed: 30, keys_only }
         },
         ReplyForm::Put { prev_kv } =>
             ReplyShape { responses: if prev_kv { 1 } else { 0 }, changes: 1, images: 2,
@@ -2197,7 +2197,7 @@ pub(crate) fn reply_shape(form: ReplyForm, limits: Limits) -> (out: ReplyShape)
                 else if limit != 0 && (limit as u128) < scan as u128 { limit as usize }
                 else { scan };
             ReplyShape { responses: n, changes: 0, images: 0,
-                scratch_entries: 0, fixed: 30, keys_only: keys_only }
+                scratch_entries: 0, fixed: 30, keys_only }
         },
         ReplyForm::Put { prev_kv } =>
             ReplyShape { responses: if prev_kv { 1 } else { 0 }, changes: 1, images: 2,
@@ -2429,6 +2429,239 @@ pub(crate) proof fn step_reply_counts(before: &Application, after: &Application,
                 assert(applied.changes@.len() <= shape.changes);
             },
         }
+    }
+}
+
+spec fn optional_images(entry: Option<Entry>) -> Seq<Entry> {
+    match entry { Some(e) => seq![e], None => Seq::empty() }
+}
+
+spec fn response_images(applied: Applied) -> Seq<Entry> {
+    match applied.response {
+        Response::Range { entries, .. } => entries@,
+        Response::Put { previous } => optional_images(previous),
+        Response::DeleteRange { previous, .. } => previous@,
+    }
+}
+
+spec fn change_images(applied: Applied) -> Seq<Entry> {
+    match applied.response {
+        Response::Range { .. } => Seq::empty(),
+        Response::Put { .. } => optional_images(applied.changes@[0].before)
+            + optional_images(applied.changes@[0].after),
+        Response::DeleteRange { .. } => deletion_images(applied.changes@),
+    }
+}
+
+spec fn image_fields_fit(entry: Entry, key_max: usize, value_max: usize, keys_only: bool) -> bool {
+    entry.key_view().len() <= key_max && entry.logical().value.len() <= value_max
+        && (keys_only ==> entry.value.is_none())
+}
+
+proof fn images_charge_bounds(entries: Seq<Entry>, key_max: usize, value_max: usize, keys_only: bool)
+    requires forall|i: int| 0 <= i < entries.len() ==>
+        image_fields_fit(#[trigger] entries[i], key_max, value_max, keys_only),
+    ensures
+        24 * entries.len() <= entry_bytes(entries),
+        entry_bytes(entries) <= entries.len() *
+            (key_max as nat + if keys_only { 24nat } else { value_max as nat + 24 }),
+        wire_entries_size(entries) <= entry_bytes(entries) + entries.len() *
+            if keys_only { 5nat } else { 9nat },
+    decreases entries.len(),
+{
+    if entries.len() > 0 {
+        let prefix = entries.drop_last();
+        assert forall|i: int| 0 <= i < prefix.len() implies
+            image_fields_fit(#[trigger] prefix[i], key_max, value_max, keys_only) by {
+            assert(prefix[i] == entries[i]);
+        };
+        images_charge_bounds(prefix, key_max, value_max, keys_only);
+        let last = entries.last();
+        assert(last == entries[entries.len() - 1]);
+        assert(image_fields_fit(last, key_max, value_max, keys_only));
+        let cap = key_max as nat + if keys_only { 24nat } else { value_max as nat + 24 };
+        assert(image_bytes(last) <= cap);
+        assert(image_bytes(last) >= 24);
+        assert(wire_entry_size(last) <= image_bytes(last) + if keys_only { 5nat } else { 9nat });
+        assert(prefix.len() + 1 == entries.len());
+        assert(prefix.len() * cap + cap == entries.len() * cap) by(nonlinear_arith);
+    }
+}
+
+pub(crate) closed spec fn result_logical_bytes(result: Result<Applied, Error>) -> (nat, nat) {
+    match result {
+        Ok(applied) => (entry_bytes(response_images(applied)), entry_bytes(change_images(applied))),
+        Err(_) => (0, 0),
+    }
+}
+
+/// Logical reservation soundness for the full application transition. The
+/// field-bounded prestate is inductive from empty under the same validated
+/// command limits; it is not an assumption about arbitrary Application users.
+pub(crate) proof fn step_reply_logical_bound(before: &Application, after: &Application,
+    operation: &Operation<'_>, result: Result<Applied, Error>,
+    key_max: usize, value_max: usize, bound: LogicalReplyBound)
+    requires application_step(before, after, operation, result),
+        fields_bounded(before, key_max, value_max), put_fields_bounded(operation, key_max, value_max),
+        logical_bound_matches(bound, form_of(operation), before.policy(), key_max, value_max),
+    ensures result_counts(result).0 <= bound.shape.responses,
+        result_counts(result).1 <= bound.shape.changes,
+        result_logical_bytes(result).0 <= bound.response_bytes,
+        result_logical_bytes(result).1 <= bound.change_bytes,
+        reply_wire_size(result) <= bound.frame_bytes,
+{
+    let form = form_of(operation);
+    let limits = before.policy();
+    let shape = shape_of(form, limits);
+    step_reply_counts(before, after, operation, result);
+    step_fields_bounded(before, after, operation, result, key_max, value_max);
+    if let Ok(applied) = result {
+        let replies = response_images(applied);
+        let images = change_images(applied);
+        let old = before.model();
+        match operation {
+            Operation::Range { span, limit, keys_only, count_only } => {
+                assert(range_success(before, span, *limit, *keys_only, *count_only, applied));
+                match applied.response {
+                    Response::Range { entries, .. } => {
+                        assert forall|i: int| 0 <= i < replies.len() implies
+                            image_fields_fit(#[trigger] replies[i], key_max, value_max, shape.keys_only) by {
+                            let entry = replies[i];
+                            assert(entry == entries@[i]);
+                            let k = entry.key_view();
+                            assert(before.entries@.contains_key(k));
+                            assert(projected_entry(entry, (k, before.entries@[k]), *keys_only));
+                            assert(old.entries.contains_key(k));
+                            assert(old.entries[k] == before.entries@[k].logical());
+                        };
+                        assert(images.len() == 0);
+                    },
+                    _ => {},
+                }
+            },
+            Operation::DeleteRange { span, prev_kv } => {
+                assert(delete_range_success(before, after, span, *prev_kv, applied));
+                let expected = crate::v16_application_model::delete(old, span.model());
+                match applied.response {
+                    Response::DeleteRange { previous, .. } => {
+                        assert forall|i: int| 0 <= i < replies.len() implies
+                            image_fields_fit(#[trigger] replies[i], key_max, value_max, false) by {
+                            let entry = replies[i];
+                            assert(entry == previous@[i]);
+                            let k = entry.key_view();
+                            let keys = applied.changes@.map_values(|c: Change| match c.before {
+                                Some(e) => e.key_view(), None => Seq::empty(),
+                            });
+                            assert(k == keys[i]);
+                            keys.to_set_ensures();
+                            assert(keys.to_set().contains(k));
+                            assert(expected.removed.contains_key(k));
+                            assert(entry.logical() == expected.removed[k]);
+                            assert(old.entries.contains_key(k));
+                            assert(old.entries[k] == expected.removed[k]);
+                        };
+                        assert forall|i: int| 0 <= i < images.len() implies
+                            image_fields_fit(#[trigger] images[i], key_max, value_max, false) by {
+                            let c = applied.changes@[i];
+                            assert(c.before.is_some());
+                            let entry = images[i];
+                            assert(entry == c.before.unwrap());
+                            let k = entry.key_view();
+                            assert(expected.removed.contains_key(k));
+                            assert(entry.logical() == expected.removed[k]);
+                            assert(old.entries.contains_key(k));
+                            assert(old.entries[k] == expected.removed[k]);
+                        };
+                        assert(images.len() == applied.changes@.len());
+                    },
+                    _ => {},
+                }
+            },
+            Operation::Put { key, value, prev_kv } => {
+                assert(put_success(before, after, key@, value.view(), *prev_kv, applied));
+                let expected = crate::v16_application_model::put(old, key@, value.view());
+                let c = applied.changes@[0];
+                assert(put_error(old, limits, key@, value.view(), *prev_kv).is_none());
+                let present = old.entries.contains_key(key@);
+                let old_bytes = if present { key@.len() + old.entries[key@].value.len() + 24 } else { 0nat };
+                let new_bytes = key@.len() + value.view().len() + 24;
+                assert(old_bytes + new_bytes <= limits.change_bytes);
+                assert(c.after.is_some());
+                let new_entry = c.after.unwrap();
+                assert(new_entry.key_view() == key@);
+                assert(new_entry.logical().value == value.view());
+                assert(image_fields_fit(new_entry, key_max, value_max, false));
+                assert(image_bytes(new_entry) == new_bytes);
+                assert(put_previous(c.before, expected.previous, key@, true));
+                if let Some(entry) = c.before {
+                    assert(present);
+                    assert(entry.key_view() == key@);
+                    assert(entry.logical() == old.entries[key@]);
+                    assert(image_fields_fit(entry, key_max, value_max, false));
+                    assert(image_bytes(entry) == old_bytes);
+                    assert(images =~= seq![entry, new_entry]);
+                } else {
+                    assert(!present);
+                    assert(images =~= seq![new_entry]);
+                }
+                assert forall|i: int| 0 <= i < images.len() implies
+                    image_fields_fit(#[trigger] images[i], key_max, value_max, false) by {
+                    if c.before.is_some() && i == 0 {
+                        assert(images[i] == c.before.unwrap());
+                    } else {
+                        assert(images[i] == new_entry);
+                    }
+                };
+                reveal_with_fuel(entry_bytes, 3);
+                assert(entry_bytes(images) == old_bytes + new_bytes);
+                match applied.response {
+                    Response::Put { previous } => {
+                        assert(put_previous(previous, expected.previous, key@, *prev_kv));
+                        if let Some(entry) = previous {
+                            assert(*prev_kv && present);
+                            assert(entry.key_view() == key@);
+                            assert(entry.logical() == old.entries[key@]);
+                            assert(image_fields_fit(entry, key_max, value_max, false));
+                            assert(replies =~= seq![entry]);
+                            assert(image_bytes(entry) == old_bytes);
+                            assert(old_bytes <= limits.response_bytes);
+                        } else {
+                            assert(replies.len() == 0);
+                        }
+                        assert forall|i: int| 0 <= i < replies.len() implies
+                            image_fields_fit(#[trigger] replies[i], key_max, value_max, false) by {
+                            assert(i == 0);
+                            assert(replies[i] == previous.unwrap());
+                        };
+                    },
+                    _ => {},
+                }
+            },
+        }
+        assert(replies.len() == result_counts(result).0);
+        assert(images.len() <= shape.images);
+        assert(entry_bytes(replies) <= limits.response_bytes);
+        assert(entry_bytes(images) <= limits.change_bytes);
+        images_charge_bounds(replies, key_max, value_max, shape.keys_only);
+        images_charge_bounds(images, key_max, value_max, false);
+        assert(replies.len() <= limits.response_bytes / 24);
+        assert(images.len() <= limits.change_bytes / 24);
+        assert(replies.len() <= bound.shape.responses);
+        assert(applied.changes@.len() <= bound.shape.changes);
+        assert(images.len() <= bound.shape.images);
+        let response_cap = key_max as nat + if shape.keys_only { 24nat } else { value_max as nat + 24 };
+        let image_cap = key_max as nat + value_max as nat + 24;
+        assert(replies.len() * response_cap <= bound.shape.responses as nat * response_cap) by(nonlinear_arith);
+        assert(images.len() * image_cap <= bound.shape.images as nat * image_cap) by(nonlinear_arith);
+        assert(entry_bytes(replies) <= bound.response_bytes);
+        assert(entry_bytes(images) <= bound.change_bytes);
+        if let Response::Put { previous } = applied.response {
+            reveal_with_fuel(wire_entries_size, 2);
+        }
+        assert(reply_wire_size(result) == shape.fixed as nat + wire_entries_size(replies));
+    } else {
+        assert(reply_wire_size(result) == 10);
+        assert(shape.fixed >= 10);
     }
 }
 
