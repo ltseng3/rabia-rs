@@ -993,7 +993,10 @@ mod tests {
         let actual_first = timeout(IO_TIMEOUT, first).await.unwrap().unwrap();
         let actual_last = timeout(IO_TIMEOUT, last).await.unwrap().unwrap();
         assert_eq!(
-            actual_first.frames().map(<[u8]>::to_vec).collect::<Vec<_>>(),
+            actual_first
+                .frames()
+                .map(<[u8]>::to_vec)
+                .collect::<Vec<_>>(),
             expected[0]
         );
         assert_eq!(
@@ -1004,15 +1007,24 @@ mod tests {
         assert!(timeout(IO_TIMEOUT, task).await.unwrap().unwrap().is_err());
         assert_eq!(admission.credits.available_permits(), 8);
         assert_eq!(
-            admission.metrics.canonical_repack_windows.load(Ordering::Relaxed),
+            admission
+                .metrics
+                .canonical_repack_windows
+                .load(Ordering::Relaxed),
             1
         );
         assert_eq!(
-            admission.metrics.canonical_repack_chunks.load(Ordering::Relaxed),
+            admission
+                .metrics
+                .canonical_repack_chunks
+                .load(Ordering::Relaxed),
             2
         );
         assert_eq!(
-            admission.metrics.binary_combined_batches.load(Ordering::Relaxed),
+            admission
+                .metrics
+                .binary_combined_batches
+                .load(Ordering::Relaxed),
             1
         );
         drop(actual_first);

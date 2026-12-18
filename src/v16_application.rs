@@ -4502,6 +4502,71 @@ mod tests {
     }
 
     #[test]
+    fn delete_staging_error_retires_scratch_without_mutating_keyspace() {
+        let limits = Limits {
+            delete_entries: 1,
+            ..LIMITS
+        };
+        let mut owner = CanonicalOrder::new(limits, 8, 32, MAX_BATCH);
+        let value = SharedPayload::from_vec(vec![6; 16], 16).unwrap();
+        let weak = value.weak();
+        let put = |key| Operation::Put {
+            key,
+            value: &value,
+            prev_kv: false,
+        };
+        let broad = [Operation::DeleteRange {
+            span: Span::From(b"a"),
+            prev_kv: true,
+        }];
+        owner
+            .install_discard(0, Some(batch(1, 1)), &[put(b"a")])
+            .unwrap();
+        owner.install_discard(1, Some(batch(2, 1)), &broad).unwrap();
+        assert!(owner.scratch.delete_staging.is_some());
+        owner
+            .install_discard(2, Some(batch(3, 1)), &[put(b"a"), put(b"b")])
+            .unwrap();
+        let revision = owner.revision();
+        // The second staged match triggers DeleteLimit before any removal.
+        owner.install_discard(3, Some(batch(4, 1)), &broad).unwrap();
+        assert_eq!(owner.revision(), revision);
+        assert!(owner.scratch.delete_staging.is_none());
+        assert!(owner.scratch.delete.is_none());
+        let query = [Operation::Range {
+            span: Span::From(b"a"),
+            limit: 0,
+            keys_only: false,
+            count_only: false,
+        }];
+        let Installed::Applied { results, .. } = owner.install_full(4, batch(5, 1), &query).unwrap()
+        else {
+            panic!("expected origin read after deterministic deletion error");
+        };
+        let Response::Range { entries, count, .. } = &results[0].as_ref().unwrap().response else {
+            panic!("expected Range response");
+        };
+        assert_eq!(*count, 2);
+        assert_eq!(entries.len(), 2);
+        drop(results);
+        owner
+            .install_discard(
+                5,
+                Some(batch(6, 1)),
+                &[Operation::DeleteRange {
+                    span: Span::Exact(b"a"),
+                    prev_kv: false,
+                }],
+            )
+            .unwrap();
+        drop(value);
+        owner.install_discard(6, Some(batch(7, 1)), &broad).unwrap();
+        assert_eq!(weak.strong_count(), 0);
+        assert!(owner.scratch.delete_staging.is_some());
+        assert_eq!(owner.revision(), revision + 2);
+    }
+
+    #[test]
     fn canonical_non_origin_reuses_put_descriptor_across_slots() {
         let mut owner = CanonicalOrder::new(LIMITS, 8, 32, MAX_BATCH);
         let value = SharedPayload::from_vec(vec![3; 8], 8).unwrap();

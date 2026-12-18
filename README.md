@@ -6218,3 +6218,20 @@ cancellation. This controlled router harness is complementary to the actual
 multi-process TCP split/recovery fixtures (it does not simulate consensus).
 The exact integrated qualification tree is subject to all prior formal
 negative controls plus the two new controls and all Rust/etcd gates.
+
+Rust run 50195991076 (format-only isolated transport checkpoint) passed all
+quality gates. Qualification run 50196145971 passed debug and release (167
+library tests each), including the deterministic coalescing/cancellation and
+position cursor controls, Clippy, legacy and canonical TCP smoke, and pinned
+etcd oracle; only formatting failed. The positive no-cheating accounting gate
+and executable application gate passed in 50196146092, with mutation rejection
+still running. Apply the exact rustfmt changes. Add a test that primes a
+DeleteRange stage, triggers DeleteLimit on the next two-key preflight, proves
+revision and both keys survived, confirms scratch retirement, then deletes the
+keys and checks final weak-owner release and stage recreation. This is a new
+executable regression control only, no proof or runtime semantic change.
+
+Clarification: receive-side raw frame allocation and replacement can briefly
+overlap old/new Vec backing in addition to BufReader, and allocator/kernel
+slack is not accounted by the framed-byte ceiling. Measure both requested
+allocations and RSS, and maintain finite history bounds before extended runs.

@@ -125,4 +125,3 @@ mod tests {
         assert_eq!(cursor.next_position(), None);
     }
 }
-
