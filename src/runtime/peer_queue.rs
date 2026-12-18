@@ -69,12 +69,14 @@ impl QueueStats {
     pub(super) fn sent(&self, frames: usize, bytes: usize, elapsed_ns: u128) {
         self.sent_frames.fetch_add(frames as u64, Relaxed);
         self.sent_bytes.fetch_add(bytes as u64, Relaxed);
-        self.service_ns.fetch_add(elapsed_ns.min(u64::MAX as u128) as u64, Relaxed);
+        self.service_ns
+            .fetch_add(elapsed_ns.min(u64::MAX as u128) as u64, Relaxed);
     }
 
     pub(super) fn queued(&self, elapsed_ns: u128) {
         self.queue_samples.fetch_add(1, Relaxed);
-        self.queue_ns.fetch_add(elapsed_ns.min(u64::MAX as u128) as u64, Relaxed);
+        self.queue_ns
+            .fetch_add(elapsed_ns.min(u64::MAX as u128) as u64, Relaxed);
     }
 
     pub(super) fn connect_retry(&self) {

@@ -6182,3 +6182,13 @@ scenarios, control queue age/tail latency, recovery completion time, goodput,
 CPU/op, allocation rate and per-plane credit pressure. Current private fixture
 is not a production etcd v3 API server: lease/watch/Txn/MVCC historical reads,
 compaction, crash recovery/durability and authenticated membership remain open.
+
+Initial isolation checkpoint c98f90822361c340dfe0697945c2a82037744b1a:
+Rust run 50195453651 passed both debug and release (165 library tests each),
+Clippy, the TCP suite and exact etcd oracle, but rejected formatting on the
+new transport/test code. Its isolated split-model case confirmed 111 frames
+across 27 groups, final revision 59 and four keys, and the isolated one-crash
+case confirmed 153 frames across 11 groups with final revision 138; both
+profiles passed. Apply only the exact reported rustfmt changes here. These
+are finite semantic and fail-stop smoke checks, not a physical slowdown,
+reconnect endurance or liveness proof. Re-run the exact revision's gates.

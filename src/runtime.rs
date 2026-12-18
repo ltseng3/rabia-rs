@@ -400,7 +400,10 @@ async fn peer_writer(
         if let (Some(stats), Some(started)) = (&stats, started) {
             stats.sent(
                 frames.len(),
-                frames.iter().map(|frame| frame.frame.as_slice().len()).sum(),
+                frames
+                    .iter()
+                    .map(|frame| frame.frame.as_slice().len())
+                    .sum(),
                 started.elapsed().as_nanos(),
             );
         }
@@ -1815,7 +1818,9 @@ fn enqueue(
         };
         match writer.tx.try_reserve() {
             Ok(slot) => {
-                let credit = writer.stats.track(charge, credit, writer.plane_stats.as_ref());
+                let credit = writer
+                    .stats
+                    .track(charge, credit, writer.plane_stats.as_ref());
                 slot.send(QueuedFrame {
                     frame,
                     queued: if writer.plane_stats.is_some() {
@@ -1947,7 +1952,12 @@ async fn peer_service(
     // within each plane, but no cross-plane arrival order is promised.
     let mut dispatchers = tokio::task::JoinSet::new();
     for rx in outgoing {
-        dispatchers.spawn(dispatch(rx, writers.clone(), metrics.clone(), c.peer_planes));
+        dispatchers.spawn(dispatch(
+            rx,
+            writers.clone(),
+            metrics.clone(),
+            c.peer_planes,
+        ));
     }
     let slots = Arc::new(Semaphore::new(c.nodes.len() * 2 + 8));
     let readers = c.peer_planes.then(|| {
@@ -2687,7 +2697,10 @@ mod tests {
         }
         for total in [3, 4, 5, 16, 1024, budget] {
             assert_eq!(
-                PeerPlane::ALL.into_iter().map(|plane| plane.share(total)).sum::<usize>(),
+                PeerPlane::ALL
+                    .into_iter()
+                    .map(|plane| plane.share(total))
+                    .sum::<usize>(),
                 total
             );
         }
@@ -2697,12 +2710,19 @@ mod tests {
             // These receivers are intentionally not draining.
             enqueue(&writers[plane.index()], PeerId(0), bulk.share(), &metrics).unwrap();
         }
-        enqueue(&writers[PeerPlane::Control.index()], PeerId(0), bulk, &metrics).unwrap();
+        enqueue(
+            &writers[PeerPlane::Control.index()],
+            PeerId(0),
+            bulk,
+            &metrics,
+        )
+        .unwrap();
         assert_eq!(metrics.dropped.load(Ordering::Relaxed), 2);
         let control = readers[PeerPlane::Control.index()].try_recv().unwrap();
         let total = peer_queue::fields(&[Arc::new(QueueStats::default()), aggregate.clone()], 0);
         assert!(total.contains(" peerq_1_live_bytes=30 "));
-        let control_stats = peer_queue::fields(&[Arc::new(QueueStats::default()), stats[0].clone()], 0);
+        let control_stats =
+            peer_queue::fields(&[Arc::new(QueueStats::default()), stats[0].clone()], 0);
         assert!(control_stats.contains(" peerq_1_byte_drops=0 "));
         drop(control);
         drop(readers);
@@ -2715,14 +2735,43 @@ mod tests {
         let command = batch::build(&[test_request(1)], PeerId(0), 0).unwrap();
         let id = BatchId::of(&command);
         for (message, directed, plane) in [
-            (PeerMessage::Request(command.clone()), false, PeerPlane::Data),
+            (
+                PeerMessage::Request(command.clone()),
+                false,
+                PeerPlane::Data,
+            ),
             (PeerMessage::BatchAck(id), true, PeerPlane::Control),
             (PeerMessage::BatchReady(id), false, PeerPlane::Control),
             (PeerMessage::BatchFetch(id), true, PeerPlane::Control),
-            (PeerMessage::Consensus { slot: Slot(0), message: crate::Message::Proposal(command) }, false, PeerPlane::Control),
-            (PeerMessage::Decision { slot: Slot(0), value: Value::Empty }, false, PeerPlane::Control),
-            (PeerMessage::Decision { slot: Slot(0), value: Value::Empty }, true, PeerPlane::Recovery),
-            (PeerMessage::CatchUp { from: Slot(0) }, true, PeerPlane::Recovery),
+            (
+                PeerMessage::Consensus {
+                    slot: Slot(0),
+                    message: crate::Message::Proposal(command),
+                },
+                false,
+                PeerPlane::Control,
+            ),
+            (
+                PeerMessage::Decision {
+                    slot: Slot(0),
+                    value: Value::Empty,
+                },
+                false,
+                PeerPlane::Control,
+            ),
+            (
+                PeerMessage::Decision {
+                    slot: Slot(0),
+                    value: Value::Empty,
+                },
+                true,
+                PeerPlane::Recovery,
+            ),
+            (
+                PeerMessage::CatchUp { from: Slot(0) },
+                true,
+                PeerPlane::Recovery,
+            ),
         ] {
             assert_eq!(PeerPlane::classify(&message, directed), plane);
             assert!(plane.accepts(&message));
@@ -2846,7 +2895,9 @@ mod tests {
             let _sent = sent.unwrap();
             let (mut stream, _) = accepted.unwrap();
             assert_eq!(
-                inbound_hello_plane(&isolated, PeerId(1), &mut stream).await.unwrap(),
+                inbound_hello_plane(&isolated, PeerId(1), &mut stream)
+                    .await
+                    .unwrap(),
                 (PeerId(0), plane)
             );
         }
@@ -2857,7 +2908,11 @@ mod tests {
             );
             let _sent = sent.unwrap();
             let (mut stream, _) = accepted.unwrap();
-            assert!(inbound_hello_plane(receiver, PeerId(1), &mut stream).await.is_err());
+            assert!(
+                inbound_hello_plane(receiver, PeerId(1), &mut stream)
+                    .await
+                    .is_err()
+            );
         }
         assert!(PeerPlane::from_wire(3).is_err());
     }
@@ -2878,9 +2933,11 @@ mod tests {
         let mut sent = sent.unwrap();
         let (stream, _) = accepted.unwrap();
         let command = batch::build(&[test_request(1)], PeerId(0), 0).unwrap();
-        sent.write_all(&wire::encode_framed(&PeerMessage::BatchAck(BatchId::of(&command))).unwrap())
-            .await
-            .unwrap();
+        sent.write_all(
+            &wire::encode_framed(&PeerMessage::BatchAck(BatchId::of(&command))).unwrap(),
+        )
+        .await
+        .unwrap();
         let (worker, mut events) = mpsc::channel(1);
         let handshakes = Arc::new(Semaphore::new(1));
         let readers = Arc::new(std::array::from_fn(|_| Arc::new(Semaphore::new(1))));

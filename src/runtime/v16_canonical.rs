@@ -911,7 +911,10 @@ mod tests {
                 .arg(std::env::current_exe().unwrap())
                 .status()
                 .unwrap();
-            assert!(status.success(), "canonical TCP isolated planes smoke {args:?}");
+            assert!(
+                status.success(),
+                "canonical TCP isolated planes smoke {args:?}"
+            );
         }
     }
 
