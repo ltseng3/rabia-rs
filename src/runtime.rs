@@ -62,6 +62,66 @@ const CLIENT_BATCH_TAG: u8 = 6;
 const IO_TIMEOUT: Duration = Duration::from_secs(10);
 const MAGIC: [u8; 4] = *b"RB11";
 const POINT_BENCH_MAGIC: [u8; 4] = *b"R16Q";
+// Agreement is still value-carrying. Consensus bodies and live
+// decision broadcasts use Control; requested bodies use Data;
+// directed decision replies and catch-up requests use Recovery.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum PeerPlane {
+    Control,
+    Data,
+    Recovery,
+}
+
+impl PeerPlane {
+    const ALL: [Self; 3] = [Self::Control, Self::Data, Self::Recovery];
+
+    fn index(self) -> usize {
+        match self {
+            Self::Control => 0,
+            Self::Data => 1,
+            Self::Recovery => 2,
+        }
+    }
+
+    fn from_wire(value: u8) -> io::Result<Self> {
+        Self::ALL
+            .get(usize::from(value))
+            .copied()
+            .ok_or(invalid("unknown peer plane"))
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Control => "control",
+            Self::Data => "data",
+            Self::Recovery => "recovery",
+        }
+    }
+
+    fn classify(message: &PeerMessage, directed: bool) -> Self {
+        match message {
+            PeerMessage::Request(_) => Self::Data,
+            PeerMessage::CatchUp { .. } => Self::Recovery,
+            PeerMessage::Decision { .. } if directed => Self::Recovery,
+            PeerMessage::Decision { .. }
+            | PeerMessage::Consensus { .. }
+            | PeerMessage::BatchAck(_)
+            | PeerMessage::BatchReady(_)
+            | PeerMessage::BatchFetch(_) => Self::Control,
+        }
+    }
+
+    fn accepts(self, message: &PeerMessage) -> bool {
+        // A receiver cannot infer directed-vs-broadcast provenance for
+        // Decision from its wire bytes. Both legitimate planes are allowed.
+        self == Self::classify(message, false) || self == Self::classify(message, true)
+    }
+
+    fn share(self, total: usize) -> usize {
+        total / Self::ALL.len() + usize::from(self == Self::Control) * (total % Self::ALL.len())
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Node {
     pub peer: SocketAddr,
@@ -76,6 +136,7 @@ pub struct Cluster {
     spreader: bool,
     idle_proposals: bool,
     weak_mvc_all: bool,
+    peer_planes: bool,
     policy: Option<crate::v16_policy::Policy>,
 }
 fn invalid(s: &str) -> io::Error {
@@ -122,6 +183,7 @@ impl Cluster {
             spreader: false,
             idle_proposals: true,
             weak_mvc_all: false,
+            peer_planes: false,
             policy: None,
         })
     }
@@ -138,6 +200,7 @@ impl Cluster {
         u8::from(self.spreader)
             | (u8::from(!self.idle_proposals) << 1)
             | (u8::from(self.weak_mvc_all) << 2)
+            | (u8::from(self.peer_planes) << 3)
     }
 }
 async fn read_frame_into(s: &mut (impl AsyncRead + Unpin), b: &mut Vec<u8>) -> io::Result<()> {
@@ -182,7 +245,12 @@ async fn write_frame(s: &mut TcpStream, b: &[u8]) -> io::Result<()> {
     s.write_u16(b.len() as u16).await?;
     s.write_all(b).await
 }
-async fn outbound_connect(c: &Cluster, own: PeerId, peer: PeerId) -> io::Result<TcpStream> {
+async fn outbound_connect_plane(
+    c: &Cluster,
+    own: PeerId,
+    peer: PeerId,
+    plane: PeerPlane,
+) -> io::Result<TcpStream> {
     let mut s = TcpStream::connect(c.nodes[peer.0 as usize].peer).await?;
     s.set_nodelay(true)?;
     s.write_all(&c.peer_magic()).await?;
@@ -196,9 +264,22 @@ async fn outbound_connect(c: &Cluster, own: PeerId, peer: PeerId) -> io::Result<
     if let Some(policy) = c.policy {
         s.write_all(policy.peer_descriptor()).await?;
     }
+    if c.peer_planes {
+        s.write_u8(plane.index() as u8).await?;
+    }
     Ok(s)
 }
-async fn inbound_hello(c: &Cluster, own: PeerId, s: &mut TcpStream) -> io::Result<PeerId> {
+
+#[cfg(test)]
+async fn outbound_connect(c: &Cluster, own: PeerId, peer: PeerId) -> io::Result<TcpStream> {
+    outbound_connect_plane(c, own, peer, PeerPlane::Control).await
+}
+
+async fn inbound_hello_plane(
+    c: &Cluster,
+    own: PeerId,
+    s: &mut TcpStream,
+) -> io::Result<(PeerId, PeerPlane)> {
     let mut magic = [0; 4];
     s.read_exact(&mut magic).await?;
     if magic != c.peer_magic() {
@@ -235,25 +316,40 @@ async fn inbound_hello(c: &Cluster, own: PeerId, s: &mut TcpStream) -> io::Resul
             return Err(invalid("point benchmark policy mismatch"));
         }
     }
-    Ok(sender)
+    let plane = if c.peer_planes {
+        PeerPlane::from_wire(s.read_u8().await?)?
+    } else {
+        PeerPlane::Control
+    };
+    Ok((sender, plane))
 }
+
+#[cfg(test)]
+async fn inbound_hello(c: &Cluster, own: PeerId, s: &mut TcpStream) -> io::Result<PeerId> {
+    Ok(inbound_hello_plane(c, own, s).await?.0)
+}
+
 // Charge each destination for the complete framed bytes. A permit is held
 // through queueing, coalescing, partial writes and reconnect/retry.
 struct QueuedFrame {
     frame: SharedPayload,
+    queued: Option<Instant>,
     _credit: QueueCredit,
 }
 struct PeerWriter {
     tx: mpsc::Sender<QueuedFrame>,
     bytes: Arc<Semaphore>,
     stats: Arc<QueueStats>,
+    plane_stats: Option<Arc<QueueStats>>,
 }
 async fn peer_writer(
     c: Arc<Cluster>,
     own: PeerId,
     peer: PeerId,
+    plane: PeerPlane,
     mut rx: mpsc::Receiver<QueuedFrame>,
     batch: usize,
+    stats: Option<Arc<QueueStats>>,
 ) {
     let mut stream = None;
     let mut frames = Vec::with_capacity(batch);
@@ -265,11 +361,22 @@ async fn peer_writer(
                 Err(_) => break,
             }
         }
+        let started = stats.as_ref().map(|_| Instant::now());
+        if let Some(stats) = &stats {
+            for frame in &frames {
+                if let Some(queued) = frame.queued {
+                    stats.queued(queued.elapsed().as_nanos());
+                }
+            }
+        }
         loop {
             if stream.is_none() {
-                match timeout(IO_TIMEOUT, outbound_connect(&c, own, peer)).await {
+                match timeout(IO_TIMEOUT, outbound_connect_plane(&c, own, peer, plane)).await {
                     Ok(Ok(s)) => stream = Some(s),
                     _ => {
+                        if let Some(stats) = &stats {
+                            stats.connect_retry();
+                        }
                         sleep(Duration::from_millis(200)).await;
                         continue;
                     }
@@ -285,7 +392,17 @@ async fn peer_writer(
                 break;
             }
             // May have delivered a partial/complete frame. Retry is duplicate-safe.
+            if let Some(stats) = &stats {
+                stats.write_retry();
+            }
             stream = None;
+        }
+        if let (Some(stats), Some(started)) = (&stats, started) {
+            stats.sent(
+                frames.len(),
+                frames.iter().map(|frame| frame.frame.as_slice().len()).sum(),
+                started.elapsed().as_nanos(),
+            );
         }
         frames.clear();
     }
@@ -307,6 +424,14 @@ async fn write_peer_batch(stream: &mut TcpStream, frames: &[QueuedFrame]) -> io:
     Ok(())
 }
 
+enum ReaderAdmission {
+    Legacy(OwnedSemaphorePermit),
+    Isolated {
+        handshake: OwnedSemaphorePermit,
+        readers: Arc<[Arc<Semaphore>; 3]>,
+    },
+}
+
 async fn peer_reader(
     c: Arc<Cluster>,
     own: PeerId,
@@ -314,10 +439,24 @@ async fn peer_reader(
     workers: Arc<LaneSenders>,
     metrics: Arc<Metrics>,
     retained: Arc<BytePool>,
+    admission: ReaderAdmission,
 ) -> io::Result<()> {
-    let sender = timeout(IO_TIMEOUT, inbound_hello(&c, own, &mut s))
+    let (sender, plane) = timeout(IO_TIMEOUT, inbound_hello_plane(&c, own, &mut s))
         .await
         .map_err(io::Error::other)??;
+    // Bulk readers cannot occupy active control-reader permits. The
+    // pre-handshake pool is common and separately bounded.
+    let _reader = match admission {
+        ReaderAdmission::Legacy(permit) => permit,
+        ReaderAdmission::Isolated { handshake, readers } => {
+            let permit = readers[plane.index()]
+                .clone()
+                .try_acquire_owned()
+                .map_err(|_| invalid("peer plane readers saturated"))?;
+            drop(handshake);
+            permit
+        }
+    };
     // Keep prefetched bytes across frames; no allocation per frame.
     let mut reader = BufReader::with_capacity(32 * 1024, s);
     let mut bytes = Vec::with_capacity(wire::LEGACY_FRAME);
@@ -344,6 +483,9 @@ async fn peer_reader(
             }
             Err(_) => return Err(invalid("peer frame")),
         };
+        if c.peer_planes && !plane.accepts(&m) {
+            return Err(invalid("message on wrong peer plane"));
+        }
         let (lane, message) = local_message(m, c.lanes);
         // Await space on ingress instead of discarding TCP-delivered frames.
         // This stalls only the corresponding reader; Tokio keeps writers and
@@ -723,6 +865,7 @@ struct Metrics {
     batch_replays: AtomicU64,
     dropped: AtomicU64,
     peer_queues: Vec<Arc<QueueStats>>,
+    peer_plane_queues: [Vec<Arc<QueueStats>>; 3],
     ingress_waits: AtomicU64,
     admitted_ops: AtomicU64,
     rejected_ops: AtomicU64,
@@ -1590,7 +1733,7 @@ impl Merger {
                             sum(|s| s.future_consensus_replayed),
                             sum(|s| s.future_consensus_superseded),
                             format_args!(
-                                " admission_live_bytes={} retained_client_refusals={} retained_peer_refusals={} retained_client_charged_bytes={} retained_peer_charged_bytes={} future_consensus_bytes={} future_consensus_count_drops={} future_consensus_byte_drops={} future_consensus_slot_drops={} catchup_pages={} catchup_bytes={} binary_submitted_body_bytes={} binary_submitted_batches={} binary_combined_batches={} binary_merge_fallbacks={} canonical_repack_windows={} canonical_repack_chunks={}{}{}",
+                                " admission_live_bytes={} retained_client_refusals={} retained_peer_refusals={} retained_client_charged_bytes={} retained_peer_charged_bytes={} future_consensus_bytes={} future_consensus_count_drops={} future_consensus_byte_drops={} future_consensus_slot_drops={} catchup_pages={} catchup_bytes={} binary_submitted_body_bytes={} binary_submitted_batches={} binary_combined_batches={} binary_merge_fallbacks={} canonical_repack_windows={} canonical_repack_chunks={}{}{}{}",
                                 self.admission_bytes.0 - self.admission_bytes.1.available_permits(),
                                 self.metrics
                                     .retained_client_refusals
@@ -1617,6 +1760,7 @@ impl Merger {
                                     .load(Ordering::Relaxed),
                                 self.metrics.canonical_repack_chunks.load(Ordering::Relaxed),
                                 peer_queue::fields(&self.metrics.peer_queues, self.own.0),
+                                peer_plane_fields(&self.metrics.peer_plane_queues, self.own.0),
                                 self.metrics.profile_fields()
                             ),
                         );
@@ -1632,6 +1776,24 @@ impl Merger {
         Err(invalid("merger channel closed"))
     }
 }
+fn peer_plane_fields(planes: &[Vec<Arc<QueueStats>>; 3], own: u16) -> String {
+    let mut out = String::new();
+    for plane in PeerPlane::ALL {
+        let queues = &planes[plane.index()];
+        if !queues.is_empty() {
+            let prefix = format!("outbound_{}", plane.name());
+            out.push_str(&peer_queue::named_fields(
+                queues,
+                own,
+                &format!("peerq_{}", plane.name()),
+                &prefix,
+            ));
+            out.push_str(&peer_queue::writer_fields(queues, own, &prefix));
+        }
+    }
+    out
+}
+
 fn enqueue(
     writers: &[Option<PeerWriter>],
     peer: PeerId,
@@ -1645,19 +1807,30 @@ fn enqueue(
         let charge = u32::try_from(frame.capacity()).map_err(io::Error::other)?;
         let Ok(credit) = writer.bytes.clone().try_acquire_many_owned(charge) else {
             writer.stats.byte_drop();
+            if let Some(plane) = &writer.plane_stats {
+                plane.byte_drop();
+            }
             metrics.dropped.fetch_add(1, Ordering::Relaxed);
             return Ok(());
         };
         match writer.tx.try_reserve() {
             Ok(slot) => {
-                let credit = writer.stats.track(charge, credit);
+                let credit = writer.stats.track(charge, credit, writer.plane_stats.as_ref());
                 slot.send(QueuedFrame {
                     frame,
+                    queued: if writer.plane_stats.is_some() {
+                        metrics.stamp()
+                    } else {
+                        None
+                    },
                     _credit: credit,
                 });
             }
             Err(mpsc::error::TrySendError::Full(_)) => {
                 writer.stats.count_drop();
+                if let Some(plane) = &writer.plane_stats {
+                    plane.count_drop();
+                }
                 metrics.dropped.fetch_add(1, Ordering::Relaxed);
             }
             Err(mpsc::error::TrySendError::Closed(_)) => {
@@ -1670,22 +1843,29 @@ fn enqueue(
 type PeerWriters = Vec<Option<PeerWriter>>;
 async fn dispatch(
     mut outgoing: mpsc::Receiver<NetWork>,
-    writers: Arc<PeerWriters>,
+    writers: Arc<[PeerWriters; 3]>,
     metrics: Arc<Metrics>,
+    isolated: bool,
 ) -> io::Result<()> {
     while let Some(work) = outgoing.recv().await {
         let (destination, message) = match work {
             NetWork::Send(peer, m) => (Some(peer), m),
             NetWork::Broadcast(m) => (None, m),
         };
+        let plane = if isolated {
+            PeerPlane::classify(&message, destination.is_some())
+        } else {
+            PeerPlane::Control
+        };
+        let writers = &writers[plane.index()];
         let bytes = wire::encode_framed(&message).map_err(|_| invalid("encoded peer frame"))?;
         let frame = SharedPayload::from_vec(bytes, MAX_FRAME + wire::PEER_PREFIX)
             .ok_or(invalid("encoded frame length"))?;
         if let Some(peer) = destination {
-            enqueue(&writers, peer, frame, &metrics)?;
+            enqueue(writers, peer, frame, &metrics)?;
         } else {
             for i in 0..writers.len() {
-                enqueue(&writers, PeerId(i as u16), frame.share(), &metrics)?;
+                enqueue(writers, PeerId(i as u16), frame.share(), &metrics)?;
             }
         }
     }
@@ -1703,38 +1883,78 @@ async fn peer_service(
     let listener = TcpListener::bind(c.nodes[own.0 as usize].peer).await?;
     let queue = setting("RABIA_QUEUE_CAPACITY", DEFAULT_QUEUE, MAX_QUEUE)?;
     let largest = MAX_FRAME + wire::PEER_PREFIX;
-    // Size the default for legacy traffic with independent hard bounds.
+    let plane_count = if c.peer_planes {
+        PeerPlane::ALL.len()
+    } else {
+        1
+    };
+    if queue < plane_count {
+        return Err(invalid("peer queue slots cannot cover all planes"));
+    }
+    // Preserve the single configured per-destination framed-byte ceiling.
+    // Every plane must independently hold at least one largest frame.
+    let minimum = largest * plane_count;
     let default_bytes = (queue + batch)
         .saturating_mul(wire::LEGACY_FRAME + wire::PEER_PREFIX)
-        .clamp(largest, DEFAULT_PEER_QUEUE_BYTES);
+        .clamp(minimum, DEFAULT_PEER_QUEUE_BYTES.max(minimum));
     let byte_limit = setting_range(
         "RABIA_PEER_QUEUE_BYTES",
         default_bytes,
-        largest,
+        minimum,
         MAX_BYTE_SETTING,
     )?;
-    let mut writers = Vec::new();
-    for i in 0..c.nodes.len() {
-        if i == own.0 as usize {
-            writers.push(None);
-            continue;
+    let mut writers: [PeerWriters; 3] = std::array::from_fn(|_| Vec::new());
+    for plane in PeerPlane::ALL.into_iter().take(plane_count) {
+        let (plane_queue, plane_bytes, plane_batch) = if c.peer_planes {
+            (
+                plane.share(queue),
+                plane.share(byte_limit),
+                plane.share(batch.max(plane_count)),
+            )
+        } else {
+            (queue, byte_limit, batch)
+        };
+        let peers = &mut writers[plane.index()];
+        for i in 0..c.nodes.len() {
+            if i == own.0 as usize {
+                peers.push(None);
+                continue;
+            }
+            let (send, recv) = mpsc::channel(plane_queue);
+            let stats = c
+                .peer_planes
+                .then(|| metrics.peer_plane_queues[plane.index()][i].clone());
+            peers.push(Some(PeerWriter {
+                tx: send,
+                bytes: Arc::new(Semaphore::new(plane_bytes)),
+                stats: metrics.peer_queues[i].clone(),
+                plane_stats: stats.clone(),
+            }));
+            tokio::spawn(peer_writer(
+                c.clone(),
+                own,
+                PeerId(i as u16),
+                plane,
+                recv,
+                plane_batch,
+                stats,
+            ));
         }
-        let (send, recv) = mpsc::channel(queue);
-        writers.push(Some(PeerWriter {
-            tx: send,
-            bytes: Arc::new(Semaphore::new(byte_limit)),
-            stats: metrics.peer_queues[i].clone(),
-        }));
-        tokio::spawn(peer_writer(c.clone(), own, PeerId(i as u16), recv, batch));
     }
     let writers = Arc::new(writers);
     // Each consensus worker has its own dispatch task/queue. Tasks may
-    // execute concurrently on the peer runtime; per-lane order is preserved.
+    // execute concurrently on the peer runtime; per-lane order is preserved
+    // within each plane, but no cross-plane arrival order is promised.
     let mut dispatchers = tokio::task::JoinSet::new();
     for rx in outgoing {
-        dispatchers.spawn(dispatch(rx, writers.clone(), metrics.clone()));
+        dispatchers.spawn(dispatch(rx, writers.clone(), metrics.clone(), c.peer_planes));
     }
     let slots = Arc::new(Semaphore::new(c.nodes.len() * 2 + 8));
+    let readers = c.peer_planes.then(|| {
+        Arc::new(std::array::from_fn(|_| {
+            Arc::new(Semaphore::new(c.nodes.len() * 2 + 8))
+        }))
+    });
     let recovery_ms = setting("RABIA_RECOVERY_INTERVAL_MS", 200, 60_000)?;
     let mut tick = interval(Duration::from_millis(recovery_ms as u64));
     tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
@@ -1745,7 +1965,12 @@ async fn peer_service(
                 if let Ok(permit)=slots.clone().try_acquire_owned(){
                     let c=c.clone();let workers=workers.clone();let metrics=metrics.clone();
                     let retained=retained.clone();
-                    tokio::spawn(async move{let _permit=permit;let _=peer_reader(c,own,s,workers,metrics,retained).await;});
+                    let admission = if let Some(readers) = &readers {
+                        ReaderAdmission::Isolated { handshake: permit, readers: readers.clone() }
+                    } else {
+                        ReaderAdmission::Legacy(permit)
+                    };
+                    tokio::spawn(async move{let _=peer_reader(c,own,s,workers,metrics,retained,admission).await;});
                 }
             }
             result=dispatchers.join_next()=>{
@@ -1850,6 +2075,8 @@ async fn serve_mode(
         .ok_or(invalid("local ID"))?
         .clone();
     c.weak_mvc_all = setting_range("RABIA_WEAK_MVC_ALL", 0, 0, 1)? == 1;
+    c.peer_planes = setting_range("RABIA_PEER_PLANES", 0, 0, 1)? == 1;
+    eprintln!("EXPERIMENT peer_planes={}", u8::from(c.peer_planes));
     let ordered_point = setting_range("RABIA_V16_POINT_BENCH", 0, 0, 1)? == 1;
     if canonical.is_some() && ordered_point {
         return Err(invalid("cannot combine canonical and point backends"));
@@ -2002,6 +2229,15 @@ async fn serve_mode(
         peer_queues: (0..c.nodes.len())
             .map(|_| Arc::new(QueueStats::default()))
             .collect(),
+        peer_plane_queues: std::array::from_fn(|_| {
+            if c.peer_planes {
+                (0..c.nodes.len())
+                    .map(|_| Arc::new(QueueStats::default()))
+                    .collect()
+            } else {
+                Vec::new()
+            }
+        }),
         ..Metrics::default()
     });
     let progress = Arc::new(Progress::default());
@@ -2412,6 +2648,7 @@ mod tests {
             tx,
             bytes: budget.clone(),
             stats: Arc::new(QueueStats::default()),
+            plane_stats: None,
         })];
         let metrics = Metrics::default();
         let frame = SharedPayload::from_vec(vec![1; 6], 10).unwrap();
@@ -2429,6 +2666,72 @@ mod tests {
     }
 
     #[test]
+    fn isolated_plane_queues_partition_budget_and_preserve_control_credit() {
+        let budget = 30;
+        let aggregate = Arc::new(QueueStats::default());
+        let metrics = Metrics::default();
+        let mut writers: [PeerWriters; 3] = std::array::from_fn(|_| Vec::new());
+        let mut readers = Vec::new();
+        let mut stats = Vec::new();
+        for plane in PeerPlane::ALL {
+            let (tx, rx) = mpsc::channel(1);
+            let plane_stats = Arc::new(QueueStats::default());
+            writers[plane.index()].push(Some(PeerWriter {
+                tx,
+                bytes: Arc::new(Semaphore::new(plane.share(budget))),
+                stats: aggregate.clone(),
+                plane_stats: Some(plane_stats.clone()),
+            }));
+            readers.push(rx);
+            stats.push(plane_stats);
+        }
+        for total in [3, 4, 5, 16, 1024, budget] {
+            assert_eq!(
+                PeerPlane::ALL.into_iter().map(|plane| plane.share(total)).sum::<usize>(),
+                total
+            );
+        }
+        let bulk = SharedPayload::from_vec(vec![1; 10], 10).unwrap();
+        for plane in [PeerPlane::Data, PeerPlane::Recovery] {
+            enqueue(&writers[plane.index()], PeerId(0), bulk.share(), &metrics).unwrap();
+            // These receivers are intentionally not draining.
+            enqueue(&writers[plane.index()], PeerId(0), bulk.share(), &metrics).unwrap();
+        }
+        enqueue(&writers[PeerPlane::Control.index()], PeerId(0), bulk, &metrics).unwrap();
+        assert_eq!(metrics.dropped.load(Ordering::Relaxed), 2);
+        let control = readers[PeerPlane::Control.index()].try_recv().unwrap();
+        let total = peer_queue::fields(&[Arc::new(QueueStats::default()), aggregate.clone()], 0);
+        assert!(total.contains(" peerq_1_live_bytes=30 "));
+        let control_stats = peer_queue::fields(&[Arc::new(QueueStats::default()), stats[0].clone()], 0);
+        assert!(control_stats.contains(" peerq_1_byte_drops=0 "));
+        drop(control);
+        drop(readers);
+        let total = peer_queue::fields(&[Arc::new(QueueStats::default()), aggregate], 0);
+        assert!(total.contains(" peerq_1_live_bytes=0 "));
+    }
+
+    #[test]
+    fn peer_plane_classes_distinguish_live_and_recovery_decisions() {
+        let command = batch::build(&[test_request(1)], PeerId(0), 0).unwrap();
+        let id = BatchId::of(&command);
+        for (message, directed, plane) in [
+            (PeerMessage::Request(command.clone()), false, PeerPlane::Data),
+            (PeerMessage::BatchAck(id), true, PeerPlane::Control),
+            (PeerMessage::BatchReady(id), false, PeerPlane::Control),
+            (PeerMessage::BatchFetch(id), true, PeerPlane::Control),
+            (PeerMessage::Consensus { slot: Slot(0), message: crate::Message::Proposal(command) }, false, PeerPlane::Control),
+            (PeerMessage::Decision { slot: Slot(0), value: Value::Empty }, false, PeerPlane::Control),
+            (PeerMessage::Decision { slot: Slot(0), value: Value::Empty }, true, PeerPlane::Recovery),
+            (PeerMessage::CatchUp { from: Slot(0) }, true, PeerPlane::Recovery),
+        ] {
+            assert_eq!(PeerPlane::classify(&message, directed), plane);
+            assert!(plane.accepts(&message));
+        }
+        assert!(!PeerPlane::Data.accepts(&PeerMessage::BatchAck(id)));
+        assert!(!PeerPlane::Control.accepts(&PeerMessage::CatchUp { from: Slot(0) }));
+    }
+
+    #[test]
     fn peer_stats_classify_count_and_byte_refusals() {
         let (tx, mut rx) = mpsc::channel(1);
         let stats = Arc::new(QueueStats::default());
@@ -2438,6 +2741,7 @@ mod tests {
                 tx,
                 bytes: Arc::new(Semaphore::new(10)),
                 stats: stats.clone(),
+                plane_stats: None,
             }),
         ];
         let metrics = Metrics::default();
@@ -2522,6 +2826,86 @@ mod tests {
         .unwrap()
         .unwrap_err();
         assert_eq!(error.to_string(), "bad handshake");
+    }
+
+    #[tokio::test]
+    async fn plane_handshake_negotiates_mode_and_binds_each_connection() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut legacy = Cluster::parse(
+            "1\n2\n127.0.0.1:10000 127.0.0.1:10001\n127.0.0.1:10002 127.0.0.1:10003\n127.0.0.1:10004 127.0.0.1:10005\n",
+        )
+        .unwrap();
+        legacy.nodes[1].peer = listener.local_addr().unwrap();
+        let mut isolated = legacy.clone();
+        isolated.peer_planes = true;
+        for plane in PeerPlane::ALL {
+            let (sent, accepted) = tokio::join!(
+                outbound_connect_plane(&isolated, PeerId(0), PeerId(1), plane),
+                listener.accept()
+            );
+            let _sent = sent.unwrap();
+            let (mut stream, _) = accepted.unwrap();
+            assert_eq!(
+                inbound_hello_plane(&isolated, PeerId(1), &mut stream).await.unwrap(),
+                (PeerId(0), plane)
+            );
+        }
+        for (sender, receiver) in [(&legacy, &isolated), (&isolated, &legacy)] {
+            let (sent, accepted) = tokio::join!(
+                outbound_connect_plane(sender, PeerId(0), PeerId(1), PeerPlane::Control),
+                listener.accept()
+            );
+            let _sent = sent.unwrap();
+            let (mut stream, _) = accepted.unwrap();
+            assert!(inbound_hello_plane(receiver, PeerId(1), &mut stream).await.is_err());
+        }
+        assert!(PeerPlane::from_wire(3).is_err());
+    }
+
+    #[tokio::test]
+    async fn isolated_peer_reader_rejects_wrong_plane_before_lane_delivery() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut cluster = Cluster::parse(
+            "1\n2\n127.0.0.1:10000 127.0.0.1:10001\n127.0.0.1:10002 127.0.0.1:10003\n127.0.0.1:10004 127.0.0.1:10005\n",
+        )
+        .unwrap();
+        cluster.peer_planes = true;
+        cluster.nodes[1].peer = listener.local_addr().unwrap();
+        let (sent, accepted) = tokio::join!(
+            outbound_connect_plane(&cluster, PeerId(0), PeerId(1), PeerPlane::Data),
+            listener.accept()
+        );
+        let mut sent = sent.unwrap();
+        let (stream, _) = accepted.unwrap();
+        let command = batch::build(&[test_request(1)], PeerId(0), 0).unwrap();
+        sent.write_all(&wire::encode_framed(&PeerMessage::BatchAck(BatchId::of(&command))).unwrap())
+            .await
+            .unwrap();
+        let (worker, mut events) = mpsc::channel(1);
+        let handshakes = Arc::new(Semaphore::new(1));
+        let readers = Arc::new(std::array::from_fn(|_| Arc::new(Semaphore::new(1))));
+        let error = timeout(
+            IO_TIMEOUT,
+            peer_reader(
+                Arc::new(cluster),
+                PeerId(1),
+                stream,
+                Arc::new(vec![worker]),
+                Arc::new(Metrics::default()),
+                BytePool::new(MAX_FRAME + BODY_OVERHEAD),
+                ReaderAdmission::Isolated {
+                    handshake: handshakes.clone().try_acquire_owned().unwrap(),
+                    readers: readers.clone(),
+                },
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap_err();
+        assert_eq!(error.to_string(), "message on wrong peer plane");
+        assert!(events.try_recv().is_err());
+        assert_eq!(handshakes.available_permits(), 1);
+        assert_eq!(readers[PeerPlane::Data.index()].available_permits(), 1);
     }
 
     #[tokio::test]

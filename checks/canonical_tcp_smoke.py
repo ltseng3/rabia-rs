@@ -363,6 +363,7 @@ def local(args, out):
         "RABIA_CANONICAL_TEST_VALUE_BYTES": str(args.value_pool_mib * 1024 * 1024),
         "RABIA_CANONICAL_TEST_ENCODER_SLOTS": str(args.encoder_slots),
         "RABIA_CANONICAL_TEST_REPACK_OPS": str(args.repack_ops),
+        "RABIA_PEER_PLANES": str(int(args.peer_planes)),
         "RABIA_PIPELINE_LANES": str(args.lanes),
         "RABIA_CONSENSUS_WORKERS": str(min(args.lanes, 4)),
         "RABIA_WEAK_MVC_ALL": "0",
@@ -413,6 +414,10 @@ def local(args, out):
         else:
             scenario(addrs, not args.skip_pressure,
                      (lambda i: stop(processes[i])) if args.crash_one else None)
+        if args.peer_planes:
+            for log in logs:
+                log.flush()
+                assert "EXPERIMENT peer_planes=1" in Path(log.name).read_text()
         if args.repack_ops:
             for log in logs:
                 log.flush()
@@ -445,6 +450,8 @@ def main():
     parser.add_argument("--remote-config", type=Path, help="already-running fresh private fixture")
     parser.add_argument("--skip-pressure", action="store_true", help="nondefault reply budget")
     parser.add_argument("--encoder-slots", type=int, default=0)
+    parser.add_argument("--peer-planes", action="store_true",
+                        help="isolated peer transport connections")
     parser.add_argument("--repack-ops", type=int, default=0,
                         help="opt-in inline repack operation cap")
     parser.add_argument("--native-load", action="store_true", help="CI native-client child scenario")

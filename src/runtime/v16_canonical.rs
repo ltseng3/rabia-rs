@@ -895,6 +895,26 @@ mod tests {
         assert!(status.success(), "canonical TCP split model smoke");
     }
 
+    #[test]
+    fn canonical_tcp_isolated_planes_process_smoke() {
+        let driver =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("checks/canonical_tcp_smoke.py");
+        for args in [
+            ["--model-rounds", "24", "--repack-ops", "2"],
+            ["--crash-one", "--encoder-slots", "8", "--skip-pressure"],
+        ] {
+            let status = std::process::Command::new("python3")
+                .arg(&driver)
+                .args(["--replicas", "3", "--lanes", "4", "--peer-planes"])
+                .args(args)
+                .arg("--binary")
+                .arg(std::env::current_exe().unwrap())
+                .status()
+                .unwrap();
+            assert!(status.success(), "canonical TCP isolated planes smoke {args:?}");
+        }
+    }
+
     // Execute the exact library implementation used by the native binary
     // in a child process against the same real TCP fixture used in CI.
     #[test]

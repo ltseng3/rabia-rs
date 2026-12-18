@@ -6104,3 +6104,81 @@ failed. Apply those exact edits. Also retarget the old delete-on-error
 negative mutation to the new staging-return signature after formal run
 50194426645 found no matching old anchor. All 56 application anchors checked
 unique; require the full mutation suite, not merely source-anchor matching.
+
+### Experimental communication-plane isolation (candidate)
+
+Set `RABIA_PEER_PLANES=1` on every replica (default zero retains the original
+single connection). The existing handshake now negotiates that bit and, only
+in isolated mode, one validated plane byte after the existing identity and
+policy descriptor. Mixed modes and invalid classes fail closed. Identity
+checks remain static configuration/IP checks on a trusted experimental LAN,
+not cryptographic authentication. There is no change to the agreement engine,
+command-carrying consensus, peer body codec, global decision order, recovery
+algorithm or the default application backend.
+
+| Plane | Existing messages |
+|---|---|
+| Control | All Consensus variants (still value-carrying), BatchAck, BatchReady, BatchFetch, live broadcast Decision |
+| Data | Request (ordinary propagation and fetched bodies) |
+| Recovery | CatchUp and directed Decision responses (including catch-up pages) |
+
+A received Decision is valid on either Control or Recovery because its
+existing frame does not encode broadcast/direct provenance. Other messages
+are exhaustively classified; receiving on the wrong plane closes that
+connection before lane delivery. Each destination has independent queue,
+writer task, TCP connection, retry loop and credit on each plane, so a stuck
+bulk write cannot occupy the control writer or its reserved queue bytes.
+The existing RABIA_PEER_QUEUE_BYTES ceiling and RABIA_QUEUE_CAPACITY are
+partitioned by thirds, with any remainder assigned to Control. Enabling the
+mode requires room for at least one largest frame and one slot per plane;
+no 3x multiplication of the outbound framed-byte limit. Writer batch sizes
+are partitioned as well (minimum one per plane). Queue and in-flight credits
+are returned only when frames are retired. Independent active-reader permits
+prevent data/recovery readers occupying the control reader allowance, while
+a shared bounded handshake pool limits pre-identity work. Reader scratch,
+socket buffers and connection metadata are a separate cost: at most
+3*(2*N+8) active admitted readers plus 2*N+8 handshakes, with each active
+reader retaining a 32KiB BufReader and at most one frame scratch allocation
+plus normal retained-body accounting. In single-plane mode the old active
+connection limit applies. These are requested/structural limits, not an RSS
+or kernel-buffer theorem. Plane byte quota applies to queue+writer bytes,
+not dispatch's transient encode allocation or the shared retained-body pool.
+
+Preserve aggregate queue telemetry and add per-plane/per-peer count and byte
+refusals, live and peak charged bytes/messages, and aggregate successful
+frames/bytes, connect/write retry counts, service duration (dequeue to complete
+write, including retry), and sampled queue age (enable RABIA_PROFILE=1).
+A successful TCP write is not proof of remote application. Counters are
+observational, not synchronization. Class checks and queue-reservation tests
+cover mixed-mode handshake, all plane IDs, wrong-plane rejection before lane
+delivery, simultaneous stalled bulk queues, control capacity and credit
+release. Real TCP fixture tests cover the isolated split-model path and a
+3-node majority run after one process stops. The independent order/application
+proofs remain required; network scheduling and codec correspondence are not
+formally proved by these tests.
+
+Tradeoffs: a blocked recovery writer no longer head-of-line blocks live
+consensus on its TCP connection; separate queues also protect control credit.
+TCP flow control, retransmission and batch round trips become class-local,
+but cross-plane reordering is intentional. No global FIFO across classes is
+assumed. Consensus itself still sends bodies, and lane ingress, dispatcher,
+worker CPU, NIC, allocator, and retained body pool remain shared. Fixed thirds
+may strand credits when one plane is idle; two additional connections per
+peer direction increase sockets, handshake/reader buffers, and scheduling.
+Extra observational atomics and optional timestamps cost CPU. The default
+single-plane route retains logical policy but carries a small additional
+queue metadata field; benchmark its regression too. Separate task scheduling
+avoids absolute-priority starvation, but liveness is not proved and fairness
+still depends on scheduling/network progress. No physical speedup claimed.
+
+Run `python3 checks/canonical_tcp_smoke.py --replicas 3 --lanes 4 --peer-planes --repack-ops 2 --model-rounds 24`
+and `python3 checks/canonical_tcp_smoke.py --replicas 3 --lanes 4 --peer-planes --crash-one --encoder-slots 8 --skip-pressure`.
+For physical CloudLab qualification, use exclusive allocated hosts and pinned
+worktrees. Begin with short (e.g. 5s) bounded experiments; do not launch a long
+saturation test until finite retained-history budgets and exhaustion behavior
+are established. Compare matched single-plane/isolated queue-byte ceilings,
+steady state and injected slow receiver/recovery, healthy and failed-peer
+scenarios, control queue age/tail latency, recovery completion time, goodput,
+CPU/op, allocation rate and per-plane credit pressure. Current private fixture
+is not a production etcd v3 API server: lease/watch/Txn/MVCC historical reads,
+compaction, crash recovery/durability and authenticated membership remain open.
