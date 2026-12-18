@@ -333,7 +333,10 @@ impl CanonicalRouter {
     }
 
     async fn repacked(&mut self, groups: Vec<Group>, work: Repacked) -> io::Result<()> {
-        let Repacked { chunks, mut replies } = work;
+        let Repacked {
+            chunks,
+            mut replies,
+        } = work;
         let mut group = 0;
         let mut offset = 0;
         // Serialize chunks through actual ordered completion, including

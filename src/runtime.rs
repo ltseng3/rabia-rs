@@ -1612,7 +1612,9 @@ impl Merger {
                                     .load(Ordering::Relaxed),
                                 self.metrics.binary_combined_batches.load(Ordering::Relaxed),
                                 self.metrics.binary_merge_fallbacks.load(Ordering::Relaxed),
-                                self.metrics.canonical_repack_windows.load(Ordering::Relaxed),
+                                self.metrics
+                                    .canonical_repack_windows
+                                    .load(Ordering::Relaxed),
                                 self.metrics.canonical_repack_chunks.load(Ordering::Relaxed),
                                 peer_queue::fields(&self.metrics.peer_queues, self.own.0),
                                 self.metrics.profile_fields()
@@ -2158,7 +2160,13 @@ async fn serve_mode(
         let m = metrics.clone();
         worker("rabia-router", fault_tx.clone(), move || {
             io_runtime("rabia-router", 1)?.block_on(v16_canonical::run_router(
-                rx, workers, pending, m, origin, lanes, (policy, repack),
+                rx,
+                workers,
+                pending,
+                m,
+                origin,
+                lanes,
+                (policy, repack),
             ))
         })?;
         worker("rabia-client", fault_tx.clone(), move || {

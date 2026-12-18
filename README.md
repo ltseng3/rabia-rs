@@ -6097,3 +6097,10 @@ Measure actual coalescing ratio, fallback reasons, queue age, per-op CPU and
 latency with 1/4/16/64/128 operation caps and matched resource policies. Replace
 the serial baseline only after a proved dependency/recipient composition design.
 No measured throughput or etcd v3 API compatibility claim.
+
+Rust 50194548253 passed both test profiles including the live split-model
+fixture and etcd oracle, and Clippy; only rustfmt (three reported changes)
+failed. Apply those exact edits. Also retarget the old delete-on-error
+negative mutation to the new staging-return signature after formal run
+50194426645 found no matching old anchor. All 56 application anchors checked
+unique; require the full mutation suite, not merely source-anchor matching.
