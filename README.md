@@ -6021,3 +6021,23 @@ The repack planner is present but not yet wired to publication. Delete staging
 reuse and communication plane isolation are separate subsequent gates. The
 production backend, consensus protocol, durability and etcd API surface are
 unchanged. Exact-tree Rust and formal qualification is required before promotion.
+
+### DeleteRange preflight staging reuse (candidate)
+
+Extend DiscardScratch with a separately retained empty match-image Vec and
+its logical requested capacity (bounded by scan_entries, delete_entries and
+change_bytes / 24). The existing preflight accepts empty storage and grows
+through the already verified bounded_entry_push; it still checks every
+limit before removing any key. Oversized requests are discarded. A broad
+non-origin success clears all staged images and retains only the allocation;
+empty deletes and error paths drop it. Exact deletes and origins pass no
+persistent stage and retain the old move-out path. The non-origin route
+shares each entry into its change image while retaining the staging allocation;
+verify logical image equivalence and charge equality rather than Arc identity.
+This adds one key/value share and corresponding drop per deleted key. It may
+lose on isolated deletes or large refcount-heavy workloads; compare repeated
+same-shape/variable-shape broad deletes, prev_kv on/off and error paths with
+CPU/op, allocations and tail latency. No extra payload copies or policy changes.
+Tests check all three descriptor addresses, empty storage and final weak-owner
+release. The new formal negative control removes the staging clear. Logical
+requested capacities are not physical allocator guarantees. No trust change.

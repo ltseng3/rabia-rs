@@ -764,10 +764,21 @@ impl DeleteScratch {
     }
 }
 
+spec fn delete_staging_ready(staging: Option<(Vec<Entry>, usize)>, limits: Limits) -> bool {
+    match staging {
+        Some((entries, requested)) => entries@.len() == 0
+            && requested <= limits.scan_entries
+            && requested <= limits.delete_entries
+            && requested <= limits.change_bytes / 24,
+        None => true,
+    }
+}
+
 struct DiscardScratch {
     changes: Option<Vec<Change>>,
     range: Option<(Vec<Entry>, usize)>,
     delete: Option<DeleteScratch>,
+    delete_staging: Option<(Vec<Entry>, usize)>,
 }
 
 impl DiscardScratch {
@@ -785,12 +796,13 @@ impl DiscardScratch {
             Some(storage) => storage.ready(limits),
             None => true,
         }
+        &&& delete_staging_ready(self.delete_staging, limits)
     }
 
     fn new(_limits: Limits) -> (out: Self)
         ensures out.ready(_limits),
     {
-        Self { changes: None, range: None, delete: None }
+        Self { changes: None, range: None, delete: None, delete_staging: None }
     }
 }
 
@@ -2348,7 +2360,8 @@ impl Application {
                     } else {
                         let mut previous = None;
                         std::mem::swap(&mut scratch.delete, &mut previous);
-                        (self.delete_range_reusing_outputs(span, *prev_kv, previous), None)
+                        (self.delete_range_reusing_outputs(span, *prev_kv, previous,
+                            &mut scratch.delete_staging, true), None)
                     }
                 },
             };
@@ -3824,15 +3837,21 @@ impl Application {
         }
     }
 
-    fn plan_delete(&self, span: &Span<'_>, prev_kv: bool) -> (out: Result<Vec<Entry>, Error>)
+    fn plan_delete(&self, span: &Span<'_>, prev_kv: bool,
+        mut matches: Vec<Entry>, mut requested: usize) -> (out: Result<(Vec<Entry>, usize), Error>)
+        requires matches@.len() == 0,
         ensures match out {
-            Ok(matches) => {
+            Ok((matches, requested)) => {
                 let keys = response_keys(matches@);
                 &&& crate::v16_application_model::span_valid(span.model())
                 &&& keys.to_set() == crate::v16_application_model::matching(self.model(), span.model())
                 &&& keys.no_duplicates()
                 &&& forall|i: int, j: int| #![trigger keys[i], keys[j]]
                     0 <= i < j < keys.len() ==> crate::v16_application_model::lex_lt(keys[i], keys[j])
+                &&& matches@.len() <= requested
+                &&& requested <= self.limits.scan_entries
+                &&& requested <= self.limits.delete_entries
+                &&& requested <= self.limits.change_bytes / 24
                 &&& matches@.len() <= self.limits.scan_entries
                 &&& matches@.len() <= self.limits.delete_entries
                 &&& entry_bytes(matches@) <= self.limits.change_bytes
@@ -3851,8 +3870,10 @@ impl Application {
             exact: matches!(span, Span::Exact(_)), prev_kv,
         }, self.limits);
         let maximum = min_reply_count(shape.scratch_entries, self.limits.change_bytes / 24);
-        let mut requested = 0;
-        let mut matches = Vec::new();
+        if requested > maximum {
+            matches = Vec::new();
+            requested = 0;
+        }
         let mut change_bytes = 0;
         let mut response_bytes = 0;
         let mut scan = self.matching(span);
@@ -3892,7 +3913,7 @@ impl Application {
         {
             let Some((key, stored)) = scan.next() else {
                 proof { assert(response_keys(matches@) =~= scan_keys(all)); }
-                return Ok(matches);
+                return Ok((matches, requested));
             };
             if matches.len() == self.limits.scan_entries { return Err(Error::ScanLimit); }
             if matches.len() == self.limits.delete_entries { return Err(Error::DeleteLimit); }
@@ -3957,14 +3978,18 @@ impl Application {
                 Ok(applied) => delete_range_success(old(self), final(self), span, prev_kv, applied),
             },
     {
-        self.delete_range_reusing_outputs(span, prev_kv, None)
+        let mut staging = None;
+        self.delete_range_reusing_outputs(span, prev_kv, None, &mut staging, false)
     }
 
     fn delete_range_reusing_outputs(&mut self, span: &Span<'_>, prev_kv: bool,
-        scratch: Option<DeleteScratch>) -> (out: Result<Applied, Error>)
+        scratch: Option<DeleteScratch>, staging: &mut Option<(Vec<Entry>, usize)>,
+        recycle: bool) -> (out: Result<Applied, Error>)
         requires match scratch { Some(storage) => storage.ready(old(self).limits), None => true },
+            delete_staging_ready(*old(staging), old(self).limits),
         ensures
             final(self).limits == old(self).limits,
+            delete_staging_ready(*final(staging), final(self).limits),
             match out {
                 Err(error) => final(self).model() == old(self).model()
                     && old(self).delete_error(span, prev_kv, error),
@@ -3973,7 +3998,15 @@ impl Application {
     {
         let ghost source = self.entries@;
         let ghost before_state = self.model();
-        let matches = self.plan_delete(span, prev_kv)?;
+        let mut old_storage = None;
+        std::mem::swap(staging, &mut old_storage);
+        let mut entries = Vec::new();
+        let mut requested = 0usize;
+        if let Some((reused, size)) = old_storage {
+            entries = reused;
+            requested = size;
+        }
+        let (matches, requested) = self.plan_delete(span, prev_kv, entries, requested)?;
         let deleted = matches.len();
         proof { response_keys(matches@).unique_seq_to_set(); }
         let revision = if deleted == 0 { self.revision }
@@ -4006,13 +4039,21 @@ impl Application {
             assert(delete_plan_ok(source, staged, keys, expected, revision));
         }
         // Same-size, same-projection reuse avoids retaining a larger shape.
-        // The staged preflight remains unchanged and owns its match images.
+        // The preflight still precedes every removal, including all errors.
         let (mut changes, mut previous) = match scratch {
             Some(storage) if storage.deleted == deleted && storage.prev_kv == prev_kv =>
                 (storage.changes, storage.previous),
             _ => (Vec::with_capacity(deleted), Vec::with_capacity(if prev_kv { deleted } else { 0 })),
         };
-        let mut pending = matches.into_iter();
+        // Origins move the staged images with no extra reference increments.
+        // Non-origins share images while retaining the descriptor allocation.
+        let mut reusable = Vec::new();
+        let mut pending = if recycle {
+            reusable = matches;
+            Vec::<Entry>::new().into_iter()
+        } else {
+            matches.into_iter()
+        };
         let mut index = 0;
         while index < deleted
             invariant
@@ -4024,13 +4065,22 @@ impl Application {
                 self.revision as int == before_state.revision,
                 self.limits == old(self).limits,
                 deleted == staged.len(), index <= deleted,
-                vstd::std_specs::iter::IteratorSpec::remaining(&pending) == staged.skip(index as int),
+                recycle ==> reusable@ == staged,
+                !recycle ==> vstd::std_specs::iter::IteratorSpec::remaining(&pending) == staged.skip(index as int),
+                requested <= self.limits.scan_entries,
+                requested <= self.limits.delete_entries,
+                requested <= self.limits.change_bytes / 24,
                 self.entries@ == source.remove_keys(keys.take(index as int).to_set()),
                 changes@.len() == index,
                 previous@.len() == if prev_kv { index as nat } else { 0nat },
                 forall|i: int| 0 <= i < index ==> {
                     let c = #[trigger] changes@[i];
-                    c.before == Some(staged[i]) && c.after.is_none() && c.ordinal as int == i && c.revision == revision
+                    &&& c.after.is_none() && c.ordinal as int == i && c.revision == revision
+                    &&& match c.before {
+                        Some(entry) => entry.key_view() == staged[i].key_view()
+                            && entry.logical() == staged[i].logical() && entry.value.is_some(),
+                        None => false,
+                    }
                 },
                 forall|i: int| 0 <= i < previous@.len() ==> {
                     let e = #[trigger] previous@[i];
@@ -4038,7 +4088,7 @@ impl Application {
                 },
             decreases deleted - index,
         {
-            let before = pending.next().unwrap();
+            let before = if recycle { reusable[index].share() } else { pending.next().unwrap() };
             if prev_kv { previous.push(before.share()); }
             self.entries.remove(key_bytes(&before.key));
             changes.push(Change { revision, ordinal: index, before: Some(before), after: None });
@@ -4057,7 +4107,12 @@ impl Application {
                 Some(entry) => entry.key_view(), None => Seq::empty(),
             });
             assert(removed =~= keys);
-            assert(deletion_images(changes@) =~= staged);
+            let images = deletion_images(changes@);
+            assert forall|i: int| 0 <= i < images.len() implies
+                image_bytes(#[trigger] images[i]) == image_bytes(#[trigger] staged[i]) by {
+                assert(images[i] == changes@[i].before->0);
+            };
+            equal_entry_charges(images, staged);
             if prev_kv {
                 assert forall|i: int| 0 <= i < previous@.len() implies
                     image_bytes(#[trigger] previous@[i]) == image_bytes(#[trigger] staged[i]) by {
@@ -4065,6 +4120,10 @@ impl Application {
                 };
                 equal_entry_charges(previous@, staged);
             }
+        }
+        if recycle && deleted != 0 {
+            reusable.clear();
+            *staging = Some((reusable, requested));
         }
         Ok(Applied { revision, response: Response::DeleteRange { deleted, previous }, changes })
     }
@@ -4393,6 +4452,7 @@ mod tests {
         let mut addresses = None;
         for cycle in 0..2u64 {
             let value = SharedPayload::from_vec(vec![cycle as u8; 16], 16).unwrap();
+            let weak = value.weak();
             let puts = [
                 Operation::Put {
                     key: b"a",
@@ -4408,6 +4468,7 @@ mod tests {
             owner
                 .install_discard(cycle * 2, Some(batch(cycle * 2 + 1, 1)), &puts)
                 .unwrap();
+            drop(value);
             owner
                 .install_discard(cycle * 2 + 1, Some(batch(cycle * 2 + 2, 1)), &delete)
                 .unwrap();
@@ -4415,7 +4476,15 @@ mod tests {
             assert!(scratch.changes.is_empty());
             assert!(scratch.previous.is_empty());
             assert_eq!(scratch.deleted, 2);
-            let actual = (scratch.changes.as_ptr(), scratch.previous.as_ptr());
+            assert_eq!(weak.strong_count(), 0);
+            let (staging, requested) = owner.scratch.delete_staging.as_ref().unwrap();
+            assert!(staging.is_empty());
+            assert_eq!(*requested, 2);
+            let actual = (
+                scratch.changes.as_ptr(),
+                scratch.previous.as_ptr(),
+                staging.as_ptr(),
+            );
             if let Some(expected) = addresses {
                 assert_eq!(actual, expected);
             }
@@ -4428,6 +4497,7 @@ mod tests {
         assert_eq!(scratch.deleted, 0);
         assert_eq!(scratch.changes.capacity(), 0);
         assert_eq!(scratch.previous.capacity(), 0);
+        assert!(owner.scratch.delete_staging.is_none());
         assert_eq!(owner.revision(), 7);
     }
 
