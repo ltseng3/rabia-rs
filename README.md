@@ -6048,3 +6048,11 @@ adapter's formatting. Apply the exact reported rustfmt diff; no executable
 semantic change. The staging executable proof step also passed in run
 50193819327, with negative mutations still in progress at this checkpoint.
 Requalify the exact tree.
+
+Formal run 50194426645 passed the executable application and other positive
+proof gates but stopped at the existing delete-mutation-on-error anchor,
+which changed when preflight began returning (matches, requested). Retarget
+exactly the same revision-mutation fault to the new call signature. Checked
+all 56 application mutation anchors are unique in this exact source. No
+mutation deleted or weakened; the full suite must reject them all.
+Rust run 50194426716 passed on the formatting-only repair.
