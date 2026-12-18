@@ -6048,3 +6048,52 @@ adapter's formatting. Apply the exact reported rustfmt diff; no executable
 semantic change. The staging executable proof step also passed in run
 50193819327, with negative mutations still in progress at this checkpoint.
 Requalify the exact tree.
+
+### Opt-in canonical repacking on the actual router (candidate)
+
+`RABIA_CANONICAL_TEST_REPACK_OPS=1..128` enables an inline-only private
+fixture; zero (default) retains original routing. Optional
+`RABIA_CANONICAL_TEST_REPACK_BYTES` bounds each chunk at or below the
+negotiated body limit. Dedicated encoding with repacking is rejected at startup.
+The router drains only presently queued groups into a window of at most
+MAX_BATCH operations, preserving arrival order and carrying at most one
+nonfitting original group. No timer is added. The qualified raw-byte planner
+validates and splits/coalesces, and the adapter checks every (group, offset)
+against original admission counts. Before publishing any fragment it reserves
+all new bodies from the existing retained pool, all chunk reply/decode charges
+from the existing reply/value budgets, and all original reply arrays under the
+original group credits. An unchanged single group avoids copying; any failed
+preparation drops the candidate allocations and submits the intact originals.
+Stricter chunk targets are optimization targets, not new semantic limits.
+
+Each new chunk receives a distinct BatchId, revalidation and registration
+before publish. The router waits for its actual ordered completion before
+publishing the next chunk, even across lanes; no partially published planning
+fallback or later piece overtaking. Exact result counts are checked and encoded
+frames transferred without copying to original group/offset destinations.
+Chunk frames retain their own credits and original arrays their original
+credits. Original operation and body admission credits and original decoded
+owners survive through all ordered chunks. No client frame is sent before the
+whole window completes, including disconnects. This does not promise atomic
+transactions or exactly-once retries after a lost connection. Unexpected
+post-publication errors are process-terminal under existing supervision.
+
+Changes src/runtime/v16_canonical.rs, src/runtime.rs, src/v16_policy.rs,
+src/v16_reply_budget.rs and checks/canonical_tcp_smoke.py. Add prepublication
+split/merge and refusal/credit rollback unit controls, an actual 3-replica,
+4-lane seeded model test with cap 2, and first-window evidence plus counters
+canonical_repack_windows/chunks. The test demands the live repack path is reached.
+No new consensus message, trusted proof assumption, or production activation.
+The raw planner and cursor's executable proof remain separate from the tested
+router mapping; a formal adapter/refinement theorem remains a future gate.
+
+This conservative integration prioritizes ordering and credit safety over
+throughput. Serial completion adds a latency round trip per fragment and stalls
+unrelated local admissions behind a window; conservative double reservation of
+decoded bodies/value/reply credit can reduce admission and trigger fallback.
+Coalescing may amortize header, consensus and per-batch overhead at high ingress
+rates. Splitting can reduce individual frame size but may worsen tail latency.
+Measure actual coalescing ratio, fallback reasons, queue age, per-op CPU and
+latency with 1/4/16/64/128 operation caps and matched resource policies. Replace
+the serial baseline only after a proved dependency/recipient composition design.
+No measured throughput or etcd v3 API compatibility claim.

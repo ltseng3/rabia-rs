@@ -362,6 +362,7 @@ def local(args, out):
         "RABIA_CANONICAL_TEST_REPLY_BYTES": str(64 * 1024 * 1024),
         "RABIA_CANONICAL_TEST_VALUE_BYTES": str(args.value_pool_mib * 1024 * 1024),
         "RABIA_CANONICAL_TEST_ENCODER_SLOTS": str(args.encoder_slots),
+        "RABIA_CANONICAL_TEST_REPACK_OPS": str(args.repack_ops),
         "RABIA_PIPELINE_LANES": str(args.lanes),
         "RABIA_CONSENSUS_WORKERS": str(min(args.lanes, 4)),
         "RABIA_WEAK_MVC_ALL": "0",
@@ -412,6 +413,11 @@ def local(args, out):
         else:
             scenario(addrs, not args.skip_pressure,
                      (lambda i: stop(processes[i])) if args.crash_one else None)
+        if args.repack_ops:
+            for log in logs:
+                log.flush()
+            assert any("rabia_canonical_repack first" in Path(log.name).read_text()
+                       for log in logs), "repack path not reached"
         for i in range(1 if args.crash_one else 0, args.replicas):
             assert processes[i].poll() is None, f"replica {i} stopped"
     except BaseException:
@@ -439,6 +445,8 @@ def main():
     parser.add_argument("--remote-config", type=Path, help="already-running fresh private fixture")
     parser.add_argument("--skip-pressure", action="store_true", help="nondefault reply budget")
     parser.add_argument("--encoder-slots", type=int, default=0)
+    parser.add_argument("--repack-ops", type=int, default=0,
+                        help="opt-in inline repack operation cap")
     parser.add_argument("--native-load", action="store_true", help="CI native-client child scenario")
     parser.add_argument("--value-pool-mib", type=int, default=0,
                         help="opt-in local decoded backing domain")
@@ -447,6 +455,8 @@ def main():
     parser.add_argument("--model-seed", type=int, default=20261217)
     parser.add_argument("--crash-one", action="store_true", help="local majority-mode test only")
     args = parser.parse_args()
+    if not 0 <= args.repack_ops <= 128 or (args.repack_ops and args.encoder_slots):
+        parser.error("repack requires inline encoding and 0..128 operation cap")
     if not 0 <= args.encoder_slots <= 4096:
         parser.error("encoder slots outside bounded test range")
     if not 0 <= args.value_pool_mib <= 2048:

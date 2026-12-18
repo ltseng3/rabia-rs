@@ -213,6 +213,14 @@ impl UnassignedOrigin {
         })
     }
 
+    pub(crate) fn body(&self) -> &SharedPayload {
+        self.admitted.command().payload()
+    }
+
+    pub(crate) fn empty_reply_group(&self) -> Result<OriginReplies, WireError> {
+        self.admitted.empty_reply_group()
+    }
+
     pub(crate) fn bind(self, batch: BatchId) -> PreparedOrigin {
         PreparedOrigin {
             admitted: self.admitted,

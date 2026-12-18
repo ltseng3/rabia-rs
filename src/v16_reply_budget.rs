@@ -564,6 +564,10 @@ impl AdmittedCommand {
         self.command.command()
     }
 
+    pub(crate) fn empty_reply_group(&self) -> Result<OriginReplies, WireError> {
+        OriginReplies::new(&self.positions)
+    }
+
     /// Both returned owners independently pin their storage. Drop the
     /// drained position iterator promptly; it still owns its allocation.
     pub fn into_parts(self) -> (BudgetedCommand, ReservedPositions) {
@@ -836,6 +840,20 @@ impl OriginReplies {
             return Err(WireError::Allocation);
         }
         self.frames.push(frame);
+        Ok(())
+    }
+
+    // The source array and group pin remain owned until iteration
+    // completes (including an early error). Each moved frame keeps its
+    // chunk credit, and the destination independently pins its own array.
+    pub(crate) fn transfer_frames(
+        self,
+        mut receive: impl FnMut(EncodedReply) -> Result<(), WireError>,
+    ) -> Result<(), WireError> {
+        let _credit = self._credit;
+        for frame in self.frames {
+            receive(frame)?;
+        }
         Ok(())
     }
 

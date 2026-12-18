@@ -736,6 +736,8 @@ struct Metrics {
     binary_submitted_batches: AtomicU64,
     binary_combined_batches: AtomicU64,
     binary_merge_fallbacks: AtomicU64,
+    canonical_repack_windows: AtomicU64,
+    canonical_repack_chunks: AtomicU64,
 }
 impl Metrics {
     fn stamp(&self) -> Option<Instant> {
@@ -1588,7 +1590,7 @@ impl Merger {
                             sum(|s| s.future_consensus_replayed),
                             sum(|s| s.future_consensus_superseded),
                             format_args!(
-                                " admission_live_bytes={} retained_client_refusals={} retained_peer_refusals={} retained_client_charged_bytes={} retained_peer_charged_bytes={} future_consensus_bytes={} future_consensus_count_drops={} future_consensus_byte_drops={} future_consensus_slot_drops={} catchup_pages={} catchup_bytes={} binary_submitted_body_bytes={} binary_submitted_batches={} binary_combined_batches={} binary_merge_fallbacks={}{}{}",
+                                " admission_live_bytes={} retained_client_refusals={} retained_peer_refusals={} retained_client_charged_bytes={} retained_peer_charged_bytes={} future_consensus_bytes={} future_consensus_count_drops={} future_consensus_byte_drops={} future_consensus_slot_drops={} catchup_pages={} catchup_bytes={} binary_submitted_body_bytes={} binary_submitted_batches={} binary_combined_batches={} binary_merge_fallbacks={} canonical_repack_windows={} canonical_repack_chunks={}{}{}",
                                 self.admission_bytes.0 - self.admission_bytes.1.available_permits(),
                                 self.metrics
                                     .retained_client_refusals
@@ -1610,6 +1612,8 @@ impl Merger {
                                     .load(Ordering::Relaxed),
                                 self.metrics.binary_combined_batches.load(Ordering::Relaxed),
                                 self.metrics.binary_merge_fallbacks.load(Ordering::Relaxed),
+                                self.metrics.canonical_repack_windows.load(Ordering::Relaxed),
+                                self.metrics.canonical_repack_chunks.load(Ordering::Relaxed),
                                 peer_queue::fields(&self.metrics.peer_queues, self.own.0),
                                 self.metrics.profile_fields()
                             ),
@@ -1850,6 +1854,32 @@ async fn serve_mode(
     }
     c.policy = canonical.or_else(|| ordered_point.then(v16_point::policy));
     let policy = c.policy;
+    let canonical_repack = if let Some(policy) = canonical {
+        let operations = setting_range(
+            "RABIA_CANONICAL_TEST_REPACK_OPS",
+            0,
+            0,
+            policy.commands().operations,
+        )?;
+        if operations == 0 {
+            None
+        } else {
+            if setting_range("RABIA_CANONICAL_TEST_ENCODER_SLOTS", 0, 0, MAX_QUEUE)? != 0 {
+                return Err(invalid("canonical repack requires inline encoding"));
+            }
+            Some((
+                operations,
+                setting_range(
+                    "RABIA_CANONICAL_TEST_REPACK_BYTES",
+                    policy.commands().batch_bytes,
+                    crate::v16_wire::MIN_COMMAND_BYTES,
+                    policy.commands().batch_bytes,
+                )?,
+            ))
+        }
+    } else {
+        None
+    };
     let canonical_budget = if canonical.is_some() {
         Some(Arc::new(
             crate::v16_reply_budget::ReplyBudget::new(setting_range(
@@ -2105,6 +2135,18 @@ async fn serve_mode(
         drop(input_rx);
         drop(reply_tx);
         let (input, rx) = mpsc::channel(queue);
+        let repack = canonical_repack.map(|(max_operations, max_bytes)| {
+            eprintln!(
+                "EXPERIMENT canonical_repack_ops={max_operations} canonical_repack_bytes={max_bytes}"
+            );
+            v16_canonical::RepackResources {
+                max_operations,
+                max_bytes,
+                retained: admission.retained.clone(),
+                budget: budget.clone(),
+                value_pool: canonical_pool.clone(),
+            }
+        });
         let ingress = v16_canonical::Ingress::new(
             &admission,
             input,
@@ -2116,7 +2158,7 @@ async fn serve_mode(
         let m = metrics.clone();
         worker("rabia-router", fault_tx.clone(), move || {
             io_runtime("rabia-router", 1)?.block_on(v16_canonical::run_router(
-                rx, workers, pending, m, origin, lanes, policy,
+                rx, workers, pending, m, origin, lanes, (policy, repack),
             ))
         })?;
         worker("rabia-client", fault_tx.clone(), move || {

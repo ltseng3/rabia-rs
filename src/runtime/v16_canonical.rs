@@ -1,6 +1,6 @@
 //! Private canonical TCP fixture, not a production serving activation.
 //! Reuses the actual peer workers, Orderer, Merger and global application
-//! queue. One original client body is one immutable consensus batch.
+//! queue. Optional repacking uses a bounded, serially committed window.
 use super::*;
 use crate::MAX_BATCH;
 use crate::v16_policy::{
@@ -8,6 +8,7 @@ use crate::v16_policy::{
     Policy, PreparedOrigin, UnassignedOrigin,
 };
 use crate::v16_reply_budget::{OriginReplies, ReplyBudget, ReserveError};
+use crate::v16_wire::{RepackPlan, WireError, exact_vec};
 use std::sync::Mutex;
 use tokio::io::AsyncWrite;
 
@@ -27,7 +28,7 @@ pub(super) struct Pending {
     reply: oneshot::Sender<OriginReplies>,
     encoder: Option<mpsc::OwnedPermit<EncodeWork>>,
     // Admission capacity is held until the group has actually executed.
-    _credit: AdmissionCredit,
+    _credit: Option<AdmissionCredit>,
 }
 
 pub(super) struct EncodeWork {
@@ -169,26 +170,106 @@ impl Ingress {
     }
 }
 
-pub(super) async fn run_router(
-    mut rx: mpsc::Receiver<Group>,
+/// Experimental local-only repack limits. Both original and new retained
+/// body/position credits must coexist until all chunks are prepared.
+pub(super) struct RepackResources {
+    pub(super) max_operations: usize,
+    pub(super) max_bytes: usize,
+    pub(super) retained: Arc<BytePool>,
+    pub(super) budget: Arc<ReplyBudget>,
+    pub(super) value_pool: Option<Arc<BytePool>>,
+}
+
+struct Repacked {
+    chunks: Vec<(UnassignedOrigin, usize)>,
+    replies: Vec<OriginReplies>,
+}
+
+impl RepackResources {
+    fn prepare(&self, groups: &[Group], policy: Policy) -> Option<Repacked> {
+        if groups.is_empty() || groups.len() > MAX_BATCH {
+            return None;
+        }
+        let mut sources = [&[][..]; MAX_BATCH];
+        for (source, group) in sources.iter_mut().zip(groups) {
+            *source = group.admitted.body().as_slice();
+        }
+        let plan = RepackPlan::build(
+            &sources[..groups.len()],
+            policy.commands(),
+            self.max_operations,
+            self.max_bytes,
+        )
+        .ok()?;
+        if groups.len() == 1 && plan.chunks().len() == 1 {
+            return None; // No copy for unchanged grouping.
+        }
+        let mut replies = exact_vec(groups.len()).ok()?;
+        for group in groups {
+            replies.push(group.admitted.empty_reply_group().ok()?);
+        }
+        let mut chunks = exact_vec(plan.chunks().len()).ok()?;
+        let mut group = 0;
+        let mut offset = 0;
+        for chunk in plan.chunks() {
+            // Explicitly check positional composition against the
+            // independently admitted original group lengths.
+            for position in chunk.positions() {
+                if position.group != group || position.offset != offset {
+                    return None;
+                }
+                offset += 1;
+                if offset == groups.get(group)?.count {
+                    group += 1;
+                    offset = 0;
+                }
+            }
+            let mut bytes = self.retained.reserve(chunk.required_bytes())?.zeroed()?;
+            chunk.write_into(bytes.as_mut_slice()).ok()?;
+            let body = bytes.publish()?;
+            let admitted = UnassignedOrigin::admit_with_pool(
+                policy,
+                &self.budget,
+                body,
+                self.value_pool.as_ref(),
+            )
+            .ok()?;
+            chunks.push((admitted, chunk.positions().len()));
+        }
+        if group != groups.len() || offset != 0 {
+            return None;
+        }
+        // No identity assignment, registration or send has happened.
+        Some(Repacked { chunks, replies })
+    }
+}
+
+struct CanonicalRouter {
     workers: LaneSenders,
     pending: PendingMap,
     metrics: Arc<Metrics>,
     origin: Origin,
     lanes: u16,
     policy: Policy,
-) -> io::Result<()> {
-    let mut sequence = 0u64;
-    while let Some(group) = rx.recv().await {
-        metrics.observe(Handoff::Ingress, group.queued);
-        let batch = origin.batch(sequence);
-        let prepared = group.admitted.bind(batch);
-        // No merging/splitting, and independently validate the final body
-        // before exposing any identity to the orderer.
-        let count = policy
+    sequence: u64,
+}
+
+impl CanonicalRouter {
+    async fn publish(
+        &mut self,
+        admitted: UnassignedOrigin,
+        reply: oneshot::Sender<OriginReplies>,
+        encoder: Option<mpsc::OwnedPermit<EncodeWork>>,
+        credit: Option<AdmissionCredit>,
+        count: usize,
+    ) -> io::Result<()> {
+        let batch = self.origin.batch(self.sequence);
+        let prepared = admitted.bind(batch);
+        let actual = self
+            .policy
             .validate_binary(prepared.body().as_slice())
             .map_err(|_| invalid("invalid final canonical command"))?;
-        if count != group.count {
+        if actual != count {
             return Err(invalid("canonical position count mismatch"));
         }
         let bytes = prepared.body().as_slice().len();
@@ -196,8 +277,12 @@ pub(super) async fn run_router(
         if batch::len(&command) != count || BatchId::of(&command) != batch {
             return Err(invalid("canonical batch identity mismatch"));
         }
+        let next = self
+            .sequence
+            .checked_add(1)
+            .ok_or(invalid("proxy sequence exhausted"))?;
         {
-            let mut registered = pending.lock().map_err(|_| invalid("pending lock"))?;
+            let mut registered = self.pending.lock().map_err(|_| invalid("pending lock"))?;
             if registered.contains_key(&batch) {
                 return Err(invalid("duplicate canonical registration"));
             }
@@ -205,36 +290,176 @@ pub(super) async fn run_router(
                 batch,
                 Pending {
                     prepared,
-                    reply: group.reply,
-                    encoder: group.encoder,
-                    _credit: group.credit,
+                    reply,
+                    encoder,
+                    _credit: credit,
                 },
             );
         }
-        let lane = pipeline::partition(sequence, origin.peer.0, lanes);
-        sequence = sequence
-            .checked_add(1)
-            .ok_or(invalid("proxy sequence exhausted"))?;
-        workers[lane as usize % workers.len()]
+        let lane = pipeline::partition(self.sequence, self.origin.peer.0, self.lanes);
+        self.sequence = next;
+        self.workers[lane as usize % self.workers.len()]
             .send(LaneWork::Event(
                 lane,
                 Box::new(Event::Admit(command)),
-                metrics.stamp(),
+                self.metrics.stamp(),
             ))
             .await
             .map_err(io::Error::other)?;
-        metrics.submitted_batches.fetch_add(1, Ordering::Relaxed);
-        metrics
+        self.metrics
+            .submitted_batches
+            .fetch_add(1, Ordering::Relaxed);
+        self.metrics
             .submitted_ops
             .fetch_add(count as u64, Ordering::Relaxed);
-        metrics
+        self.metrics
             .binary_submitted_body_bytes
             .fetch_add(bytes as u64, Ordering::Relaxed);
-        metrics
+        self.metrics
             .binary_submitted_batches
             .fetch_add(1, Ordering::Relaxed);
+        Ok(())
     }
-    Err(invalid("canonical router stopped"))
+
+    async fn original(&mut self, group: Group) -> io::Result<()> {
+        self.publish(
+            group.admitted,
+            group.reply,
+            group.encoder,
+            Some(group.credit),
+            group.count,
+        )
+        .await
+    }
+
+    async fn repacked(&mut self, groups: Vec<Group>, work: Repacked) -> io::Result<()> {
+        let Repacked { chunks, mut replies } = work;
+        let mut group = 0;
+        let mut offset = 0;
+        // Serialize chunks through actual ordered completion, including
+        // across lanes. This is deliberately an experimental throughput
+        // baseline, not an extension of the agreement protocol.
+        for (admitted, count) in chunks {
+            let (reply, completion) = oneshot::channel();
+            // The original groups hold their admission credits until all
+            // chunks finish. The new chunk has separate body/reply credit.
+            self.publish(admitted, reply, None, None, count).await?;
+            let completed = completion.await.map_err(io::Error::other)?;
+            if completed.frames().len() != count {
+                return Err(invalid("canonical repack result count"));
+            }
+            completed
+                .transfer_frames(|frame| {
+                    let source = groups.get(group).ok_or(WireError::InvalidCount)?;
+                    replies
+                        .get_mut(group)
+                        .ok_or(WireError::InvalidCount)?
+                        .push(frame)?;
+                    offset += 1;
+                    if offset == source.count {
+                        group += 1;
+                        offset = 0;
+                    }
+                    Ok(())
+                })
+                .map_err(|_| invalid("canonical repack result position"))?;
+        }
+        if group != groups.len() || offset != 0 {
+            return Err(invalid("incomplete canonical repack"));
+        }
+        // No original group sees even a prefix before every chunk applied.
+        // Client disconnect does not cancel any chunk or logical operation.
+        for (source, frames) in groups.into_iter().zip(replies) {
+            let _ = source.reply.send(frames);
+        }
+        Ok(())
+    }
+}
+
+pub(super) async fn run_router(
+    mut rx: mpsc::Receiver<Group>,
+    workers: LaneSenders,
+    pending: PendingMap,
+    metrics: Arc<Metrics>,
+    origin: Origin,
+    lanes: u16,
+    setup: (Policy, Option<RepackResources>),
+) -> io::Result<()> {
+    let (policy, repack) = setup;
+    let mut router = CanonicalRouter {
+        workers,
+        pending,
+        metrics,
+        origin,
+        lanes,
+        policy,
+        sequence: 0,
+    };
+    let mut carry = None;
+    loop {
+        let first = match carry.take() {
+            Some(first) => first,
+            None => rx.recv().await.ok_or(invalid("canonical router stopped"))?,
+        };
+        router.metrics.observe(Handoff::Ingress, first.queued);
+        let Some(resources) = &repack else {
+            router.original(first).await?;
+            continue;
+        };
+        let mut groups = match exact_vec(MAX_BATCH) {
+            Ok(groups) => groups,
+            Err(_) => {
+                router.original(first).await?;
+                continue;
+            }
+        };
+        let mut count = first.count;
+        groups.push(first);
+        while count < MAX_BATCH {
+            let Ok(next) = rx.try_recv() else { break };
+            if next.count > MAX_BATCH - count {
+                carry = Some(next);
+                break;
+            }
+            router.metrics.observe(Handoff::Ingress, next.queued);
+            count += next.count;
+            groups.push(next);
+        }
+        if let Some(work) = resources.prepare(&groups, policy) {
+            let chunks = work.chunks.len();
+            let original = groups.len();
+            let windows = router
+                .metrics
+                .canonical_repack_windows
+                .fetch_add(1, Ordering::Relaxed);
+            router
+                .metrics
+                .canonical_repack_chunks
+                .fetch_add(chunks as u64, Ordering::Relaxed);
+            if windows == 0 {
+                eprintln!("rabia_canonical_repack first sources={original} chunks={chunks}");
+            }
+            if original > 1 && chunks < original {
+                router
+                    .metrics
+                    .binary_combined_batches
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+            router.repacked(groups, work).await?;
+        } else {
+            if groups.len() > 1 || count > resources.max_operations {
+                router
+                    .metrics
+                    .binary_merge_fallbacks
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+            // Any planning or allocation failure falls back to the
+            // unchanged original admissions before any fragment publication.
+            for group in groups {
+                router.original(group).await?;
+            }
+        }
+    }
 }
 
 pub(super) fn run_application(
@@ -551,6 +776,75 @@ mod tests {
     }
 
     #[test]
+    fn repack_prepares_all_chunks_and_original_destinations_or_falls_back() {
+        let policy = policy();
+        let budget = Arc::new(ReplyBudget::new(16 * 1024 * 1024).unwrap());
+        let retained = BytePool::new(1024 * 1024);
+        let operations = Arc::new(Semaphore::new(8));
+        let bytes = Arc::new(Semaphore::new(4096));
+        let group = |count: usize| {
+            let ops = (0..count)
+                .map(|_| Operation::Range {
+                    span: Span::Exact(b"a"),
+                    limit: 1,
+                    keys_only: false,
+                    count_only: true,
+                })
+                .collect::<Vec<_>>();
+            let command = CommandBatch::encode(&ops, policy.commands()).unwrap();
+            let body = command.payload().share();
+            let (reply, _) = oneshot::channel();
+            Group {
+                admitted: UnassignedOrigin::admit(policy, &budget, body).unwrap(),
+                reply,
+                encoder: None,
+                credit: AdmissionCredit {
+                    _operations: operations
+                        .clone()
+                        .try_acquire_many_owned(count as u32)
+                        .unwrap(),
+                    _bytes: bytes.clone().try_acquire_owned().unwrap(),
+                },
+                count,
+                queued: None,
+            }
+        };
+        let groups = vec![group(1), group(2)];
+        let initial = budget.used_bytes();
+        let mut resources = RepackResources {
+            max_operations: 2,
+            max_bytes: policy.commands().batch_bytes,
+            retained,
+            budget: budget.clone(),
+            value_pool: None,
+        };
+        let repacked = resources.prepare(&groups, policy).unwrap();
+        assert_eq!(
+            repacked.chunks.iter().map(|(_, n)| *n).collect::<Vec<_>>(),
+            vec![2, 1]
+        );
+        assert_eq!(repacked.replies.len(), 2);
+        drop(repacked);
+        assert_eq!(budget.used_bytes(), initial);
+        resources.max_operations = 3;
+        let merged = resources.prepare(&groups, policy).unwrap();
+        assert_eq!(merged.chunks.len(), 1);
+        assert_eq!(merged.chunks[0].1, 3);
+        drop(merged);
+        // Repack-only credit exhaustion leaves both originals intact, with
+        // no partial publication and no new credit surviving the fallback.
+        resources.budget = Arc::new(ReplyBudget::new(1).unwrap());
+        assert!(resources.prepare(&groups, policy).is_none());
+        assert_eq!(budget.used_bytes(), initial);
+        assert_eq!(groups[0].count, 1);
+        assert_eq!(groups[1].count, 2);
+        assert_eq!(operations.available_permits(), 5);
+        drop(groups);
+        assert_eq!(operations.available_permits(), 8);
+        assert_eq!(budget.used_bytes(), 0);
+    }
+
+    #[test]
     fn canonical_tcp_model_process_smoke() {
         let driver =
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("checks/canonical_tcp_smoke.py");
@@ -573,6 +867,29 @@ mod tests {
             .status()
             .unwrap();
         assert!(status.success(), "canonical TCP seeded model smoke");
+    }
+
+    #[test]
+    fn canonical_tcp_repack_model_process_smoke() {
+        let driver =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("checks/canonical_tcp_smoke.py");
+        let status = std::process::Command::new("python3")
+            .arg(driver)
+            .args([
+                "--replicas",
+                "3",
+                "--lanes",
+                "4",
+                "--repack-ops",
+                "2",
+                "--model-rounds",
+                "24",
+                "--binary",
+            ])
+            .arg(std::env::current_exe().unwrap())
+            .status()
+            .unwrap();
+        assert!(status.success(), "canonical TCP split model smoke");
     }
 
     // Execute the exact library implementation used by the native binary
