@@ -4539,7 +4539,8 @@ mod tests {
             keys_only: false,
             count_only: false,
         }];
-        let Installed::Applied { results, .. } = owner.install_full(4, batch(5, 1), &query).unwrap()
+        let Installed::Applied { results, .. } =
+            owner.install_full(4, batch(5, 1), &query).unwrap()
         else {
             panic!("expected origin read after deterministic deletion error");
         };

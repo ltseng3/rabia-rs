@@ -6,6 +6,16 @@ For a distributed run, follow the [CloudLab guide](docs/cloudlab.md). After coll
 
 V8 raised the consensus batch cap to 64 and used peer protocol RB06. The [batching comparison](docs/cloudlab.md#compare-consensus-batches-of-32-and-64) pairs batches of 32 and 64 at each supported test lane count on the same build.
 
+
+**Integrated experimental qualification (2026-12-17):** this branch combines
+verified non-origin Range/DeleteRange descriptor reuse and DeleteRange staging,
+inline incremental origin consumption, opt-in split/coalesce routing, and
+opt-in independent control/data/recovery peer transports. See
+[V16b.4 — integrated pipeline candidate](#v16b4--integrated-pipeline-candidate-2026-12-17)
+for exact changes, proof scope, evidence, tradeoffs, flags and remaining gates.
+The canonical TCP fixture remains private/test-only; no production etcd v3 API
+or end-to-end verification claim is made. Default behavior is unchanged.
+
 ## V16b — ordered application candidate
 
 **Experimental serving branch:** `dev/v16b-point-bench` adds an opt-in
@@ -6235,3 +6245,20 @@ Clarification: receive-side raw frame allocation and replacement can briefly
 overlap old/new Vec backing in addition to BufReader, and allocator/kernel
 slack is not accounted by the framed-byte ceiling. Measure both requested
 allocations and RSS, and maintain finite history bounds before extended runs.
+
+Runtime run 50196608678 for 364afafd033d038a76ad447895d5b9ee05cc0944
+passed the added deterministic deletion-failure test in debug/release (168
+library tests in each), TCP smoke, Clippy, and the pinned etcd oracle. The sole
+quality failure was one long let-else layout in that new test; apply the exact
+rustfmt line break. No executable semantic or proof obligation changes.
+
+**Accepted intermediate evidence:** repack checkpoint
+e207046f416c429cbcd4f1a9efbf52d33c1f991b passed Rust 50195201132 and
+formal 50195201069, with 191 verified application obligations, zero errors in
+that gate, and all 132 intentional proof mutations rejected for proof errors,
+including the stage clear, delete-on-error, cursor misposition and premature
+completion controls. Isolated transport checkpoint
+548186088b93d98b7b4f6ddab9a2da6a75920302 passed Rust 50195991076.
+The final position-proof candidate includes 134 intentional controls; require
+all 134 rejected and the exact final revision's full quality suite. Do not
+confuse independently accepted checkpoints with final combined acceptance.
