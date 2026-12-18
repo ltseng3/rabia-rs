@@ -6192,3 +6192,29 @@ case confirmed 153 frames across 11 groups with final revision 138; both
 profiles passed. Apply only the exact reported rustfmt changes here. These
 are finite semantic and fail-stop smoke checks, not a physical slowdown,
 reconnect endurance or liveness proof. Re-run the exact revision's gates.
+
+### Positional composition proof and directed cancellation qualification
+
+Introduce an executable Verus PositionCursor in src/application_reply.rs. Its
+constructor rejects zero-count sources; its step contract proves the current
+(group, offset), exactly advances to the next offset or next group, and returns
+None only at complete exhaustion. The existing no-cheating accounting gate
+verifies this file directly. Add independent mutations aliasing a nonfirst
+offset and falsely finishing before the first position. There is no unchecked
+trust or new external body. Use the same cursor in src/runtime/v16_canonical.rs
+for pre-publication planner positional validation and frame transfer; check the
+actual destination length equals the proved next offset and require exhaustion
+on both routes. This proves the executable positional progression, not a full
+refinement of Tokio/codec/BytePool or distributed scheduling.
+
+A deterministic router test preloads three two-operation groups and uses cap 3,
+forcing two chunks spanning two lanes and a source-group boundary, not relying
+on opportunistic OS coalescing. Cancel the middle client's receiver before any
+publication. Drive actual registered origin installation with the ordered
+owner and verify exact first/last wire frames against separate original-group
+execution, final revision, no subsequent chunk before completion, no early
+original reply, combined count, credit release and completion despite the
+cancellation. This controlled router harness is complementary to the actual
+multi-process TCP split/recovery fixtures (it does not simulate consensus).
+The exact integrated qualification tree is subject to all prior formal
+negative controls plus the two new controls and all Rust/etcd gates.

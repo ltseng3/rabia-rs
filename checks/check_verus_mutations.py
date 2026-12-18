@@ -309,6 +309,12 @@ CASES=[
      "        ((self.sequence, self.proxy), (0, self.incarnation.sequence))\n    }\n}"),
     ("v16_installed_batch_reexecutes_on_replay", "application_order.rs",
      "            Some(_) => Install::Replay,", "            Some(id) => Install::Execute(id),"),
+    ("canonical_positions_alias_offset", "application_reply.rs",
+     "let position = (self.group, self.offset);",
+     "let position = (self.group, 0);"),
+    ("canonical_positions_finish_early", "application_reply.rs",
+     "if self.group == self.counts.len() { return None; }",
+     "if self.group == 0 || self.group == self.counts.len() { return None; }"),
     ("reply_pairing_discards_extra_result", "application_reply.rs",
      "if waiters.len() != replies.len()", "if waiters.len() > replies.len()"),
 

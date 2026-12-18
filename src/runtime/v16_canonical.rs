@@ -3,6 +3,7 @@
 //! queue. Optional repacking uses a bounded, serially committed window.
 use super::*;
 use crate::MAX_BATCH;
+use crate::application_reply::PositionCursor;
 use crate::v16_policy::{
     CanonicalApplication, DeferredOrigin, NonOriginInstall, OriginInstall, PendingOriginResults,
     Policy, PreparedOrigin, UnassignedOrigin,
@@ -191,8 +192,10 @@ impl RepackResources {
             return None;
         }
         let mut sources = [&[][..]; MAX_BATCH];
-        for (source, group) in sources.iter_mut().zip(groups) {
+        let mut counts = [0usize; MAX_BATCH];
+        for ((source, count), group) in sources.iter_mut().zip(&mut counts).zip(groups) {
             *source = group.admitted.body().as_slice();
+            *count = group.count;
         }
         let plan = RepackPlan::build(
             &sources[..groups.len()],
@@ -209,19 +212,13 @@ impl RepackResources {
             replies.push(group.admitted.empty_reply_group().ok()?);
         }
         let mut chunks = exact_vec(plan.chunks().len()).ok()?;
-        let mut group = 0;
-        let mut offset = 0;
+        let mut positions = PositionCursor::new(&counts[..groups.len()])?;
         for chunk in plan.chunks() {
             // Explicitly check positional composition against the
             // independently admitted original group lengths.
             for position in chunk.positions() {
-                if position.group != group || position.offset != offset {
+                if positions.next_position() != Some((position.group, position.offset)) {
                     return None;
-                }
-                offset += 1;
-                if offset == groups.get(group)?.count {
-                    group += 1;
-                    offset = 0;
                 }
             }
             let mut bytes = self.retained.reserve(chunk.required_bytes())?.zeroed()?;
@@ -236,7 +233,7 @@ impl RepackResources {
             .ok()?;
             chunks.push((admitted, chunk.positions().len()));
         }
-        if group != groups.len() || offset != 0 {
+        if positions.next_position().is_some() {
             return None;
         }
         // No identity assignment, registration or send has happened.
@@ -337,8 +334,12 @@ impl CanonicalRouter {
             chunks,
             mut replies,
         } = work;
-        let mut group = 0;
-        let mut offset = 0;
+        let mut counts = [0usize; MAX_BATCH];
+        for (count, group) in counts.iter_mut().zip(&groups) {
+            *count = group.count;
+        }
+        let mut positions = PositionCursor::new(&counts[..groups.len()])
+            .ok_or(invalid("invalid canonical source count"))?;
         // Serialize chunks through actual ordered completion, including
         // across lanes. This is deliberately an experimental throughput
         // baseline, not an extension of the agreement protocol.
@@ -353,21 +354,17 @@ impl CanonicalRouter {
             }
             completed
                 .transfer_frames(|frame| {
-                    let source = groups.get(group).ok_or(WireError::InvalidCount)?;
-                    replies
-                        .get_mut(group)
-                        .ok_or(WireError::InvalidCount)?
-                        .push(frame)?;
-                    offset += 1;
-                    if offset == source.count {
-                        group += 1;
-                        offset = 0;
+                    let (group, offset) =
+                        positions.next_position().ok_or(WireError::InvalidCount)?;
+                    let destination = replies.get_mut(group).ok_or(WireError::InvalidCount)?;
+                    if destination.frames().len() != offset {
+                        return Err(WireError::InvalidCount);
                     }
-                    Ok(())
+                    destination.push(frame)
                 })
                 .map_err(|_| invalid("canonical repack result position"))?;
         }
-        if group != groups.len() || offset != 0 {
+        if positions.next_position().is_some() {
             return Err(invalid("incomplete canonical repack"));
         }
         // No original group sees even a prefix before every chunk applied.
@@ -844,6 +841,182 @@ mod tests {
         assert_eq!(operations.available_permits(), 5);
         drop(groups);
         assert_eq!(operations.available_permits(), 8);
+        assert_eq!(budget.used_bytes(), 0);
+    }
+
+    #[tokio::test]
+    async fn repack_router_composes_cross_group_positions_and_ignores_cancellation() {
+        let policy = policy();
+        let value = SharedPayload::from_vec(vec![7; 32], 32).unwrap();
+        let put = |key| Operation::Put {
+            key,
+            value: &value,
+            prev_kv: false,
+        };
+        let read = |key| Operation::Range {
+            span: Span::Exact(key),
+            limit: 0,
+            keys_only: false,
+            count_only: false,
+        };
+        let commands = [
+            CommandBatch::encode(&[put(b"a"), put(b"b")], policy.commands()).unwrap(),
+            CommandBatch::encode(
+                &[
+                    read(b"a"),
+                    Operation::DeleteRange {
+                        span: Span::Exact(b"a"),
+                        prev_kv: true,
+                    },
+                ],
+                policy.commands(),
+            )
+            .unwrap(),
+            CommandBatch::encode(&[read(b"a"), read(b"b")], policy.commands()).unwrap(),
+        ];
+        let origin = Origin::new(PeerId(0)).unwrap();
+        let budget = Arc::new(ReplyBudget::new(16 * 1024 * 1024).unwrap());
+        let (legacy, _legacy_rx) = mpsc::channel(1);
+        let admission = Admission {
+            input: legacy,
+            credits: Arc::new(Semaphore::new(8)),
+            bytes: Arc::new(Semaphore::new(4096)),
+            retained: BytePool::new(1024 * 1024),
+            binary_batch_size: MAX_BATCH,
+            binary_batch_bytes: 4096,
+            policy: Some(policy),
+            metrics: Arc::new(Metrics::default()),
+        };
+        let (input, rx) = mpsc::channel(4);
+        let ingress = Ingress::new(&admission, input, policy, budget.clone(), None, None);
+        // Pre-fill a window deterministically; unlike a load experiment,
+        // the test does not depend on an OS scheduling coincidence.
+        let (mut first, mut last) = {
+            let mut recipients = commands.iter().map(|command| {
+                ingress
+                    .try_submit(command.payload().share())
+                    .unwrap()
+                    .ok()
+                    .unwrap()
+            });
+            let first = recipients.next().unwrap();
+            drop(recipients.next().unwrap()); // disconnected origin group
+            (first, recipients.next().unwrap())
+        };
+        drop(ingress);
+        let expected_budget = ReplyBudget::new(16 * 1024 * 1024).unwrap();
+        let mut baseline = CanonicalApplication::new(policy).unwrap();
+        let expected: Vec<_> = commands
+            .iter()
+            .enumerate()
+            .map(|(i, command)| {
+                let batch = origin.batch(i as u64);
+                let prepared = PreparedOrigin::admit(
+                    policy,
+                    &expected_budget,
+                    batch,
+                    command.payload().share(),
+                )
+                .unwrap();
+                let OriginInstall::Applied { replies, .. } = baseline.install_origin_decided(
+                    Slot(i as u64),
+                    batch,
+                    command.payload(),
+                    policy.peer_descriptor(),
+                    prepared,
+                ) else {
+                    panic!("baseline install");
+                };
+                replies.frames().map(<[u8]>::to_vec).collect::<Vec<_>>()
+            })
+            .collect();
+
+        let pending = pending_map();
+        let (a_tx, mut a_rx) = mpsc::channel(2);
+        let (b_tx, mut b_rx) = mpsc::channel(2);
+        let resources = RepackResources {
+            max_operations: 3,
+            max_bytes: policy.commands().batch_bytes,
+            retained: admission.retained.clone(),
+            budget: budget.clone(),
+            value_pool: None,
+        };
+        let task = tokio::spawn(run_router(
+            rx,
+            vec![a_tx, b_tx],
+            pending.clone(),
+            admission.metrics.clone(),
+            origin,
+            2,
+            (policy, Some(resources)),
+        ));
+        let mut owner = CanonicalApplication::new(policy).unwrap();
+        for sequence in 0..2u64 {
+            let work = timeout(IO_TIMEOUT, async {
+                tokio::select! {
+                    work = a_rx.recv() => work,
+                    work = b_rx.recv() => work,
+                }
+            })
+            .await
+            .unwrap()
+            .unwrap();
+            let LaneWork::Event(lane, event, _) = work else {
+                panic!("expected routed canonical chunk");
+            };
+            let Event::Admit(command) = *event else {
+                panic!("expected admission");
+            };
+            assert_eq!(lane, pipeline::partition(sequence, origin.peer.0, 2));
+            let batch = origin.batch(sequence);
+            assert_eq!(BatchId::of(&command), batch);
+            assert_eq!(batch::len(&command), 3);
+            let registration = pending.lock().unwrap().remove(&batch).unwrap();
+            assert!(registration._credit.is_none());
+            // Later pieces cannot have been published before this applied
+            // result is supplied; no original client has seen a prefix.
+            assert!(a_rx.try_recv().is_err());
+            assert!(b_rx.try_recv().is_err());
+            assert!(first.try_recv().is_err());
+            assert!(last.try_recv().is_err());
+            let OriginInstall::Applied { replies, .. } = owner.install_origin_decided(
+                Slot(sequence),
+                batch,
+                command.tail.binary().unwrap(),
+                policy.peer_descriptor(),
+                registration.prepared,
+            ) else {
+                panic!("expected ordered chunk results");
+            };
+            assert!(registration.reply.send(replies).is_ok());
+        }
+        let actual_first = timeout(IO_TIMEOUT, first).await.unwrap().unwrap();
+        let actual_last = timeout(IO_TIMEOUT, last).await.unwrap().unwrap();
+        assert_eq!(
+            actual_first.frames().map(<[u8]>::to_vec).collect::<Vec<_>>(),
+            expected[0]
+        );
+        assert_eq!(
+            actual_last.frames().map(<[u8]>::to_vec).collect::<Vec<_>>(),
+            expected[2]
+        );
+        assert_eq!(owner.revision(), baseline.revision());
+        assert!(timeout(IO_TIMEOUT, task).await.unwrap().unwrap().is_err());
+        assert_eq!(admission.credits.available_permits(), 8);
+        assert_eq!(
+            admission.metrics.canonical_repack_windows.load(Ordering::Relaxed),
+            1
+        );
+        assert_eq!(
+            admission.metrics.canonical_repack_chunks.load(Ordering::Relaxed),
+            2
+        );
+        assert_eq!(
+            admission.metrics.binary_combined_batches.load(Ordering::Relaxed),
+            1
+        );
+        drop(actual_first);
+        drop(actual_last);
         assert_eq!(budget.used_bytes(), 0);
     }
 
