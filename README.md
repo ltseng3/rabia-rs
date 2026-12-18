@@ -6041,3 +6041,10 @@ CPU/op, allocations and tail latency. No extra payload copies or policy changes.
 Tests check all three descriptor addresses, empty storage and final weak-owner
 release. The new formal negative control removes the staging clear. Logical
 requested capacities are not physical allocator guarantees. No trust change.
+
+Rust runs 50193374534 and 50193819334 passed debug/release, TCP smoke,
+Clippy and the pinned etcd differential oracle but rejected only the policy
+adapter's formatting. Apply the exact reported rustfmt diff; no executable
+semantic change. The staging executable proof step also passed in run
+50193819327, with negative mutations still in progress at this checkpoint.
+Requalify the exact tree.

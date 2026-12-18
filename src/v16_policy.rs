@@ -2,7 +2,8 @@
 use crate::batch::BatchId;
 use crate::payload::SharedPayload;
 use crate::v16_application::{
-    CanonicalInstallError, CanonicalOrder, Discarded, Installed, Limits, Operation, OriginStart, Span,
+    CanonicalInstallError, CanonicalOrder, Discarded, Installed, Limits, Operation, OriginStart,
+    Span,
 };
 use crate::v16_reply_budget::{
     AdmittedCommand, OriginReplies, ReplyBudget, ReserveError, ReservedPositions,
@@ -782,18 +783,20 @@ mod tests {
             policy.commands(),
         )
         .unwrap();
-        let prepare = || {
-            PreparedOrigin::admit(policy, &budget, id(), command.payload().share()).unwrap()
-        };
+        let prepare =
+            || PreparedOrigin::admit(policy, &budget, id(), command.payload().share()).unwrap();
         let mut inline = CanonicalApplication::new(policy).unwrap();
         let mut deferred = CanonicalApplication::new(policy).unwrap();
-        let OriginInstall::Applied { replies: actual, .. } = inline.install_origin_decided(
+        let OriginInstall::Applied {
+            replies: actual, ..
+        } = inline.install_origin_decided(
             Slot(0),
             id(),
             command.payload(),
             policy.peer_descriptor(),
             prepare(),
-        ) else {
+        )
+        else {
             panic!("expected inline results");
         };
         let DeferredOrigin::Applied(work) = deferred.install_origin_results(
@@ -805,7 +808,10 @@ mod tests {
         ) else {
             panic!("expected deferred results");
         };
-        let OriginInstall::Applied { replies: expected, .. } = work.encode() else {
+        let OriginInstall::Applied {
+            replies: expected, ..
+        } = work.encode()
+        else {
             panic!("expected encoded deferred results");
         };
         assert_eq!(
