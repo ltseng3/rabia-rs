@@ -277,18 +277,18 @@ pub(super) fn run_application(
                 };
                 if let Some(registration) = registration {
                     // No lock across execution, encoding, or writer I/O.
-                    let outcome = owner.install_origin_results(
-                        slot,
-                        batch,
-                        &body,
-                        policy.peer_descriptor(),
-                        registration.prepared,
-                    );
-                    let DeferredOrigin::Applied(work) = outcome else {
-                        return Err(invalid("unexpected registered origin outcome"));
-                    };
                     executed += count as u64;
                     if let Some(permit) = registration.encoder {
+                        let outcome = owner.install_origin_results(
+                            slot,
+                            batch,
+                            &body,
+                            policy.peer_descriptor(),
+                            registration.prepared,
+                        );
+                        let DeferredOrigin::Applied(work) = outcome else {
+                            return Err(invalid("unexpected registered origin outcome"));
+                        };
                         let queued = (metrics.v16_sample_every != 0
                             && slot.0.is_multiple_of(metrics.v16_sample_every as u64))
                         .then(Instant::now);
@@ -301,7 +301,14 @@ pub(super) fn run_application(
                             queued,
                         }));
                     } else {
-                        let OriginInstall::Applied { replies, .. } = work.encode() else {
+                        let outcome = owner.install_origin_decided(
+                            slot,
+                            batch,
+                            &body,
+                            policy.peer_descriptor(),
+                            registration.prepared,
+                        );
+                        let OriginInstall::Applied { replies, .. } = outcome else {
                             return Err(invalid("unexpected origin encoding outcome"));
                         };
                         let _ = registration.reply.send(replies);
@@ -541,6 +548,31 @@ mod tests {
                 .unwrap();
             assert!(status.success(), "canonical TCP smoke {replicas}/{lanes}");
         }
+    }
+
+    #[test]
+    fn canonical_tcp_model_process_smoke() {
+        let driver =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("checks/canonical_tcp_smoke.py");
+        let status = std::process::Command::new("python3")
+            .arg(driver)
+            .args([
+                "--replicas",
+                "3",
+                "--lanes",
+                "4",
+                "--value-pool-mib",
+                "1",
+                "--encoder-slots",
+                "8",
+                "--model-rounds",
+                "48",
+                "--binary",
+            ])
+            .arg(std::env::current_exe().unwrap())
+            .status()
+            .unwrap();
+        assert!(status.success(), "canonical TCP seeded model smoke");
     }
 
     // Execute the exact library implementation used by the native binary

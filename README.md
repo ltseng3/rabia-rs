@@ -5976,3 +5976,48 @@ empty storage then replace it on Some, and use a single tuple pattern
 for output recycling. Update mutation anchors only to match the new
 indentation; all intentional faults remain the same. No lint
 suppression remains. Re-run the full executable and mutation gates.
+
+## V16b.4 — integrated pipeline candidate (2026-12-17)
+
+Branch `dev/v16b-integrated-pipeline` builds from a051ad338aed21a0f48b56b17e702c333c0c0af5.
+The exact upstream DeleteRange output checkpoint passed Rust 50150038253
+and formal 50150038247; the Range checkpoint passed 50150008640 and
+50150008399. Merge the separately qualified owning cursor 3b00aa56249788fc5df30b3a2aff1e8b2f50bbce
+(Rust 50152386535, formal 50152386435), raw-byte repack planner
+6ee752c9c8fdefb99456e76b8eb92b670e99b3f2 (50152263634, 50152263424)
+and seeded TCP fixture e3caf6bcaa23d55d1a6db0883d8876634e6eb83c
+(50149028035, 50149027827). Preserve both sets of executable proof mutations.
+These are *individual* qualifications, not evidence about the combined tree.
+
+### Inline incremental consumption
+
+`src/v16_policy.rs` checks the exact decided body, policy, batch identity and
+position count, reserves the encoded group descriptor array, and then takes
+exclusive ownership of the existing CanonicalOrder. It starts the proven
+cursor and pairs each yielded original offset with its independently reserved
+position. Each result is encoded and dropped before the next application step.
+No client frame is published until finish returns the complete owner. Replay
+and rejection restore the owner without emitting replies. Unexpected post-decision
+completion failure leaves no resumable owner and the public boundary exits 70.
+`src/runtime/v16_canonical.rs` invokes this route in the real private TCP fixture
+when no dedicated encoder permit was reserved; the dedicated encoder retains
+the full-result path so apply/encode overlap and existing queue accounting
+remain independently measurable. Add a mixed-operation comparison of exact
+encoded frames, revision, cursor and credit release against the deferred route.
+The seeded distributed fixture is carried forward in Rust CI.
+
+The Verus cursor establishes ordered application steps, completed prefix and
+replay/slot progression. The surrounding Rust encoding/credit/recipient adapter
+is tested, not yet formally refined end to end. Inline memory consumption of
+logical outputs should fall from a batch to a single operation, excluding
+encoded frames, decoded operands, state and retained history. No admission
+credit reduction is justified by this change. Encoding is now interleaved with
+apply, increasing coupling and potentially reducing locality; compare both
+modes on matched workload. Inline stage telemetry records combined
+apply_encode_ns under rabia_canonical_incremental (do not compare it directly
+with the previous separate apply_ns and encode_ns). No physical measurement.
+
+The repack planner is present but not yet wired to publication. Delete staging
+reuse and communication plane isolation are separate subsequent gates. The
+production backend, consensus protocol, durability and etcd API surface are
+unchanged. Exact-tree Rust and formal qualification is required before promotion.

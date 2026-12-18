@@ -389,6 +389,173 @@ fn read_commands(
     Ok(())
 }
 
+/// Position in the original admission window, not a consensus identity.
+/// A router must carry the original credit and recipient for this position.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct SourcePosition {
+    pub(crate) group: usize,
+    pub(crate) offset: usize,
+}
+
+#[derive(Clone, Copy)]
+struct ChunkBounds {
+    start: usize,
+    end: usize,
+    bytes: usize,
+}
+
+/// Bounded, allocation-free plan over immutable validated input groups.
+/// Planning does not bind identities, move credits or publish consensus work.
+#[allow(dead_code)]
+pub(crate) struct RepackPlan<'a> {
+    operations: [&'a [u8]; MAX_BATCH],
+    positions: [SourcePosition; MAX_BATCH],
+    chunks: [ChunkBounds; MAX_BATCH],
+    count: usize,
+    chunk_count: usize,
+    policy: CommandLimits,
+}
+
+#[allow(dead_code)]
+pub(crate) struct RepackChunk<'a> {
+    operations: &'a [&'a [u8]],
+    positions: &'a [SourcePosition],
+    bytes: usize,
+    policy: CommandLimits,
+}
+
+#[allow(dead_code)]
+impl<'a> RepackPlan<'a> {
+    /// Each source is checked against the negotiated policy. The output caps
+    /// may only be stricter. Total operations in one planning window are
+    /// bounded by MAX_BATCH even when several original groups are supplied.
+    pub(crate) fn build(
+        sources: &[&'a [u8]],
+        policy: CommandLimits,
+        max_operations: usize,
+        max_bytes: usize,
+    ) -> Result<Self, WireError> {
+        checked_count(max_operations, policy.operations)?;
+        if sources.is_empty() || sources.len() > MAX_BATCH {
+            return Err(WireError::InvalidCount);
+        }
+        if !(MIN_COMMAND_BYTES..=policy.batch_bytes).contains(&max_bytes) {
+            return Err(WireError::SizeLimit);
+        }
+        let mut plan = Self {
+            operations: [&[]; MAX_BATCH],
+            positions: [SourcePosition {
+                group: 0,
+                offset: 0,
+            }; MAX_BATCH],
+            chunks: [ChunkBounds {
+                start: 0,
+                end: 0,
+                bytes: 0,
+            }; MAX_BATCH],
+            count: 0,
+            chunk_count: 0,
+            policy,
+        };
+        for (group, source) in sources.iter().enumerate() {
+            let (mut reader, count) = command_reader(source, policy)?;
+            let count = usize::from(count);
+            if count > MAX_BATCH - plan.count {
+                return Err(WireError::InvalidCount);
+            }
+            for offset in 0..count {
+                let start = reader.position;
+                reader.operation(policy)?;
+                plan.operations[plan.count] = &source[start..reader.position];
+                plan.positions[plan.count] = SourcePosition { group, offset };
+                plan.count += 1;
+            }
+            if reader.position != source.len() {
+                return Err(WireError::Trailing);
+            }
+        }
+
+        // Preserve the flattened order, cutting only between complete
+        // operations. A single operation that cannot fit is a pre-order error.
+        let mut start = 0;
+        let mut bytes = COMMAND_HEADER;
+        for index in 0..plan.count {
+            let length = plan.operations[index].len();
+            if length > max_bytes - COMMAND_HEADER {
+                return Err(WireError::SizeLimit);
+            }
+            if index - start == max_operations || length > max_bytes - bytes {
+                plan.chunks[plan.chunk_count] = ChunkBounds {
+                    start,
+                    end: index,
+                    bytes,
+                };
+                plan.chunk_count += 1;
+                start = index;
+                bytes = COMMAND_HEADER;
+            }
+            bytes += length;
+        }
+        plan.chunks[plan.chunk_count] = ChunkBounds {
+            start,
+            end: plan.count,
+            bytes,
+        };
+        plan.chunk_count += 1;
+        Ok(plan)
+    }
+
+    pub(crate) fn chunks(&self) -> impl ExactSizeIterator<Item = RepackChunk<'_>> {
+        self.chunks[..self.chunk_count]
+            .iter()
+            .map(|bounds| RepackChunk {
+                operations: &self.operations[bounds.start..bounds.end],
+                positions: &self.positions[bounds.start..bounds.end],
+                bytes: bounds.bytes,
+                policy: self.policy,
+            })
+    }
+}
+
+#[allow(dead_code)]
+impl RepackChunk<'_> {
+    pub(crate) fn required_bytes(&self) -> usize {
+        self.bytes
+    }
+
+    pub(crate) fn positions(&self) -> &[SourcePosition] {
+        self.positions
+    }
+
+    /// Write into exact caller-owned, pre-reserved storage. Only the header
+    /// is synthesized; each operation's entire original bytes are copied.
+    /// The caller cannot publish any chunk until all allocations and the
+    /// original position/credit mapping have succeeded.
+    pub(crate) fn write_into(&self, out: &mut [u8]) -> Result<(), WireError> {
+        if out.len() < self.bytes {
+            return Err(WireError::OutputTooSmall);
+        }
+        if out.len() != self.bytes {
+            return Err(WireError::SizeLimit);
+        }
+        out[..COMMAND_MAGIC.len()].copy_from_slice(&COMMAND_MAGIC);
+        out[COMMAND_MAGIC.len()] = VERSION;
+        out[COMMAND_MAGIC.len() + 1] =
+            checked_count(self.operations.len(), self.policy.operations)?;
+        let mut cursor = COMMAND_HEADER;
+        for operation in self.operations {
+            let end = cursor + operation.len();
+            out[cursor..end].copy_from_slice(operation);
+            cursor = end;
+        }
+        if cursor != out.len() || validate_command(out, self.policy)? != self.positions.len() {
+            return Err(WireError::InvalidCommand);
+        }
+        Ok(())
+    }
+}
+
 fn checked_count(count: usize, limit: usize) -> Result<u8, WireError> {
     if count == 0 || count > limit || count > MAX_BATCH {
         return Err(WireError::InvalidCount);
@@ -728,6 +895,122 @@ mod tests {
 
     fn payload(bytes: &[u8]) -> SharedPayload {
         SharedPayload::from_vec(bytes.to_vec(), bytes.len()).unwrap()
+    }
+
+    #[test]
+    fn repack_preserves_exact_bytes_and_source_positions() {
+        let x = payload(b"x");
+        let y = payload(b"y");
+        let operations = [
+            Operation::Put {
+                key: b"a",
+                value: &x,
+                prev_kv: false,
+            },
+            Operation::Put {
+                key: b"b",
+                value: &y,
+                prev_kv: true,
+            },
+            Operation::Range {
+                span: Span::From(b"a"),
+                limit: 1,
+                keys_only: true,
+                count_only: false,
+            },
+            Operation::DeleteRange {
+                span: Span::Exact(b"b"),
+                prev_kv: true,
+            },
+        ];
+        let first = CommandBatch::encode(&operations[..3], LIMITS).unwrap();
+        let second = CommandBatch::encode(&operations[3..], LIMITS).unwrap();
+        let sources = [first.payload().as_slice(), second.payload().as_slice()];
+        let plan = RepackPlan::build(&sources, LIMITS, 2, LIMITS.batch_bytes).unwrap();
+        let chunks: Vec<_> = plan.chunks().collect();
+        assert_eq!(chunks.len(), 2);
+        let expected_positions = [
+            [
+                SourcePosition {
+                    group: 0,
+                    offset: 0,
+                },
+                SourcePosition {
+                    group: 0,
+                    offset: 1,
+                },
+            ],
+            [
+                SourcePosition {
+                    group: 0,
+                    offset: 2,
+                },
+                SourcePosition {
+                    group: 1,
+                    offset: 0,
+                },
+            ],
+        ];
+        for (index, chunk) in chunks.iter().enumerate() {
+            assert_eq!(chunk.positions(), &expected_positions[index]);
+            let mut bytes = vec![0; chunk.required_bytes()];
+            chunk.write_into(&mut bytes).unwrap();
+            let expected =
+                CommandBatch::encode(&operations[index * 2..index * 2 + 2], LIMITS).unwrap();
+            assert_eq!(bytes, expected.payload().as_slice());
+        }
+
+        let single_bytes = CommandBatch::encode(&operations[..1], LIMITS)
+            .unwrap()
+            .payload()
+            .as_slice()
+            .len();
+        let second_bytes = CommandBatch::encode(&operations[1..2], LIMITS)
+            .unwrap()
+            .payload()
+            .as_slice()
+            .len();
+        let read_bytes = CommandBatch::encode(&operations[2..3], LIMITS)
+            .unwrap()
+            .payload()
+            .as_slice()
+            .len();
+        let delete_bytes = CommandBatch::encode(&operations[3..], LIMITS)
+            .unwrap()
+            .payload()
+            .as_slice()
+            .len();
+        let byte_cap = single_bytes
+            .max(second_bytes)
+            .max(read_bytes)
+            .max(delete_bytes);
+        let by_bytes = RepackPlan::build(&sources, LIMITS, 4, byte_cap).unwrap();
+        assert_eq!(
+            by_bytes
+                .chunks()
+                .map(|chunk| chunk.positions().len())
+                .sum::<usize>(),
+            4
+        );
+        assert!(
+            by_bytes
+                .chunks()
+                .all(|chunk| chunk.required_bytes() <= byte_cap)
+        );
+        assert!(matches!(
+            RepackPlan::build(&sources, LIMITS, 4, MIN_COMMAND_BYTES),
+            Err(WireError::SizeLimit)
+        ));
+        let mut invalid = second.payload().as_slice().to_vec();
+        invalid.push(0);
+        assert!(matches!(
+            RepackPlan::build(&[sources[0], &invalid], LIMITS, 2, LIMITS.batch_bytes),
+            Err(WireError::Trailing)
+        ));
+        assert!(matches!(
+            RepackPlan::build(&[sources[1]; MAX_BATCH + 1], LIMITS, 2, LIMITS.batch_bytes),
+            Err(WireError::InvalidCount)
+        ));
     }
 
     #[test]

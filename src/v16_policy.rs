@@ -2,7 +2,7 @@
 use crate::batch::BatchId;
 use crate::payload::SharedPayload;
 use crate::v16_application::{
-    CanonicalInstallError, CanonicalOrder, Discarded, Installed, Limits, Operation, Span,
+    CanonicalInstallError, CanonicalOrder, Discarded, Installed, Limits, Operation, OriginStart, Span,
 };
 use crate::v16_reply_budget::{
     AdmittedCommand, OriginReplies, ReplyBudget, ReserveError, ReservedPositions,
@@ -342,7 +342,7 @@ impl PendingOriginResults {
 /// exact origin/recipient mapping. Both routes use one authoritative store.
 pub struct CanonicalApplication {
     policy: Policy,
-    order: CanonicalOrder,
+    order: Option<CanonicalOrder>,
     value_pool: Option<std::sync::Arc<crate::byte_pool::BytePool>>,
     sample_every: usize,
 }
@@ -358,12 +358,12 @@ impl CanonicalApplication {
         let fields = policy.commands();
         Some(Self {
             policy,
-            order: CanonicalOrder::new(
+            order: Some(CanonicalOrder::new(
                 policy.application(),
                 fields.key_bytes,
                 fields.value_bytes,
                 fields.operations,
-            ),
+            )),
             value_pool: None,
             sample_every: 0,
         })
@@ -384,11 +384,11 @@ impl CanonicalApplication {
     }
 
     pub fn next_slot(&self) -> Slot {
-        Slot(self.order.next_slot())
+        Slot(self.order.as_ref().expect("canonical owner").next_slot())
     }
 
     pub fn revision(&self) -> i64 {
-        self.order.revision()
+        self.order.as_ref().expect("canonical owner").revision()
     }
 
     /// Post-decision boundary faults are not deterministic application
@@ -443,10 +443,71 @@ impl CanonicalApplication {
         peer_descriptor: &[u8],
         prepared: PreparedOrigin,
     ) -> Result<OriginInstall, CanonicalBoundaryError> {
-        match self.try_install_origin_results(slot, batch, body, peer_descriptor, prepared)? {
-            DeferredOrigin::Replay => Ok(OriginInstall::Replay),
-            DeferredOrigin::Applied(work) => work.try_encode(),
+        if !self.policy.accepts_peer(peer_descriptor) || self.policy != prepared.policy {
+            return Err(CanonicalBoundaryError::PolicyMismatch);
         }
+        if batch != prepared.batch || !prepared.body().exact_eq(body) {
+            return Err(CanonicalBoundaryError::OriginMismatch);
+        }
+        let (decoded, mut positions) = prepared.admitted.into_parts();
+        let command = decoded.command();
+        let count = command.operations().len();
+        if positions.len() != count {
+            return Err(CanonicalBoundaryError::Position);
+        }
+        let operations = normalized(command);
+        let mut replies = OriginReplies::new(&positions).map_err(CanonicalBoundaryError::Wire)?;
+        let started = self.sample(slot);
+        let owner = self.order.take().ok_or(CanonicalBoundaryError::Position)?;
+        let mut cursor = match owner.begin_origin(slot.0, batch, &operations[..count]) {
+            OriginStart::Rejected(owner, error) => {
+                self.order = Some(owner);
+                return Err(CanonicalBoundaryError::Install(error));
+            }
+            OriginStart::Replay(owner) => {
+                self.order = Some(owner);
+                return Ok(OriginInstall::Replay);
+            }
+            OriginStart::Ready(cursor) => cursor,
+            OriginStart::Fault => return Err(CanonicalBoundaryError::Position),
+        };
+        // The cursor exclusively owns the ordered state. Every result is
+        // bound to its original reservation and retired before the next step.
+        // An unexpected failure after begin leaves no resumable owner.
+        for (offset, position) in positions.by_ref().enumerate() {
+            let (actual, result) = cursor
+                .next_result()
+                .ok_or(CanonicalBoundaryError::Position)?;
+            if actual != offset {
+                return Err(CanonicalBoundaryError::Position);
+            }
+            let position = position
+                .bind(batch, offset)
+                .map_err(|_| CanonicalBoundaryError::Position)?;
+            let positioned = position
+                .complete(batch, actual, result)
+                .map_err(|_| CanonicalBoundaryError::Position)?;
+            let encoded = positioned
+                .encode()
+                .map_err(|_| CanonicalBoundaryError::Encoding)?;
+            replies
+                .push(encoded)
+                .map_err(CanonicalBoundaryError::Wire)?;
+        }
+        self.order = Some(cursor.finish().ok_or(CanonicalBoundaryError::Position)?);
+        drop(positions);
+        // No frame is observable by the writer before finish restores the
+        // owner and establishes complete ordered execution of the batch.
+        if let Some(started) = started {
+            eprintln!(
+                "rabia_canonical_incremental slot={} ops={count} apply_encode_ns={} encoded_bytes={} reserved_bytes={}",
+                slot.0,
+                started.elapsed().as_nanos(),
+                replies.frames().map(<[u8]>::len).sum::<usize>(),
+                replies.reserved_bytes(),
+            );
+        }
+        Ok(OriginInstall::Applied { batch, replies })
     }
 
     pub(crate) fn install_origin_results(
@@ -496,6 +557,8 @@ impl CanonicalApplication {
             let started = self.sample(slot);
             let installed = self
                 .order
+                .as_mut()
+                .ok_or(CanonicalBoundaryError::Position)?
                 .install_full(slot.0, batch, &operations[..count])
                 .map_err(CanonicalBoundaryError::Install)?;
             (installed, started.map(|t| t.elapsed().as_nanos()))
@@ -550,7 +613,11 @@ impl CanonicalApplication {
             let operations = normalized(&command);
             let decoded_ns = started.map(|t| t.elapsed().as_nanos());
             let apply_started = started.map(|_| std::time::Instant::now());
-            let result = self.order.install_discard(slot.0, batch, &operations[..count]);
+            let result = self
+                .order
+                .as_mut()
+                .ok_or(CanonicalBoundaryError::Position)?
+                .install_discard(slot.0, batch, &operations[..count]);
             if let (Some(decoded_ns), Some(apply_started)) = (decoded_ns, apply_started) {
                 eprintln!(
                     "rabia_canonical_stage route=nonorigin slot={} ops={count} decode_ns={decoded_ns} apply_ns={} replay={}",
@@ -559,7 +626,10 @@ impl CanonicalApplication {
             }
             result
         } else {
-            self.order.install_discard(slot.0, None, &[])
+            self.order
+                .as_mut()
+                .ok_or(CanonicalBoundaryError::Position)?
+                .install_discard(slot.0, None, &[])
         }
         .map_err(CanonicalBoundaryError::Install)?;
         Ok(match outcome {
@@ -679,6 +749,75 @@ mod tests {
         );
         assert_eq!(owner.next_slot(), Slot(3));
         assert_eq!(owner.revision(), 3);
+    }
+
+    #[test]
+    fn incremental_inline_matches_deferred_frames_and_state() {
+        let policy = canonical_policy();
+        let budget = ReplyBudget::new(1024 * 1024).unwrap();
+        let value = SharedPayload::from_vec(vec![7; 32], 32).unwrap();
+        let command = CommandBatch::encode(
+            &[
+                Operation::Put {
+                    key: b"a",
+                    value: &value,
+                    prev_kv: true,
+                },
+                Operation::Put {
+                    key: b"b",
+                    value: &value,
+                    prev_kv: false,
+                },
+                Operation::DeleteRange {
+                    span: Span::From(b"a"),
+                    prev_kv: true,
+                },
+                Operation::Range {
+                    span: Span::From(b"a"),
+                    limit: 1,
+                    keys_only: false,
+                    count_only: false,
+                },
+            ],
+            policy.commands(),
+        )
+        .unwrap();
+        let prepare = || {
+            PreparedOrigin::admit(policy, &budget, id(), command.payload().share()).unwrap()
+        };
+        let mut inline = CanonicalApplication::new(policy).unwrap();
+        let mut deferred = CanonicalApplication::new(policy).unwrap();
+        let OriginInstall::Applied { replies: actual, .. } = inline.install_origin_decided(
+            Slot(0),
+            id(),
+            command.payload(),
+            policy.peer_descriptor(),
+            prepare(),
+        ) else {
+            panic!("expected inline results");
+        };
+        let DeferredOrigin::Applied(work) = deferred.install_origin_results(
+            Slot(0),
+            id(),
+            command.payload(),
+            policy.peer_descriptor(),
+            prepare(),
+        ) else {
+            panic!("expected deferred results");
+        };
+        let OriginInstall::Applied { replies: expected, .. } = work.encode() else {
+            panic!("expected encoded deferred results");
+        };
+        assert_eq!(
+            actual.frames().collect::<Vec<_>>(),
+            expected.frames().collect::<Vec<_>>()
+        );
+        assert_eq!(inline.revision(), deferred.revision());
+        assert_eq!(inline.next_slot(), deferred.next_slot());
+        assert_eq!(actual.frames().len(), 4);
+        drop(actual);
+        drop(expected);
+        assert_eq!(budget.used_bytes(), 0);
     }
 
     #[test]
